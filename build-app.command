@@ -5,6 +5,7 @@ PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_PATH="$PROJECT_DIR/build/Agent Workbench.app"
 ARM64_BINARY="$PROJECT_DIR/.build/release/AgentWorkbench"
 X86_SCRATCH="/tmp/cchp-manager-x86-build"
+MACOS_DESIGNATED_REQUIREMENT='designated => identifier "com.cassette.agentworkbench"'
 
 cd "$PROJECT_DIR"
 swift build -c release
@@ -24,6 +25,9 @@ cp backend/model_pricing.py backend/pricing_service.py backend/pricing_reference
 cp Resources/AppIcon.icns "$APP_PATH/Contents/Resources/AppIcon.icns"
 cp shared/CATPPUCCIN-LICENSE "$APP_PATH/Contents/Resources/CATPPUCCIN-LICENSE"
 chmod 755 "$APP_PATH/Contents/MacOS/AgentWorkbench"
-codesign --force --deep --sign - "$APP_PATH"
+# Keep the designated requirement stable across local ad-hoc builds. macOS
+# TCC permissions otherwise follow the generated cdhash and appear to vanish
+# after every update even when the bundle identifier is unchanged.
+codesign --force --deep --sign - -r="$MACOS_DESIGNATED_REQUIREMENT" "$APP_PATH"
 codesign --verify --deep --strict "$APP_PATH"
 printf 'Built: %s\n' "$APP_PATH"

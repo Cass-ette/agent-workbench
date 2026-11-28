@@ -97,7 +97,7 @@ struct AgentPermissionsSheet: View {
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 6) {
                 Text("权限来源").font(.headline)
-                Text("工作台设置控制 CLI 是否询问命令。系统设置控制屏幕录制和辅助功能。模型或 MCP 自己的工具确认属于第三层，工作台不能用前两项替它批准。应用更新后如果 macOS 将新签名视为新应用，系统权限可能需要重新勾选。")
+                Text("工作台设置控制 CLI 是否询问命令。系统设置控制屏幕录制和辅助功能。模型或 MCP 自己的工具确认属于第三层，工作台不能用前两项替它批准。若系统设置里的工作台开关已开，而这里仍显示未授权，请先关闭该开关，再重新打开并重启工作台，让 macOS 为当前版本重新登记权限。")
                     .foregroundStyle(.secondary)
                 HStack {
                     Label(model.screenCaptureAuthorized ? "屏幕录制已授权" : "屏幕录制未授权",

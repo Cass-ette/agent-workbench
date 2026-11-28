@@ -16,6 +16,7 @@ scratch="$repo/.build/local-update-test"
 swift build --scratch-path "$scratch" -Xswiftc -DWORKBENCH_LOCAL_UPDATE_TEST
 binary="$(swift build --scratch-path "$scratch" --show-bin-path)/AgentWorkbench"
 app_name="Agent 工作台 更新测试.app"
+macos_designated_requirement='designated => identifier "com.cassette.agentworkbench.updatetest"'
 mkdir -p "$test_root/Update Feed"
 test_root="$(cd "$test_root" && pwd -P)"
 candidate="$(mktemp -d "$test_root/.candidate.XXXXXX")"
@@ -34,7 +35,9 @@ stage_app() {
     /usr/libexec/PlistBuddy -c "Set :CFBundleName 工作台更新测试" "$app/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$app/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_number" "$app/Contents/Info.plist"
-    codesign --force --deep --sign - "$app"
+    # Keep the local update test identity stable so TCC state is not reset
+    # merely because the test app was rebuilt.
+    codesign --force --deep --sign - -r="$macos_designated_requirement" "$app"
     codesign --verify --deep --strict "$app"
 }
 

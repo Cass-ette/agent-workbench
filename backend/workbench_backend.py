@@ -2,6 +2,7 @@
 """Isolated Claude Code / Codex launcher for Anthropic- and OpenAI-compatible gateways. Stdlib only."""
 
 import argparse
+from contextlib import closing
 import getpass
 import hashlib
 import ipaddress
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -205,11 +207,43 @@ def migrate_legacy_layout():
         try:
             pointer.rename(TEST_ROOT / "latest-backup.txt")
         except OSError:
-            pass
+            ...
     try:
         LEGACY_CLIENT_ROOT.rmdir()  # Only succeeds once the legacy parent is empty.
     except OSError:
-        pass
+        ...
+
+
+def migrate_codex_database_paths(home):
+    """Rebase rollout pointers in the isolated home being launched."""
+    root = CODEX_HOME_ROOT
+    if not home.is_relative_to(root) or home.resolve() != home or not home.is_dir():
+        return
+    legacy_home = LEGACY_TEST_ROOT / "codex" / home.relative_to(root)
+    prefix = str(legacy_home) + "/"
+    for database in home.glob("state_*.sqlite"):
+        if database.is_symlink():
+            continue
+        try:
+            with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=1)) as db, db:
+                for table in ("threads", "rollout_migration_skipped_rollouts"):
+                    columns = db.execute(f"PRAGMA table_info({table})")
+                    if not any(column[1] == "rollout_path" for column in columns):
+                        continue
+                    paths = db.execute(
+                        f"SELECT DISTINCT rollout_path FROM {table} WHERE instr(rollout_path, ?) = 1",
+                        (prefix,),
+                    ).fetchall()
+                    for (old,) in paths:
+                        relative = Path(old).relative_to(legacy_home)
+                        target = home / relative
+                        if relative.parts[:1] not in (("sessions",), ("archived_sessions",)):
+                            continue
+                        if target.suffix == ".jsonl" and target.resolve() == target and target.is_file():
+                            db.execute(f"UPDATE OR IGNORE {table} SET rollout_path = ? WHERE rollout_path = ?",
+                                       (str(target), old))
+        except (OSError, sqlite3.Error) as exc:
+            print(f"会话索引路径检查未完成（{database.name}）：{exc}", file=sys.stderr)
 
 
 def prepare_isolated_config():
@@ -650,6 +684,7 @@ def local_network_bypass(environment):
 
 
 def codex_environment(home, key):
+    migrate_codex_database_paths(home)
     """Child environment for Codex: the workbench key under its own name, nothing else."""
     environment = dict(os.environ)
     for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_SQLITE_HOME", "CODEX_HOME",
@@ -659,6 +694,8 @@ def codex_environment(home, key):
     environment.update({
         "CODEX_HOME": str(home),
         "WORKBENCH_GATEWAY_KEY": key,
+        # Older isolated Codex homes may still name the provider key CCH_API_KEY.
+        "CCH_API_KEY": key,
         "NO_PROXY": bypass,
         "no_proxy": bypass,
     })
@@ -1291,6 +1328,7 @@ def main():
         "profile-models", "add-profile-stdin", "remove-profile", "set-gateway-stdin",
         "set-profile-gateway-stdin", "launch", "codex-launch",
         "tools-get", "tools-save", "tools-import",
+        "screen-probe",
     ])
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--profile-id")
@@ -1326,6 +1364,11 @@ def main():
     if arguments.action == "setup": setup_key(); return 0
     if arguments.action == "status": status(); return 0
     if arguments.action == "usage": usage_snapshot(); return 0
+    if arguments.action == "screen-probe":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import screen_mcp
+        print(json.dumps(screen_mcp.probe(), ensure_ascii=False))
+        return 0
     if arguments.action in {"profile-pricing", "save-pricing-source-stdin"}:
         if not arguments.profile_id: raise RuntimeError("缺少 profile-id。")
         pricing_service()  # initialise bundled imports without writing bytecode

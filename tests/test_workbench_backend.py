@@ -1,4 +1,5 @@
 import importlib.util
+import sqlite3
 import stat
 import tempfile
 import unittest
@@ -72,8 +73,9 @@ class CodexConfigTests(unittest.TestCase):
         }):
             environment = BACKEND.codex_environment(Path("/isolated/home"), "fresh-key")
         self.assertEqual(environment["WORKBENCH_GATEWAY_KEY"], "fresh-key")
+        self.assertEqual(environment["CCH_API_KEY"], "fresh-key")
         self.assertEqual(environment["CODEX_HOME"], "/isolated/home")
-        for name in ("CCH_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_SQLITE_HOME"):
+        for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_SQLITE_HOME"):
             self.assertNotIn(name, environment)
 
     def test_legacy_layout_moves_once_and_carries_the_backup_pointer(self):
@@ -136,6 +138,44 @@ class CodexConfigTests(unittest.TestCase):
                 BACKEND.migrate_legacy_layout()
             self.assertFalse(target.exists())
             self.assertFalse((Path(home) / ".config").exists())
+
+    def test_codex_database_paths_follow_the_migrated_layout(self):
+        with tempfile.TemporaryDirectory() as home:
+            old_codex = Path(home) / ".config/cchp-client/claude-test/codex"
+            new_codex = Path(home).resolve() / ".config/agent-workbench/codex"
+            database = new_codex / "profile" / "state_5.sqlite"
+            database.parent.mkdir(parents=True)
+            old_rollout = str(old_codex / "profile/sessions/rollout-session.jsonl")
+            new_rollout = str(new_codex / "profile/sessions/rollout-session.jsonl")
+            Path(new_rollout).parent.mkdir()
+            Path(new_rollout).touch()
+            connection = sqlite3.connect(database)
+            connection.executescript(
+                """
+                CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, agent_path TEXT);
+                CREATE TABLE rollout_migration_skipped_rollouts (rollout_path TEXT);
+                CREATE TABLE project_roots (path TEXT);
+                """
+            )
+            connection.execute("INSERT INTO threads VALUES (?, ?, ?)", ("session-id", old_rollout, str(old_codex)))
+            connection.execute("INSERT INTO rollout_migration_skipped_rollouts VALUES (?)", (old_rollout,))
+            connection.execute("INSERT INTO project_roots VALUES (?)", (str(Path(home) / "Projects/demo"),))
+            connection.commit()
+            connection.close()
+
+            with patch.object(BACKEND, "LEGACY_TEST_ROOT", old_codex.parent), \
+                 patch.object(BACKEND, "CODEX_HOME_ROOT", new_codex):
+                BACKEND.codex_environment(database.parent, "test-key")
+                BACKEND.codex_environment(database.parent, "test-key")
+
+            connection = sqlite3.connect(database)
+            self.assertEqual(
+                connection.execute("SELECT id, rollout_path, agent_path FROM threads").fetchone(),
+                ("session-id", new_rollout, str(old_codex)),
+            )
+            self.assertEqual(connection.execute("SELECT rollout_path FROM rollout_migration_skipped_rollouts").fetchone()[0], new_rollout)
+            self.assertEqual(connection.execute("SELECT path FROM project_roots").fetchone()[0], str(Path(home) / "Projects/demo"))
+            connection.close()
 
     def test_history_launch_uses_native_fork(self):
         BACKEND.CODEX = Path("/fake/codex")

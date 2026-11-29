@@ -42,6 +42,11 @@ private struct GatewayState: Decodable {
     let workspaces: [String]
 }
 
+private struct ScreenCaptureProbe: Decodable {
+    let available: Bool
+    let message: String
+}
+
 struct ModelResponse: Decodable, Sendable {
     let models: [String]
     let gateway: String?
@@ -431,6 +436,8 @@ final class ManagerModel: ObservableObject {
     // TCC permissions are granted by macOS, so the workbench can only check
     // them and bring the user to the system prompt/settings before a session.
     @Published private(set) var screenCaptureAuthorized = CGPreflightScreenCaptureAccess()
+    @Published private(set) var screenCaptureAvailable: Bool?
+    @Published private(set) var screenCaptureProbeMessage = "尚未检查实际截图能力"
     @Published private(set) var accessibilityAuthorized = AXIsProcessTrusted()
     @Published private(set) var screenCaptureRequired = false
     @Published private(set) var screenCaptureRequiredClients = Set<String>()
@@ -446,6 +453,27 @@ final class ManagerModel: ObservableObject {
     func refreshSystemPermissionStatus() {
         screenCaptureAuthorized = CGPreflightScreenCaptureAccess()
         accessibilityAuthorized = AXIsProcessTrusted()
+        if !screenCaptureAuthorized {
+            screenCaptureAvailable = false
+            screenCaptureProbeMessage = "macOS 尚未授予屏幕录制权限"
+        }
+    }
+
+    func refreshScreenCaptureAvailability() async {
+        refreshSystemPermissionStatus()
+        guard screenCaptureAuthorized, let backend else {
+            screenCaptureAvailable = false
+            return
+        }
+        do {
+            let data = try await backend.run(["screen-probe"])
+            let probe = try JSONDecoder().decode(ScreenCaptureProbe.self, from: data)
+            screenCaptureAvailable = probe.available
+            screenCaptureProbeMessage = probe.message
+        } catch {
+            screenCaptureAvailable = false
+            screenCaptureProbeMessage = "实际截图探测失败：\(error.localizedDescription)"
+        }
     }
 
     @discardableResult
@@ -503,6 +531,9 @@ final class ManagerModel: ObservableObject {
                 _ = requestScreenCapturePermission()
             }
         }
+        if screenCaptureRequired && screenCaptureAuthorized {
+            await refreshScreenCaptureAvailability()
+        }
         permissionsPreflightComplete = true
         if screenCaptureRequired && !screenCaptureAuthorized {
             statusMessage = "已启用屏幕读取，但 macOS 尚未授权屏幕录制；请先完成系统授权，再启动 Agent。"
@@ -521,6 +552,7 @@ final class ManagerModel: ObservableObject {
         }
         updateScreenRequirement(client: client, enabled: true)
         if !screenCaptureAuthorized { _ = requestScreenCapturePermission() }
+        await refreshScreenCaptureAvailability()
     }
 
     private func updateScreenRequirement(client: ClientKind, enabled: Bool) {
@@ -544,7 +576,7 @@ final class ManagerModel: ObservableObject {
     }
 
     func canLaunchWithConfiguredScreenTool(for client: ClientKind) -> Bool {
-        !screenCaptureRequiredClients.contains(client.rawValue) || screenCaptureAuthorized
+        !screenCaptureRequiredClients.contains(client.rawValue) || (screenCaptureAuthorized && screenCaptureAvailable != false)
     }
 
     @Published private(set) var agentPermissions = AgentPermissions.load()

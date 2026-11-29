@@ -82,8 +82,14 @@ struct ToolBridgeSheet: View {
                         HStack {
                             Text("屏幕录制")
                             Spacer()
-                            Text(model.screenCaptureAuthorized ? "已授权" : "尚未授权")
+                            Text(model.screenCaptureAuthorized ? "系统已授权" : "尚未授权")
                                 .foregroundStyle(model.screenCaptureAuthorized ? .green : .red)
+                        }
+                        HStack {
+                            Text("实际截图")
+                            Spacer()
+                            Text(model.screenCaptureAvailable == true ? "可用" : model.screenCaptureAvailable == false ? "不可用" : "检查中")
+                                .foregroundStyle(model.screenCaptureAvailable == true ? .green : .red)
                         }
                         HStack {
                             Text("辅助功能")
@@ -91,12 +97,15 @@ struct ToolBridgeSheet: View {
                             Text(model.accessibilityAuthorized ? "已授权" : "未授权")
                                 .foregroundStyle(model.accessibilityAuthorized ? .green : .secondary)
                         }
-                        Text("内置屏幕读取只需要屏幕录制权限。辅助功能只在另接需要控制鼠标或键盘的工具时使用。系统权限已授权，也不代表当前模型或网关支持图片工具。若系统设置里的工作台开关已开，而这里仍显示未授权，请先关闭该开关，再重新打开并重启工作台，让 macOS 为当前版本重新登记权限。")
+                        Text("系统授权和实际截图是两项检查。内置屏幕读取只需要屏幕录制权限，辅助功能只在另接需要控制鼠标或键盘的工具时使用。系统开关已开，也不代表截图进程已经能返回图像或当前模型支持图片工具。")
                             .foregroundStyle(.secondary)
                         HStack {
                             Button("请求／检查屏幕录制授权") {
                                 let granted = model.requestScreenCapturePermission()
-                                message = granted ? "macOS 已授权屏幕录制。还需确认当前模型和网关支持图片工具。" : "尚未获得授权，请在系统设置中允许工作台；授权后可回到这里重新检查。"
+                                Task {
+                                    await model.refreshScreenCaptureAvailability()
+                                    message = granted ? model.screenCaptureProbeMessage : "尚未获得授权，请在系统设置中允许工作台；授权后可回到这里重新检查。"
+                                }
                             }
                             Button("打开屏幕录制设置") {
                                 if !model.openScreenCaptureSettings() {
@@ -166,10 +175,11 @@ struct ToolBridgeSheet: View {
         .font(.system(size: 13)).padding(24).frame(width: 650, height: 700)
         .task(id: client) { await load() }
         .onAppear { model.refreshSystemPermissionStatus() }
+        .task { await model.refreshScreenCaptureAvailability() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             // TCC changes are made in System Settings, so refresh when the
             // user returns instead of leaving the old status in the sheet.
-            model.refreshSystemPermissionStatus()
+            Task { await model.refreshScreenCaptureAvailability() }
         }
         .onChange(of: config) { _, _ in confirmed = false }
         .onChange(of: screen) { _, enabled in

@@ -48,6 +48,7 @@ struct AgentPermissionsSheet: View {
     @State private var dangerous: Bool
     @State private var safeCodex: AgentPermissionMode
     @State private var safeClaude: AgentPermissionMode
+    @State private var systemPermissionMessage = ""
 
     init(model: ManagerModel) {
         self.model = model
@@ -100,12 +101,31 @@ struct AgentPermissionsSheet: View {
                 Text("工作台设置控制 CLI 是否询问命令。系统设置控制屏幕录制和辅助功能。模型或 MCP 自己的工具确认属于第三层，工作台不能用前两项替它批准。若系统设置里的工作台开关已开，而这里仍显示未授权，请先关闭该开关，再重新打开并重启工作台，让 macOS 为当前版本重新登记权限。")
                     .foregroundStyle(.secondary)
                 HStack {
-                    Label(model.screenCaptureAuthorized ? "屏幕录制已授权" : "屏幕录制未授权",
-                          systemImage: model.screenCaptureAuthorized ? "checkmark.circle.fill" : "exclamationmark.circle")
-                        .foregroundStyle(model.screenCaptureAuthorized ? .green : .orange)
+                    let screenReady = model.screenCaptureAuthorized && model.screenCaptureAvailable != false
+                    Label(screenReady ? "屏幕录制可用" : model.screenCaptureAuthorized ? "系统已授权，实际截图不可用" : "屏幕录制未授权",
+                          systemImage: screenReady ? "checkmark.circle.fill" : "exclamationmark.circle")
+                        .foregroundStyle(screenReady ? .green : .orange)
                     Label(model.accessibilityAuthorized ? "辅助功能已授权" : "辅助功能未授权",
                           systemImage: model.accessibilityAuthorized ? "checkmark.circle.fill" : "exclamationmark.circle")
                         .foregroundStyle(model.accessibilityAuthorized ? .green : .orange)
+                }
+                HStack {
+                    Button("打开屏幕录制设置") {
+                        if !model.openScreenCaptureSettings() {
+                            systemPermissionMessage = "无法打开系统设置。请前往‘系统设置 → 隐私与安全性 → 屏幕录制’。"
+                        }
+                    }
+                    Button("打开辅助功能设置") {
+                        if !model.openAccessibilitySettings() {
+                            systemPermissionMessage = "无法打开系统设置。请前往‘系统设置 → 隐私与安全性 → 辅助功能’。"
+                        }
+                    }
+                    Button("刷新状态") { model.refreshSystemPermissionStatus() }
+                }
+                if !systemPermissionMessage.isEmpty {
+                    Text(systemPermissionMessage)
+                        .foregroundStyle(.orange)
+                        .textSelection(.enabled)
                 }
             }
             Link("权限与工具接入说明（浏览器、技能、MCP）",
@@ -126,5 +146,8 @@ struct AgentPermissionsSheet: View {
         .frame(width: 560)
         .onChange(of: safeCodex) { _, _ in confirmed = false }
         .onChange(of: safeClaude) { _, _ in confirmed = false }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshSystemPermissionStatus()
+        }
     }
 }

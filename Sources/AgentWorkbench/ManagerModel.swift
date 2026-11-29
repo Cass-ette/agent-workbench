@@ -775,7 +775,7 @@ final class ManagerModel: ObservableObject {
         if op == "ping" { return ["schema": 1] }
         guard let backend else { throw RemoteWorkbenchError.invalid("电脑工作台正在读取配置") }
         if op == "state" {
-            return ["schema": 1, "platform": "macos", "capabilities": ["sessions", "launch", "system-cli", "history", "history-archive", "history-projects", "reasoning-effort", "models", "attachments"],
+            return ["schema": 1, "platform": "macos", "capabilities": ["sessions", "launch", "system-cli", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
                     "profiles": profiles.map { ["id": $0.id, "name": $0.name, "gateway": $0.gateway ?? defaultGateway, "model_catalog_url": $0.model_catalog_url ?? ""] },
                     "workspace": workspace, "workspaces": workspaces, "client": activeClient.rawValue,
                     "profile_id": selectedProfileID, "model": selectedModel,
@@ -800,12 +800,14 @@ final class ManagerModel: ObservableObject {
             return ["archived": archived]
         }
         if op == "history-projects" {
-            return try JSONSerialization.jsonObject(with: await backend.run(["history-projects"]))
+            let args = request["include_archived"] as? Bool == true ? ["history-projects", "--include-archived"] : ["history-projects"]
+            return try JSONSerialization.jsonObject(with: await backend.run(args))
         }
         let historyMetadataOperations: [String: (String, [String: Any])] = [
             "history-rename": ("history-rename-stdin", ["history_ref": text("history_ref"), "title": text("title")]),
             "history-project-create": ("history-project-create-stdin", ["name": text("name"), "parent_id": request["parent_id"] ?? NSNull()]),
             "history-project-rename": ("history-project-rename-stdin", ["project_id": text("project_id"), "name": text("name")]),
+            "history-project-archive": ("history-project-archive-stdin", ["project_id": text("project_id"), "archived": request["archived"] ?? NSNull()]),
             "history-project-delete": ("history-project-delete-stdin", ["project_id": text("project_id")]),
             "history-project-assign": ("history-project-assign-stdin", ["history_ref": text("history_ref"), "project_id": request["project_id"] ?? NSNull()])
         ]

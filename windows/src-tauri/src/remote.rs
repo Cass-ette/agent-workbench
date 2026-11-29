@@ -385,7 +385,7 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
             .cloned()
             .collect();
         return Ok(
-            json!({"schema":1,"platform":"windows","capabilities":["sessions","launch","system-cli","history","history-archive","history-projects","reasoning-effort","models","attachments"],
+            json!({"schema":1,"platform":"windows","capabilities":["sessions","launch","system-cli","history","history-archive","history-projects","history-project-archive","reasoning-effort","models","attachments"],
             "profiles":config.profiles,"workspace":config.workspace,"workspaces":[],"profile_id":config.selected_profile_id,
             "client":config.client,"model":config.model,"permissions":config.remote_permissions,"sessions":sessions}),
         );
@@ -410,7 +410,16 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
         return Ok(json!({"archived":archived}));
     }
     if op == "history-projects" {
-        return Ok(json!({"projects": crate::history::list_projects(&root)}));
+        let mut projects = crate::history::list_projects(&root);
+        if request["include_archived"].as_bool() != Some(true) {
+            projects.retain(|p| !p.archived);
+        }
+        return Ok(json!({"projects": projects}));
+    }
+    if op == "history-project-archive" {
+        let archived = request["archived"].as_bool().ok_or("项目归档状态无效")?;
+        crate::history::archive_project(&root, text("project_id"), archived)?;
+        return Ok(json!({"archived": archived}));
     }
     if op == "history-rename" {
         crate::history::rename_session(&root, text("history_ref"), text("title"))?;

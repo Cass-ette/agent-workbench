@@ -36,6 +36,8 @@ data class HistoryProject(
     val id: String,
     val name: String,
     val parentId: String? = null,
+    val archived: Boolean = false,
+    val parentArchived: Boolean = false,
 )
 data class UsageSummary(
     val inputTokens: Long? = null,
@@ -479,6 +481,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     var historyArchiving by mutableStateOf(""); private set
     var historyMutating by mutableStateOf(""); private set
     val canArchiveHistory get() = localExecution || remoteWorkbench?.capabilities?.contains("history-archive") == true
+    val canArchiveHistoryProjects get() = localExecution || remoteWorkbench?.capabilities?.contains("history-project-archive") == true
     val canManageHistoryProjects get() = localExecution || remoteWorkbench?.capabilities?.contains("history-projects") == true
     var selectedHistory by mutableStateOf<LocalConversation?>(null); private set
     var sessions by mutableStateOf(emptyList<TerminalSession>()); private set
@@ -601,7 +604,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 row.getString("title"), row.getString("workspace"), row.getString("model"),
                 row.getString("profile_id"), row.getLong("updated_at"), row.optString("preview"),
                 row.optString("configured_model", row.getString("model")), row.optString("gateway"), row.optBoolean("archived"),
-                row.optString("project_id").takeIf { it.isNotBlank() }, row.optString("project_path"), row.optBoolean("custom_title"))
+                row.optString("project_id").takeUnless { row.isNull("project_id") || it.isBlank() }, row.optString("project_path"), row.optBoolean("custom_title"))
         }
     }
 
@@ -620,7 +623,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                     LocalConversation(row.getString("id"), row.getString("history_ref"), row.getString("client"), row.getString("title"),
                         row.getString("workspace"), row.getString("model"), row.getString("profile_id"), row.getLong("updated_at"),
                         row.optString("preview"), row.optString("configured_model", row.getString("model")), row.optString("gateway"), row.optBoolean("archived"),
-                        row.optString("project_id").takeIf { it.isNotBlank() }, row.optString("project_path"), row.optBoolean("custom_title"))
+                        row.optString("project_id").takeUnless { row.isNull("project_id") || it.isBlank() }, row.optString("project_path"), row.optBoolean("custom_title"))
                 }
             } }
             main.post {
@@ -637,7 +640,8 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
             rows.optJSONObject(index)?.let { row ->
                 val id = row.optString("id")
                 val name = row.optString("name")
-                if (id.isBlank() || name.isBlank()) null else HistoryProject(id, name, row.optString("parent_id").takeIf { it.isNotBlank() })
+                if (id.isBlank() || name.isBlank()) null else HistoryProject(id, name, row.optString("parent_id").takeUnless { row.isNull("parent_id") || it.isBlank() },
+                    row.optBoolean("archived"), row.optBoolean("parent_archived"))
             }
         }
     }
@@ -647,8 +651,8 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         val remote = sshTarget?.id
         worker.execute {
             val result = runCatching {
-                if (remote == null) parseHistoryProjects(termux.request("/history/projects"))
-                else parseHistoryProjects(remoteRequest(remote, JSONObject().put("op", "history-projects")))
+                if (remote == null) parseHistoryProjects(termux.request("/history/projects?archive=all"))
+                else parseHistoryProjects(remoteRequest(remote, JSONObject().put("op", "history-projects").put("include_archived", true)))
             }
             main.post {
                 if (sshTarget?.id == remote) result.onSuccess { historyProjects = it }
@@ -723,7 +727,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 val value = if (sshTarget?.id == null) termux.request("/history/project", "POST", payload.put("action", "create"))
                     else remoteRequest(sshTarget!!.id, payload.put("op", "history-project-create"))
                 val project = value.optJSONObject("project") ?: value
-                HistoryProject(project.getString("id"), project.getString("name"), project.optString("parent_id").takeIf { it.isNotBlank() })
+                HistoryProject(project.getString("id"), project.getString("name"), project.optString("parent_id").takeUnless { project.isNull("parent_id") || it.isBlank() })
             }
             main.post {
                 result.onSuccess { historyProjects = historyProjects + it; notice = "已创建项目" }
@@ -741,10 +745,9 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         worker.execute {
             val result = runCatching {
                 val payload = JSONObject().put("project_id", project.id).put("name", clean)
-                val value = if (sshTarget?.id == null) termux.request("/history/project", "POST", payload.put("action", "rename"))
+                if (sshTarget?.id == null) termux.request("/history/project", "POST", payload.put("action", "rename"))
                     else remoteRequest(sshTarget!!.id, payload.put("op", "history-project-rename"))
-                val row = value.optJSONObject("project") ?: value
-                HistoryProject(row.getString("id"), row.getString("name"), row.optString("parent_id").takeIf { it.isNotBlank() })
+                project.copy(name = clean)
             }
             main.post {
                 result.onSuccess { updated ->
@@ -753,6 +756,25 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                     notice = "已重命名项目"
                 }.onFailure { historyError = it.message ?: "项目重命名失败" }
                 historyMutating = ""
+            }
+        }
+    }
+
+    fun setProjectArchived(project: HistoryProject, archived: Boolean) {
+        if (!canArchiveHistoryProjects || historyMutating.isNotEmpty()) return
+        val remote = sshTarget?.id
+        historyMutating = project.id
+        historyError = ""
+        worker.execute {
+            val result = runCatching {
+                val payload = JSONObject().put("project_id", project.id).put("archived", archived)
+                if (remote == null) termux.request("/history/project", "POST", payload.put("action", "archive"))
+                else remoteRequest(remote, payload.put("op", "history-project-archive"))
+            }
+            main.post {
+                historyMutating = ""
+                if (sshTarget?.id == remote) result.onSuccess { refreshHistoryProjects() }
+                    .onFailure { historyError = it.message ?: "更新项目归档失败" }
             }
         }
     }

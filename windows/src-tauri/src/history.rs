@@ -61,6 +61,10 @@ pub struct HistoryProject {
     pub id: String,
     pub name: String,
     pub parent_id: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_deserializing)]
+    pub parent_archived: bool,
 }
 
 fn metadata_path(root: &Path) -> PathBuf { root.join("history-metadata.json") }
@@ -110,11 +114,40 @@ fn apply_metadata(root: &Path, rows: &mut [Conversation]) {
     }
 }
 
-pub fn list_projects(root: &Path) -> Vec<HistoryProject> { load_metadata(root).projects }
+// Desktop commands and SSH requests both update the same metadata document.
+static METADATA_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn archived_ancestor<'a>(projects: &'a [HistoryProject], mut id: Option<&'a str>) -> bool {
+    let mut seen = HashSet::new();
+    while let Some(project) = id.and_then(|id| projects.iter().find(|p| p.id == id)) {
+        if project.archived { return true; }
+        if !seen.insert(&project.id) { break; }
+        id = project.parent_id.as_deref();
+    }
+    false
+}
+
+pub fn list_projects(root: &Path) -> Vec<HistoryProject> {
+    let projects = load_metadata(root).projects;
+    projects.iter().cloned().map(|mut project| {
+        project.parent_archived = archived_ancestor(&projects, project.parent_id.as_deref());
+        project.archived |= project.parent_archived;
+        project
+    }).collect()
+}
+
+pub fn archive_project(root: &Path, project_id: &str, archived: bool) -> Result<(), String> {
+    let _guard = METADATA_WRITE.lock().map_err(|_| "历史项目暂时不可用")?;
+    let mut metadata = load_metadata(root);
+    let project = metadata.projects.iter_mut().find(|p| p.id == project_id).ok_or("项目不存在")?;
+    project.archived = archived;
+    save_metadata(root, &metadata)
+}
 
 pub fn rename_session(root: &Path, reference: &str, title: &str) -> Result<(), String> {
     let title = title.trim();
     if reference.is_empty() || title.is_empty() || title.chars().count() > 180 { return Err("对话名称不能为空且不能超过 180 个字符".into()); }
+    let _guard = METADATA_WRITE.lock().map_err(|_| "历史项目暂时不可用")?;
     let mut metadata = load_metadata(root);
     metadata.sessions.entry(reference.to_owned()).or_default().title = Some(title.to_owned());
     save_metadata(root, &metadata)
@@ -123,11 +156,13 @@ pub fn rename_session(root: &Path, reference: &str, title: &str) -> Result<(), S
 pub fn create_project(root: &Path, name: &str, parent_id: Option<String>) -> Result<HistoryProject, String> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 120 { return Err("项目名称不能为空且不能超过 120 个字符".into()); }
+    let _guard = METADATA_WRITE.lock().map_err(|_| "历史项目暂时不可用")?;
     let mut metadata = load_metadata(root);
     if let Some(parent) = parent_id.as_deref() {
+        if archived_ancestor(&metadata.projects, Some(parent)) { return Err("请先取消项目归档".into()); }
         if !metadata.projects.iter().any(|project| project.id == parent) { return Err("父项目不存在".into()); }
     }
-    let project = HistoryProject { id: Uuid::new_v4().to_string(), name: name.to_owned(), parent_id };
+    let project = HistoryProject { id: Uuid::new_v4().to_string(), name: name.to_owned(), parent_id, archived: false, parent_archived: false };
     metadata.projects.push(project.clone());
     save_metadata(root, &metadata)?;
     Ok(project)
@@ -136,6 +171,7 @@ pub fn create_project(root: &Path, name: &str, parent_id: Option<String>) -> Res
 pub fn rename_project(root: &Path, project_id: &str, name: &str) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 120 { return Err("项目名称不能为空且不能超过 120 个字符".into()); }
+    let _guard = METADATA_WRITE.lock().map_err(|_| "历史项目暂时不可用")?;
     let mut metadata = load_metadata(root);
     let project = metadata.projects.iter_mut().find(|project| project.id == project_id).ok_or("项目不存在")?;
     project.name = name.to_owned();
@@ -143,6 +179,7 @@ pub fn rename_project(root: &Path, project_id: &str, name: &str) -> Result<(), S
 }
 
 pub fn delete_project(root: &Path, project_id: &str) -> Result<(), String> {
+    let _guard = METADATA_WRITE.lock().map_err(|_| "历史项目暂时不可用")?;
     let mut metadata = load_metadata(root);
     if metadata.projects.iter().any(|project| project.parent_id.as_deref() == Some(project_id)) { return Err("请先移除子项目".into()); }
     if !metadata.projects.iter().any(|project| project.id == project_id) { return Err("项目不存在".into()); }
@@ -154,8 +191,10 @@ pub fn delete_project(root: &Path, project_id: &str) -> Result<(), String> {
 }
 
 pub fn assign_session_project(root: &Path, reference: &str, project_id: Option<String>) -> Result<(), String> {
+    let _guard = METADATA_WRITE.lock().map_err(|_| "历史项目暂时不可用")?;
     let mut metadata = load_metadata(root);
     if let Some(project) = project_id.as_deref() {
+        if archived_ancestor(&metadata.projects, Some(project)) { return Err("请先取消项目归档".into()); }
         if !metadata.projects.iter().any(|item| item.id == project) { return Err("项目不存在".into()); }
     }
     let entry = metadata.sessions.entry(reference.to_owned()).or_default();
@@ -567,6 +606,36 @@ mod tests {
     use serde_json::json;
     use std::{fs, path::PathBuf};
     use uuid::Uuid;
+
+    #[test]
+    fn project_archive_inheritance_preserves_session_metadata() {
+        use super::{archive_project, assign_session_project, create_project, delete_project, list_projects, load_metadata, rename_session};
+
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let parent = create_project(&root, "Research", None).unwrap();
+        let child = create_project(&root, "Experiment", Some(parent.id.clone())).unwrap();
+        let reference = "test-history-ref";
+        rename_session(&root, reference, "Lab notes").unwrap();
+        assign_session_project(&root, reference, Some(child.id.clone())).unwrap();
+
+        archive_project(&root, &child.id, true).unwrap();
+        archive_project(&root, &parent.id, true).unwrap();
+        let projects = list_projects(&root);
+        assert!(projects.iter().all(|p| p.archived));
+        assert!(projects.iter().find(|p| p.id == child.id).unwrap().parent_archived);
+        assert!(assign_session_project(&root, "other", Some(child.id.clone())).is_err());
+        assert!(delete_project(&root, &parent.id).is_err());
+
+        archive_project(&root, &parent.id, false).unwrap();
+        let projects = list_projects(&root);
+        let restored_child = projects.iter().find(|p| p.id == child.id).unwrap();
+        assert!(restored_child.archived && !restored_child.parent_archived);
+        delete_project(&root, &child.id).unwrap();
+        let metadata = load_metadata(&root);
+        assert_eq!(metadata.sessions[reference].title.as_deref(), Some("Lab notes"));
+        assert!(metadata.sessions[reference].project_id.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn instructions_are_not_a_conversation_title() {

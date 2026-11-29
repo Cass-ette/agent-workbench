@@ -439,6 +439,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
     var showArchived by remember { mutableStateOf(false) }
     var historyView by remember { mutableStateOf(if (allProjects) "recent" else "directory") }
     var directory by remember { mutableStateOf<List<String>?>(if (allProjects) null else emptyList()) }
+    var archivedProjects by remember { mutableStateOf(false) }
     var selectedProjectId by remember { mutableStateOf<String?>(null) }
     var renameEntry by remember { mutableStateOf<LocalConversation?>(null) }
     var renameText by remember { mutableStateOf("") }
@@ -461,7 +462,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
     val prefix = directory
     val rows = when (historyView) {
         "directory" -> if (prefix == null) matches else matches.filter { parts(it) == prefix }
-        "project" -> matches.filter { it.projectId == selectedProjectId }
+        "project" -> if (selectedProjectId == null && archivedProjects) emptyList() else matches.filter { it.projectId == selectedProjectId }
         else -> matches
     }
     val folders = if (historyView != "directory" || prefix == null) emptyList() else matches.mapNotNull { row ->
@@ -478,6 +479,9 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
         }
         append(null, 0)
         result
+    }
+    LaunchedEffect(model.historyProjects, archivedProjects) {
+        if (model.historyProjects.none { it.id == selectedProjectId && it.archived == archivedProjects }) selectedProjectId = null
     }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(shape = RoundedCornerShape(20.dp), tonalElevation = 6.dp,
@@ -509,17 +513,22 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                 Text(prefix.joinToString("/", prefix = "/"), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
             }
             if (historyView == "project") {
-                if (model.historyProjects.isEmpty()) Text("还没有项目；可以从上方新建项目。", style = MaterialTheme.typography.bodySmall)
+                if (model.canArchiveHistoryProjects) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = !archivedProjects, onClick = { archivedProjects = false }, label = { Text("活跃项目") })
+                    FilterChip(selected = archivedProjects, onClick = { archivedProjects = true }, label = { Text("已归档项目") })
+                } else if (!model.localExecution) Text("项目归档需要更新电脑工作台", style = MaterialTheme.typography.labelSmall)
+                if (archivedProjects && flatProjects.none { it.first.archived }) Text("没有已归档项目")
+                else if (model.historyProjects.isEmpty()) Text("还没有项目；可以从上方新建项目。", style = MaterialTheme.typography.bodySmall)
                 else {
                     Text("项目树", style = MaterialTheme.typography.titleSmall)
                     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 180.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        item {
+                        if (!archivedProjects) item {
                             TextButton(onClick = { selectedProjectId = null }, modifier = Modifier.fillMaxWidth()) {
                                 Text("未分类", modifier = Modifier.weight(1f), color = if (selectedProjectId == null) MaterialTheme.colorScheme.primary else LocalContentColor.current)
                                 Text("${matches.count { it.projectId == null }} 条")
                             }
                         }
-                        items(flatProjects, key = { "project:${it.first.id}" }) { (project, depth) ->
+                        items(flatProjects.filter { it.first.archived == archivedProjects }, key = { "project:${it.first.id}" }) { (project, depth) ->
                             Row(Modifier.fillMaxWidth().padding(start = (depth * 16).dp), verticalAlignment = Alignment.CenterVertically) {
                                 TextButton(onClick = { selectedProjectId = project.id }, modifier = Modifier.weight(1f)) {
                                     Text(project.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -527,9 +536,26 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                                     Spacer(Modifier.width(6.dp)); Text("${matches.count { it.projectId == project.id }} 条", style = MaterialTheme.typography.labelSmall)
                                 }
                                 if (model.canManageHistoryProjects) {
-                                    TextButton(onClick = { createProjectParent = project.id; createProjectName = ""; createProjectOpen = true }) { Text("子项目") }
-                                    TextButton(onClick = { renameProject = project; renameProjectText = project.name }) { Text("改名") }
-                                    TextButton(onClick = { deleteProject = project }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                                    var actionsOpen by remember { mutableStateOf(false) }
+                                    Box {
+                                        TextButton(onClick = { actionsOpen = true }, enabled = model.historyMutating.isEmpty()) { Text("管理") }
+                                        DropdownMenu(expanded = actionsOpen, onDismissRequest = { actionsOpen = false }) {
+                                            if (!project.archived) {
+                                                DropdownMenuItem(text = { Text("新建子项目") }, onClick = { actionsOpen = false; createProjectParent = project.id; createProjectName = ""; createProjectOpen = true })
+                                                DropdownMenuItem(text = { Text("改名") }, onClick = { actionsOpen = false; renameProject = project; renameProjectText = project.name })
+                                            }
+                                            if (model.canArchiveHistoryProjects) {
+                                                DropdownMenuItem(text = { Text(when {
+                                                    project.parentArchived -> "随父项目归档"
+                                                    project.archived -> "取消项目归档"
+                                                    else -> "归档项目"
+                                                }) }, enabled = !project.parentArchived, onClick = { actionsOpen = false; model.setProjectArchived(project, !project.archived) })
+                                            }
+                                            if ((project.archived || !model.canArchiveHistoryProjects) && !project.parentArchived && model.historyProjects.none { it.parentId == project.id }) {
+                                                DropdownMenuItem(text = { Text("删除分类", color = MaterialTheme.colorScheme.error) }, onClick = { actionsOpen = false; deleteProject = project })
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -567,7 +593,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                                     TextButton(onClick = { menuOpen = true }, enabled = model.historyMutating.isEmpty()) { Text("归类") }
                                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                                         DropdownMenuItem(text = { Text("未分类") }, onClick = { menuOpen = false; model.assignHistoryProject(row, null) })
-                                        model.historyProjects.forEach { project ->
+                                        model.historyProjects.filterNot { it.archived }.forEach { project ->
                                             DropdownMenuItem(text = { Text(project.name) }, onClick = { menuOpen = false; model.assignHistoryProject(row, project.id) })
                                         }
                                     }
@@ -597,7 +623,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
         confirmButton = { TextButton(onClick = { model.renameHistoryProject(project, renameProjectText); renameProject = null }) { Text("保存") } },
         dismissButton = { TextButton(onClick = { renameProject = null }) { Text("取消") } }) }
     deleteProject?.let { project -> AlertDialog(onDismissRequest = { deleteProject = null }, title = { Text("删除项目？") },
-        text = { Text("删除“${project.name}”不会删除会话。项目必须没有子项目。") },
+        text = { Text("“${project.name}”中的对话将转入「未分类」，仍可从历史列表恢复。") },
         confirmButton = { TextButton(onClick = { model.deleteHistoryProject(project); deleteProject = null }) { Text("删除", color = MaterialTheme.colorScheme.error) } },
         dismissButton = { TextButton(onClick = { deleteProject = null }) { Text("取消") } }) }
 }

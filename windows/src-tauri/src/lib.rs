@@ -703,6 +703,13 @@ async fn create_history_project(app: tauri::AppHandle, name: String, parent_id: 
 }
 
 #[tauri::command]
+async fn set_history_project_archived(app: tauri::AppHandle, project_id: String, archived: bool) -> Result<(), String> {
+    let root = app.path().app_config_dir().map_err(|error| error.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || history::archive_project(&root, &project_id, archived))
+        .await.map_err(|_| "更新项目归档失败".to_string())?
+}
+
+#[tauri::command]
 async fn rename_history_project(app: tauri::AppHandle, project_id: String, name: String) -> Result<(), String> {
     let root = app.path().app_config_dir().map_err(|error| error.to_string())?;
     tauri::async_runtime::spawn_blocking(move || history::rename_project(&root, &project_id, &name))
@@ -1283,6 +1290,7 @@ pub fn run() {
             rename_history,
             create_history_project,
             rename_history_project,
+            set_history_project_archived,
             delete_history_project,
             assign_history_project,
             write_terminal,

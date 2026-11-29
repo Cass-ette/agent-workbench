@@ -521,7 +521,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.command == "GET" and uri.path == "/health":
                 return self.reply(200, {"service": "agent-workbench-termux", "version": self.server.version,
-                                        "build": self.server.build, "capabilities": ["pty", "ssh", "ssh-pairing", "ssh-address-verification", "remote-workbench", "remote-connection-state", "debian-runtime", "debian-shell", "linux-vm", "vm-agent", "versioned-runtime", "usage", "history", "history-actions", "history-archive", "history-projects", "tool-bridge"]})
+                                        "build": self.server.build, "capabilities": ["pty", "ssh", "ssh-pairing", "ssh-address-verification", "remote-workbench", "remote-connection-state", "debian-runtime", "debian-shell", "linux-vm", "vm-agent", "versioned-runtime", "usage", "history", "history-actions", "history-archive", "history-projects", "history-project-archive", "tool-bridge"]})
             if self.command == "GET" and uri.path == "/usage":
                 return self.reply(200, usage_snapshot())
             if self.command == "GET" and uri.path == "/tools":
@@ -561,7 +561,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"archived": payload["archived"]})
             if self.command == "GET" and uri.path == "/history/projects":
                 history, _, _ = history_context(Path.home())
-                return self.reply(200, {"projects": history.load_metadata(Path.home() / ".local/share/agent-workbench")["projects"]})
+                root = Path.home() / ".local/share/agent-workbench"
+                projects = history.project_listing(history.load_metadata(root), root)
+                if parse_qs(uri.query).get("archive") != ["all"]:
+                    projects = [p for p in projects if not p["archived"]]
+                return self.reply(200, {"projects": projects})
             if self.command == "POST" and uri.path == "/history/rename":
                 history, _, _ = history_context(Path.home())
                 history.rename_session(payload.get("history_ref"), payload.get("title"), Path.home() / ".local/share/agent-workbench")
@@ -572,6 +576,9 @@ class Handler(BaseHTTPRequestHandler):
                 action = payload.get("action")
                 if action == "create": value = history.create_project(payload.get("name"), payload.get("parent_id"), root)
                 elif action == "rename": value = history.rename_project(payload.get("project_id"), payload.get("name"), root)
+                elif action == "archive":
+                    history.set_project_archived(payload.get("project_id"), payload.get("archived"), root)
+                    value = {"archived": payload["archived"]}
                 elif action == "delete": history.delete_project(payload.get("project_id"), root); value = {"deleted": True}
                 elif action == "assign": history.assign_session_project(payload.get("history_ref"), payload.get("project_id"), root); value = {"assigned": True}
                 else: raise ValueError("历史项目操作无效")

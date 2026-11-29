@@ -416,6 +416,24 @@ fi
                 payload["archived"] = False
                 self.assertFalse(call("/history/archive", payload)["archived"])
                 self.assertEqual(call("/history?scope=all")["sessions"][0]["history_ref"], row["history_ref"])
+                def project(action, **fields):
+                    return call("/history/project", {"action": action, **fields})
+
+                parent = project("create", name="Research")["project"]["id"]
+                child = project("create", name="Experiment", parent_id=parent)["project"]["id"]
+                project("assign", history_ref=row["history_ref"], project_id=child)
+                project("archive", project_id=child, archived=True)
+                project("archive", project_id=parent, archived=True)
+                self.assertEqual(call("/history/projects")["projects"], [])
+                projects = {p["id"]: p for p in call("/history/projects?archive=all")["projects"]}
+                self.assertTrue(projects[child]["parent_archived"])
+                self.assertEqual(call("/history?scope=all")["sessions"][0]["project_id"], child)
+                project("archive", project_id=parent, archived=False)
+                self.assertEqual([p["id"] for p in call("/history/projects")["projects"]], [parent])
+                project("delete", project_id=child)
+                unclassified = call("/history?scope=all")["sessions"][0]
+                self.assertFalse(unclassified.get("project_id"))
+                self.assertEqual(unclassified["history_ref"], row["history_ref"])
                 self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), original)
             finally:
                 server.shutdown(); server.server_close()

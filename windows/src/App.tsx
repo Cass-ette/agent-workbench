@@ -98,6 +98,8 @@ interface HistoryProject {
   id: string;
   name: string;
   parent_id?: string | null;
+  archived?: boolean;
+  parent_archived?: boolean;
 }
 
 interface Session extends TerminalInfo {
@@ -152,6 +154,7 @@ function App() {
   const [showSSHConnection, setShowSSHConnection] = useState(false);
   const [historyByDirectory, setHistoryByDirectory] = useState(false);
   const [historyView, setHistoryView] = useState<"recent" | "directory" | "project">("recent");
+  const [archivedProjects, setArchivedProjects] = useState(false);
   const [historyProjects, setHistoryProjects] = useState<HistoryProject[]>([]);
   const [historyScope, setHistoryScope] = useState<"workspace" | "global">("workspace");
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -557,6 +560,7 @@ function App() {
     if (scope === "workspace" && !config.workspace.trim()) { setError("请先选择项目目录。"); return; }
     setHistoryScope(scope);
     setHistoryByDirectory(false);
+    setArchivedProjects(false);
     setHistoryView("recent");
     setHistoryArchived(false);
     setHistoryQuery("");
@@ -623,6 +627,22 @@ function App() {
       const project = await invoke<HistoryProject>("create_history_project", { name, parentId: parentId ?? null });
       setHistoryProjects((items) => [...items, project]);
     } catch (cause) { setHistoryError(errorMessage(cause)); }
+  }
+
+  async function changeProject(project: HistoryProject, action: "archive" | "delete") {
+    if (historyArchiveBusy) return;
+    if (action === "delete" && !window.confirm(`删除分类“${project.name}”？其中的对话将转入「未分类」。`)) return;
+    setHistoryArchiveBusy(project.id);
+    try {
+      if (action === "delete") {
+        await invoke("delete_history_project", { projectId: project.id });
+        setHistory((items) => items.map((row) => row.project_id === project.id ? { ...row, project_id: undefined, project_path: undefined } : row));
+      } else {
+        await invoke("set_history_project_archived", { projectId: project.id, archived: !project.archived });
+      }
+      setHistoryProjects(await invoke<HistoryProject[]>("list_history_projects"));
+    } catch (cause) { setHistoryError(errorMessage(cause)); }
+    finally { setHistoryArchiveBusy(""); }
   }
 
   function selectHistory(entry: LocalConversation) {
@@ -1030,6 +1050,8 @@ function App() {
               <button aria-pressed={historyView === "project"} onClick={() => { setHistoryView("project"); setHistoryByDirectory(false); }}>按项目</button>
             </div>}
             {historyScope === "global" && historyView === "project" && <div className="history-project-actions">
+              <button aria-pressed={!archivedProjects} onClick={() => setArchivedProjects(false)}>活跃项目</button>
+              <button aria-pressed={archivedProjects} onClick={() => setArchivedProjects(true)}>已归档项目</button>
               <button className="secondary-button" onClick={() => void createHistoryProject()}>新建项目</button>
             </div>}
             <label className="dialog-field">
@@ -1040,7 +1062,7 @@ function App() {
             <div className="history-list">
               {historyLoading ? <p>正在读取本地会话…</p> : historyError ? <p role="alert">{historyError}</p>
                 : historyView === "project" ? <HistoryProjectOutline
-                    rows={matchingHistory} projects={historyProjects} profiles={config.profiles}
+                    archivedProjects={archivedProjects} onChangeProject={changeProject} rows={matchingHistory} projects={historyProjects} profiles={config.profiles}
                     onSelect={selectHistory} onArchive={(entry) => void archiveHistory(entry)}
                     onRename={(entry) => void renameHistory(entry)} onAssign={(entry, projectId) => void assignHistoryProject(entry, projectId)}
                     onCreateChild={(projectId) => void createHistoryProject(projectId)} archiving={Boolean(historyArchiveBusy)} />
@@ -1154,21 +1176,28 @@ function HistoryOutline({ rows, profiles, onSelect, onArchive, onRename, archivi
   </>;
 }
 
-function HistoryProjectOutline({ rows, projects, profiles, onSelect, onArchive, onRename, onAssign, onCreateChild, archiving }: {
+function HistoryProjectOutline({ rows, projects, profiles, onSelect, onArchive, onRename, onAssign, onCreateChild, archivedProjects, onChangeProject, archiving }: {
   rows: LocalConversation[]; projects: HistoryProject[]; profiles: KeyProfile[];
   onSelect: (entry: LocalConversation) => void; onArchive: (entry: LocalConversation) => void;
   onRename: (entry: LocalConversation) => void; onAssign: (entry: LocalConversation, projectId: string) => void;
   onCreateChild: (projectId: string) => void; archiving: boolean;
+  archivedProjects: boolean; onChangeProject: (project: HistoryProject, action: "archive" | "delete") => void;
 }) {
   const children = (parentId?: string | null) => projects.filter((project) => (project.parent_id ?? undefined) === (parentId ?? undefined));
   const renderProject = (project: HistoryProject) => <details key={project.id} open className="history-directory">
-    <summary><FolderOpen size={16} /> <strong>{project.name}</strong> <button className="history-archive-button" onClick={(event) => { event.preventDefault(); onCreateChild(project.id); }}>新建子项目</button></summary>
+    <summary><FolderOpen size={16} /> <strong>{project.name}</strong></summary>
+    {!project.archived && <button onClick={() => onCreateChild(project.id)}>新建子项目</button>}
+    {project.parent_archived ? <small>随父项目归档</small> :
+      <button disabled={archiving} onClick={() => onChangeProject(project, "archive")}>{project.archived ? "取消项目归档" : "归档项目"}</button>}
+    {project.archived && !project.parent_archived && !children(project.id).length &&
+      <button disabled={archiving} onClick={() => onChangeProject(project, "delete")}>删除分类</button>}
     <div className="history-directory-children">
       {rows.filter((entry) => entry.project_id === project.id).map((entry) => <HistoryProjectRow key={entry.history_ref} entry={entry} projects={projects} profiles={profiles} onSelect={onSelect} onArchive={onArchive} onRename={onRename} onAssign={onAssign} archiving={archiving} />)}
-      {children(project.id).map(renderProject)}
+      {children(project.id).filter((p) => !!p.archived === archivedProjects).map(renderProject)}
     </div>
   </details>;
-  return <>{children().map(renderProject)}{rows.filter((entry) => !entry.project_id).map((entry) => <HistoryProjectRow key={entry.history_ref} entry={entry} projects={projects} profiles={profiles} onSelect={onSelect} onArchive={onArchive} onRename={onRename} onAssign={onAssign} archiving={archiving} />)}</>;
+  const roots = archivedProjects ? projects.filter((p) => p.archived && !p.parent_archived) : children().filter((p) => !p.archived);
+  return <>{archivedProjects && !roots.length && <p>没有已归档项目</p>}{roots.map(renderProject)}{!archivedProjects && rows.filter((entry) => !entry.project_id).map((entry) => <HistoryProjectRow key={entry.history_ref} entry={entry} projects={projects} profiles={profiles} onSelect={onSelect} onArchive={onArchive} onRename={onRename} onAssign={onAssign} archiving={archiving} />)}</>;
 }
 
 function HistoryProjectRow({ entry, projects, profiles, onSelect, onArchive, onRename, onAssign, archiving }: {
@@ -1180,7 +1209,7 @@ function HistoryProjectRow({ entry, projects, profiles, onSelect, onArchive, onR
     <strong>{entry.title}</strong><small>{entry.client === "codex" ? "Codex" : "Claude"} · {entry.model || "模型未知"} · {entry.scope === "global" ? "系统 CLI" : (profiles.find((profile) => profile.id === entry.profile_id)?.name ?? (entry.profile_name || "来源配置未知"))} · {new Date(entry.updated_at * 1000).toLocaleString()}</small>
     {entry.preview && <small>{entry.preview}</small>}<small title={entry.workspace}>{entry.workspace || "项目目录未知"}</small>
   </button>
-  <select aria-label="归类到项目" value={entry.project_id ?? ""} onChange={(event) => onAssign(entry, event.currentTarget.value)}><option value="">未分类</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select>
+  <select aria-label="归类到项目" value={entry.project_id ?? ""} onChange={(event) => onAssign(entry, event.currentTarget.value)}><option value="">未分类</option>{projects.filter((p) => !p.archived || p.id === entry.project_id).map((project) => <option disabled={project.archived} key={project.id} value={project.id}>{project.name}</option>)}</select>
   <button className="history-archive-button" onClick={() => onRename(entry)}>重命名</button>
   <button className="history-archive-button" disabled={archiving} onClick={() => onArchive(entry)}>{entry.archived ? "取消归档" : "归档"}</button></div>;
 }

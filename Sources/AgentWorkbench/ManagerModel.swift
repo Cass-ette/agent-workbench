@@ -88,6 +88,9 @@ struct HistoryProject: Decodable, Identifiable, Equatable {
     let id: String
     var name: String
     let parent_id: String?
+    let path: String
+    let archived: Bool
+    let parent_archived: Bool
 }
 
 private struct HistoryListResponse: Decodable {
@@ -1524,7 +1527,7 @@ final class ManagerModel: ObservableObject {
     func loadHistoryProjects() async {
         guard let backend else { return }
         do {
-            let data = try await backend.run(["history-projects"])
+            let data = try await backend.run(["history-projects", "--include-archived"])
             historyProjects = try JSONDecoder().decode(HistoryProjectsResponse.self, from: data).projects
         } catch { historyProjects = [] }
     }
@@ -1563,6 +1566,24 @@ final class ManagerModel: ObservableObject {
             historySessions = try JSONDecoder().decode(HistoryListResponse.self, from: data).sessions
             await loadHistoryProjects()
         } catch { historyError = error.localizedDescription }
+    }
+
+    func setHistoryProjectArchived(_ project: HistoryProject, archived: Bool) async {
+        guard let backend else { return }
+        do {
+            let payload = try JSONSerialization.data(withJSONObject: ["project_id": project.id, "archived": archived])
+            _ = try await backend.run(["history-project-archive-stdin"], stdin: payload)
+            await loadHistoryProjects()
+        } catch { setError("调整项目归档失败：\(error.localizedDescription)") }
+    }
+
+    func deleteHistoryProject(_ project: HistoryProject) async {
+        guard let backend else { return }
+        do {
+            let payload = try JSONSerialization.data(withJSONObject: ["project_id": project.id])
+            _ = try await backend.run(["history-project-delete-stdin"], stdin: payload)
+            await showHistoryData()
+        } catch { setError("删除项目分类失败：\(error.localizedDescription)") }
     }
 
     func createHistoryProject(name: String, parentID: String?) async {

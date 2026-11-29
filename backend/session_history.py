@@ -461,12 +461,52 @@ def _require_project(metadata: dict, project_id: str) -> dict:
     raise ValueError("找不到该项目。")
 
 
+def project_listing(metadata: dict, root: Path) -> list[dict]:
+    projects = {p["id"]: p for p in metadata["projects"]}
+    archive = root / "history-project-archive"
+    archived = {p.name for p in archive.iterdir() if p.is_file()} if archive.is_dir() else set()
+    listing = []
+    for project in projects.values():
+        lineage = []
+        seen = set()
+        node = project
+        while node and node["id"] not in seen:
+            seen.add(node["id"])
+            lineage.append(node["name"])
+            node = projects.get(node["parent_id"])
+        listing.append({**project, "path": "/".join(reversed(lineage)),
+                        "archived": bool(seen & archived),
+                        "parent_archived": bool((seen - {project["id"]}) & archived)})
+    return listing
+
+
+def require_active_project(metadata: dict, project_id: str, root: Path) -> None:
+    _require_project(metadata, project_id)
+    if any(p["id"] == project_id and p["archived"] for p in project_listing(metadata, root)):
+        raise ValueError("请先取消项目归档。")
+
+
+def set_project_archived(project_id: str, archived: bool, root: Path) -> None:
+    _require_project(load_metadata(root), project_id)
+    if not isinstance(archived, bool):
+        raise ValueError("项目归档状态无效。")
+    archive = root / "history-project-archive"
+    marker = archive / project_id
+    if archive.is_symlink() or marker.is_symlink():
+        raise ValueError("项目归档路径无效。")
+    if archived:
+        archive.mkdir(mode=0o700, exist_ok=True)
+        marker.touch(mode=0o600, exist_ok=True)
+    else:
+        marker.unlink(missing_ok=True)
+
+
 def create_project(name: str, parent_id: str | None, root: Path) -> dict:
     if not isinstance(name, str) or not name.strip() or len(name.strip()) > MAX_PROJECT_NAME_CHARS:
         raise ValueError("项目名称不能为空且不能超过 120 个字符。")
     metadata = load_metadata(root)
     if parent_id is not None:
-        _require_project(metadata, parent_id)
+        require_active_project(metadata, parent_id, root)
     project = {"id": str(uuid4()), "name": name.strip(), "parent_id": parent_id}
     metadata["projects"].append(project)
     save_metadata(root, metadata)
@@ -494,13 +534,16 @@ def delete_project(project_id: str, root: Path) -> None:
         if entry.get("project_id") == project_id:
             entry.pop("project_id", None)
     save_metadata(root, metadata)
+    archive = root / "history-project-archive"
+    if not archive.is_symlink():
+        (archive / project_id).unlink(missing_ok=True)
 
 
 def assign_session_project(reference: str, project_id: str | None, root: Path) -> None:
     reference = _require_reference(reference)
     metadata = load_metadata(root)
     if project_id is not None:
-        _require_project(metadata, project_id)
+        require_active_project(metadata, project_id, root)
     entry = metadata["sessions"].setdefault(reference, {})
     if project_id is None:
         entry.pop("project_id", None)

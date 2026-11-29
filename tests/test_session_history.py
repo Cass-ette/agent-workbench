@@ -9,6 +9,33 @@ import session_history
 
 
 class SessionHistoryTests(unittest.TestCase):
+    def test_project_archive_keeps_children_and_assignments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parent = session_history.create_project("研究", None, root)["id"]
+            child = session_history.create_project("实验", parent, root)["id"]
+            ref = "1" * 32
+            session_history.assign_session_project(ref, child, root)
+            session_history.set_project_archived(parent, True, root)
+            projects = session_history.project_listing(session_history.load_metadata(root), root)
+            self.assertTrue(all(p["archived"] for p in projects))
+            self.assertTrue(projects[1]["parent_archived"])
+            with self.assertRaises(ValueError):
+                session_history.assign_session_project("2" * 32, child, root)
+            self.assertEqual(session_history.apply_metadata([{"history_ref": ref}], root)[0]["project_path"], "研究/实验")
+            session_history.set_project_archived(parent, False, root)
+            self.assertFalse(any(p["archived"] for p in session_history.project_listing(session_history.load_metadata(root), root)))
+            session_history.set_project_archived(child, True, root)
+            session_history.set_project_archived(parent, True, root)
+            session_history.set_project_archived(parent, False, root)
+            self.assertTrue(session_history.project_listing(session_history.load_metadata(root), root)[1]["archived"])
+            session_history.rename_session(ref, "记录", root)
+            session_history.delete_project(child, root)
+            row = session_history.apply_metadata([{"history_ref": ref}], root)[0]
+            self.assertIsNone(row["project_id"])
+            self.assertEqual(row["title"], "记录")
+            self.assertFalse((root / "history-project-archive" / child).exists())
+
     def test_archive_survives_rescan_and_preserves_original_history_and_restore_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary) / "codex"

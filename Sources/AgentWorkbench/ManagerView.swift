@@ -574,6 +574,7 @@ private struct HistoryPickerSheet: View {
         return model.historySessions.filter {
             $0.isArchived == showArchived && (query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)
                 || ($0.preview?.localizedCaseInsensitiveContains(query) ?? false)
+                || ($0.project_path?.localizedCaseInsensitiveContains(query) ?? false)
                 || $0.workspace.localizedCaseInsensitiveContains(query)
                 || $0.profile_name.localizedCaseInsensitiveContains(query)
                 || $0.model.localizedCaseInsensitiveContains(query))
@@ -581,6 +582,8 @@ private struct HistoryPickerSheet: View {
     }
 
     @State private var byDirectory = false
+    @State private var showArchivedProjects = false
+    @State private var projectToDelete: HistoryProject?
     @State private var byProject = false
     @State private var renameEntry: LocalHistoryEntry?
     @State private var renameDraft = ""
@@ -630,6 +633,14 @@ private struct HistoryPickerSheet: View {
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 10)
+            if byProject {
+                Picker("项目状态", selection: $showArchivedProjects) {
+                    Text("活跃项目").tag(false)
+                    Text("已归档项目").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+            }
             TextField("搜索标题、项目或配置", text: $query)
                 .textFieldStyle(.roundedBorder)
                 .padding(.horizontal, 16)
@@ -639,17 +650,42 @@ private struct HistoryPickerSheet: View {
             } else if !model.historyError.isEmpty {
                 ContentUnavailableView("读取历史失败", systemImage: "exclamationmark.circle",
                                       description: Text(model.historyError))
-            } else if filtered.isEmpty {
+            } else if filtered.isEmpty && !byProject {
                 ContentUnavailableView("没有找到本地历史", systemImage: "clock.arrow.circlepath",
                                       description: Text("目前没有可供 Claude 或 Codex 恢复的本机会话。"))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
                     if byProject {
-                        ForEach(Array(projectGroups.enumerated()), id: \.offset) { _, group in
-                            Section(group.key.isEmpty ? "未分类" : group.key) {
-                                ForEach(group.value) { entry in conversation(entry) }
+                        let groups = groupedSessions
+                        let projects = visibleProjects(in: groups)
+                        ForEach(projects) { project in
+                            Section {
+                                ForEach(groups[project.id] ?? []) { entry in conversation(entry) }
+                            } header: {
+                                HStack {
+                                    Text(project.path)
+                                    Spacer()
+                                    if project.parent_archived {
+                                        Text("随父项目归档").foregroundStyle(.secondary)
+                                    } else {
+                                        Button(project.archived ? "取消项目归档" : "归档项目") {
+                                            Task { await model.setHistoryProjectArchived(project, archived: !project.archived) }
+                                        }
+                                        .buttonStyle(.borderless)
+                                        if project.archived && !model.historyProjects.contains(where: { $0.parent_id == project.id }) {
+                                            Button("删除分类", role: .destructive) { projectToDelete = project }
+                                                .buttonStyle(.borderless)
+                                        }
+                                    }
+                                }
                             }
+                        }
+                        if !showArchivedProjects, let entries = groups[""] {
+                            Section("未分类") { ForEach(entries) { entry in conversation(entry) } }
+                        }
+                        if projects.isEmpty && (showArchivedProjects || groups[""] == nil) {
+                            Text(showArchivedProjects ? "没有已归档项目" : "没有符合条件的项目").foregroundStyle(.secondary)
                         }
                     } else if byDirectory {
                         OutlineGroup(HistoryNode.outline(filtered), children: \.children) { node in
@@ -667,6 +703,14 @@ private struct HistoryPickerSheet: View {
             }
         }
         .frame(minWidth: 620, minHeight: 440)
+        .alert("删除项目分类？", isPresented: Binding(get: { projectToDelete != nil }, set: { if !$0 { projectToDelete = nil } }), presenting: projectToDelete) { project in
+            Button("取消", role: .cancel) {}
+            Button("删除分类", role: .destructive) {
+                Task { await model.deleteHistoryProject(project) }
+            }
+        } message: { project in
+            Text("“\(project.path)”中的对话将归入“未分类”，仍可从历史列表恢复。")
+        }
         .alert("重命名会话", isPresented: Binding(get: { renameEntry != nil }, set: { if !$0 { renameEntry = nil } })) {
             TextField("会话名称", text: $renameDraft)
             Button("取消", role: .cancel) { renameEntry = nil }
@@ -678,7 +722,7 @@ private struct HistoryPickerSheet: View {
             TextField("项目名称", text: $newProjectName)
             Picker("父项目", selection: $newProjectParent) {
                 Text("无（顶层项目）").tag("")
-                ForEach(model.historyProjects) { project in Text(project.name).tag(project.id) }
+                ForEach(activeProjects) { project in Text(project.path).tag(project.id) }
             }
             Button("取消", role: .cancel) { newProjectName = "" }
             Button("创建") {
@@ -689,9 +733,17 @@ private struct HistoryPickerSheet: View {
         }
     }
 
-    private var projectGroups: [(key: String, value: [LocalHistoryEntry])] {
-        Dictionary(grouping: filtered) { $0.project_path ?? "" }
-            .sorted { $0.key.localizedStandardCompare($1.key) == .orderedAscending }
+    private var activeProjects: [HistoryProject] { model.historyProjects.filter { !$0.archived } }
+
+    private var groupedSessions: [String: [LocalHistoryEntry]] {
+        Dictionary(grouping: filtered) { $0.project_id ?? "" }
+    }
+
+    private func visibleProjects(in groups: [String: [LocalHistoryEntry]]) -> [HistoryProject] {
+        return model.historyProjects.filter { project in
+            project.archived == showArchivedProjects && (groups[project.id] != nil ||
+                (model.historyScope == "global" && (query.isEmpty || project.path.localizedCaseInsensitiveContains(query))))
+        }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
 
     private func conversation(_ entry: LocalHistoryEntry) -> some View {
@@ -733,8 +785,8 @@ private struct HistoryPickerSheet: View {
         .help("只改变历史列表显示；保留对话内容、原配置和正在运行的终端。")
         Menu {
             Button("未分类") { Task { await model.assignHistoryProject(entry, projectID: nil) } }
-            ForEach(model.historyProjects) { project in
-                Button(project.name) { Task { await model.assignHistoryProject(entry, projectID: project.id) } }
+            ForEach(activeProjects) { project in
+                Button(project.path) { Task { await model.assignHistoryProject(entry, projectID: project.id) } }
             }
         } label: { Image(systemName: "folder") }
         .help("整理到项目")

@@ -40,7 +40,7 @@ jobs:
           CHANNEL: ${{ inputs.channel || 'preview' }}
           STABLE_VERSION: ${{ inputs.stable_version }}
           BETA_TARGET: '1.2.0'
-          BETA_FIRST_RUN: '57'
+          BETA_FIRST_RUN: '58'
           PLATFORM: ${{ inputs.preview_platform || 'all' }}
           PUSH_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
@@ -100,7 +100,8 @@ jobs:
   windows:
     env:
       WORKBENCH_RELEASE_VERSION: ${{ needs.configure.outputs.release_version }}
-    if: needs.configure.outputs.platform != 'macos' || contains(github.event.head_commit.message, 'Test-Platforms: all')
+    if: >-
+      needs.configure.outputs.platform != 'macos' || contains(github.event.head_commit.message, 'Test-Platforms: all')
     needs: configure
     runs-on: windows-latest
     timeout-minutes: 60
@@ -149,7 +150,8 @@ jobs:
   android:
     env:
       WORKBENCH_RELEASE_VERSION: ${{ needs.configure.outputs.release_version }}
-    if: needs.configure.outputs.platform == 'all' || contains(github.event.head_commit.message, 'Test-Platforms: all')
+    if: >-
+      needs.configure.outputs.platform == 'all' || contains(github.event.head_commit.message, 'Test-Platforms: all')
     needs: configure
     runs-on: ubuntu-latest
     timeout-minutes: 45

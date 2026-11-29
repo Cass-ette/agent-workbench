@@ -1,17 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { version } from "../package.json";
+import metadata from "../package.json";
+
+const version = (metadata as { workbenchReleaseVersion?: string }).workbenchReleaseVersion ?? metadata.version;
 
 const releasePage = "https://github.com/Cass-ette/agent-workbench/releases";
-const key = "workbench.update." + version;
+const key = "workbench.update." + metadata.version;
 
 function storageKeyForChannel(channel: string): string {
   return channel === "stable" ? key : key + ".preview";
 }
 
 interface Available {
-  package: { version: string; sha256: string; channel?: string };
+  package: { version: string; release_version?: string; sha256: string; channel?: string };
   notes: string;
 }
 
@@ -130,7 +132,7 @@ export function WorkbenchUpdate({ running }: { running: number }) {
     <button className="secondary-button update-entry" onClick={() => {
       setVisible(true);
       if (!available) void check(true);
-    }}>{available ? `${available.package.version.startsWith("0.") ? "测试版" : "新版"} ${available.package.version}` : "检查更新"}</button>
+    }}>{available ? `${available.package.channel === "preview" ? "测试版" : "新版"} ${available.package.release_version ?? available.package.version}` : "检查更新"}</button>
 
     {visible && (
       <div className="dialog-backdrop" onKeyDown={(event) => {
@@ -140,8 +142,8 @@ export function WorkbenchUpdate({ running }: { running: number }) {
           <h2>工作台更新</h2>
           <label className="update-channel-toggle"><input type="checkbox" checked={preview} disabled={state !== "idle"} onChange={event => setPreviewChannel(event.target.checked)} /> 接收测试版更新</label>
           <p>{preview ? "测试版通道 · 可能包含未完成改动" : "稳定版通道"}</p>
-          {available?.package.version.startsWith("0.") && <p>测试版 · 可下载安装</p>}
-          <p>当前版本 {version}{available && ` · 新版本 ${available.package.version}`}</p>
+          {available?.package.channel === "preview" && <p>测试版 · 可下载安装</p>}
+          <p>当前版本 {version}{available && ` · 新版本 ${available.package.release_version ?? available.package.version}`}</p>
           {available && <div className="update-notes">{available.notes || "此版本暂无更新说明。"}</div>}
           {state === "downloading" && <progress aria-label="下载进度" max={100} value={progress} />}
           {state === "ready" && <p>{running > 0 ? `还有 ${running} 个终端正在运行，可以稍后安装。` : "安装程序打开后，工作台将退出。"}</p>}

@@ -22,7 +22,24 @@ enum ReleaseFeed {
     static let manifestURL = stableManifestURL
     static let url = URL(string: "https://api.github.com/repos/Cass-ette/agent-workbench/releases?per_page=20")!
 
-    static func isPreview(_ version: String) -> Bool { version.split(separator: ".").first == "0" }
+    // The normalized order also makes a final release newer than its last RC.
+    static func versionOrder(_ version: String) -> [Int]? {
+        let parts = version.components(separatedBy: "-")
+        func number(_ value: String) -> Int? {
+            guard value == "0" || value.first != "0",
+                  !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            return Int(value)
+        }
+        let core = parts[0].components(separatedBy: ".")
+        let values = core.compactMap(number)
+        guard core.count == 3, values.count == 3 else { return nil }
+        if parts.count == 1 { return values + [3, 0] }
+        guard parts.count == 2 else { return nil }
+        let suffix = parts[1].components(separatedBy: ".")
+        guard suffix.count == 2, let stage = ["alpha", "beta", "rc"].firstIndex(of: suffix[0]),
+              let serial = number(suffix[1]), serial > 0 else { return nil }
+        return values + [stage, serial]
+    }
 
     static func load<T: Sendable>(channel: String = "stable",
                                   read: @Sendable (URL) async throws -> Data,

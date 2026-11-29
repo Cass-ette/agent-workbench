@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
@@ -12,14 +13,23 @@ def bumped(version: str, sequence: int) -> str:
     return f"{major}.{minor}.{patch + sequence}"
 
 
-def prepare(root: Path, sequence: int, stable_version: str = "") -> dict:
+def prepare(root: Path, sequence: int, stable_version: str = "", release_version: str = "") -> dict:
     if sequence < 1:
         raise ValueError("Preview sequence must be positive")
-    if stable_version and not re.fullmatch(r"[1-9][0-9]*\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", stable_version):
-        raise ValueError("Stable version must be numeric MAJOR.MINOR.PATCH with major >= 1")
+    if stable_version and not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", stable_version):
+        raise ValueError("Stable version must be numeric MAJOR.MINOR.PATCH")
+    if release_version:
+        number = r"(?:0|[1-9][0-9]*)"
+        if not re.fullmatch(rf"{number}\.{number}\.{number}(?:-(?:alpha|beta|rc)\.[1-9][0-9]*)?", release_version):
+            raise ValueError("Invalid public release version")
+        if (stable_version and release_version != stable_version) or (not stable_version and "-" not in release_version):
+            raise ValueError("Public version does not match release channel")
     plist = root / "Resources/Info.plist"
     info = plistlib.loads(plist.read_bytes())
     info["CFBundleShortVersionString"] = stable_version or bumped(info["CFBundleShortVersionString"], sequence)
+    if release_version:
+        info["WorkbenchReleaseVersion"] = release_version
+        info["CFBundleShortVersionString"] = release_version.split("-")[0]
     info["CFBundleVersion"] = str(int(info["CFBundleVersion"]) + sequence)
     plist.write_bytes(plistlib.dumps(info, sort_keys=False))
 
@@ -29,6 +39,8 @@ def prepare(root: Path, sequence: int, stable_version: str = "") -> dict:
         path = root / "windows" / name
         data = json.loads(path.read_text(encoding="utf-8"))
         data["version"] = version
+        if name == "package.json" and release_version:
+            data["workbenchReleaseVersion"] = release_version
         if name == "package-lock.json":
             data["packages"][""]["version"] = version
         path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -57,4 +69,4 @@ if __name__ == "__main__":
     parser.add_argument("--sequence", type=int, required=True)
     parser.add_argument("--stable-version", default="", help="Explicit stable version; build numbers still increase with sequence")
     args = parser.parse_args()
-    print(json.dumps(prepare(Path(__file__).resolve().parents[1], args.sequence, args.stable_version)))
+    print(json.dumps(prepare(Path(__file__).resolve().parents[1], args.sequence, args.stable_version, os.environ.get("WORKBENCH_RELEASE_VERSION", ""))))

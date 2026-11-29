@@ -65,6 +65,7 @@ struct ManagerView: View {
             BillingSettingsSheet(model: model)
         }
         .sheet(isPresented: $showSSHConnection) { SSHConnectionSheet(model: model) }
+        .sheet(isPresented: $model.isAgyHistoryPresented) { AgyHistorySheet(model: model) }
         .sheet(isPresented: $model.isHistoryPresented) {
             HistoryPickerSheet(model: model)
         }
@@ -163,7 +164,7 @@ struct ManagerView: View {
                     Image(systemName: "plus")
                 }
                 .buttonStyle(.borderless)
-                .disabled(model.launchScope == .system)
+                .disabled(model.usesSystemCLI)
                 .help("添加当前网关签发的调用 Key")
                 #endif
             }
@@ -233,7 +234,7 @@ struct ManagerView: View {
                 }
                 .listStyle(.sidebar)
                 .scrollContentBackground(.hidden)
-                .disabled(model.launchScope == .system)
+                .disabled(model.usesSystemCLI)
             }
 
             Button {
@@ -346,7 +347,7 @@ struct ManagerView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
             .disabled(!model.canLaunch)
-            .help(model.launchScope == .system ? "使用所选客户端的系统配置新增终端" : "使用当前工作台配置新增一个独立终端")
+            .help(model.usesSystemCLI ? "使用所选客户端的系统配置新增终端" : "使用当前工作台配置新增一个独立终端")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
@@ -362,20 +363,24 @@ struct ManagerView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .frame(width: 130)
+            .fixedSize()
             .help("选择要启动的 Agent")
 
-            Picker("启动方式", selection: $model.launchScope) {
-                ForEach(LaunchScope.allCases) { scope in
-                    Text(scope.title).tag(scope)
+            if model.activeClient == .agy {
+                Button("恢复 agy 会话") { model.isAgyHistoryPresented = true }
+            } else {
+                Picker("启动方式", selection: $model.launchScope) {
+                    ForEach(LaunchScope.allCases) { scope in
+                        Text(scope.title).tag(scope)
+                    }
                 }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .fixedSize()
+                .help("工作台配置使用这里选的 Key 和模型。系统 CLI 沿用你在终端直接运行该命令时的配置。")
             }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .fixedSize()
-            .help("工作台配置使用这里选的 Key 和模型。系统 CLI 沿用你在终端直接运行该命令时的配置。")
 
-            if model.launchScope == .workbench {
+            if !model.usesSystemCLI {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 4) {
                         Button {
@@ -421,7 +426,7 @@ struct ManagerView: View {
                     }.padding(18).frame(width: 350)
                 }
             } else {
-                Text("沿用终端配置")
+                Text(model.activeClient == .agy ? "Antigravity · 系统 CLI" : "沿用终端配置")
                     .lineLimit(1)
                     .foregroundStyle(.secondary)
                     .frame(minWidth: 150, idealWidth: 205, maxWidth: 235, alignment: .leading)
@@ -442,7 +447,7 @@ struct ManagerView: View {
             .frame(minWidth: 130, maxWidth: .infinity)
             .help(model.workspace.isEmpty ? "选择 Agent 工作目录" : model.workspace)
 
-            if model.launchScope == .workbench {
+            if !model.usesSystemCLI {
                 Menu {
                     ForEach(SessionMode.allCases) { mode in
                         Button {
@@ -468,7 +473,7 @@ struct ManagerView: View {
             Button {
                 model.requestLaunch()
             } label: {
-                Label(model.sessionMode == .resume && model.launchScope == .workbench ? "启动分支" : "启动", systemImage: "play.fill")
+                Label(model.sessionMode == .resume && !model.usesSystemCLI ? "启动分支" : "启动", systemImage: "play.fill")
             }
             .buttonStyle(.borderedProminent)
             .disabled(!model.canLaunch)

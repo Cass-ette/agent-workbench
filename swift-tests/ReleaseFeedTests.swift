@@ -26,8 +26,11 @@ final class ReleaseFeedTests: XCTestCase {
     }
 
     func testVersionControlsPreviewStatus() {
-        XCTAssertTrue(ReleaseFeed.isPreview("0.1.16"))
-        XCTAssertFalse(ReleaseFeed.isPreview("1.0.0"))
+        let versions = ["0.1.16", "1.1.0", "1.2.0-alpha.1", "1.2.0-beta.2", "1.2.0-beta.10", "1.2.0-rc.1", "1.2.0"]
+        let keys = versions.compactMap(ReleaseFeed.versionOrder)
+        XCTAssertEqual(keys.count, versions.count)
+        for (old, new) in zip(keys, keys.dropFirst()) { XCTAssertTrue(old.lexicographicallyPrecedes(new)) }
+        XCTAssertNil(ReleaseFeed.versionOrder("1.2.0-beta.01"))
     }
 
     func testFixedManifestDoesNotNeedTheAPI() async throws {

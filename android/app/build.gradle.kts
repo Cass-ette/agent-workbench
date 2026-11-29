@@ -21,6 +21,8 @@ android {
         targetSdk = 34
         versionCode = 53
         versionName = "0.1.51"
+        val publicVersion = System.getenv("WORKBENCH_RELEASE_VERSION") ?: versionName
+        buildConfigField("String", "RELEASE_VERSION", "\"$publicVersion\"")
         testInstrumentationRunner = "com.cassette.workbench.TerminalInputInstrumentation"
     }
     // CI must explicitly use the restored key instead of the runner's default debug key.

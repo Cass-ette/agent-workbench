@@ -90,6 +90,7 @@ pub(crate) struct Package {
     arch: String,
     channel: String,
     version: String,
+    release_version: Option<String>,
     url: String,
     size: u64,
     sha256: String,
@@ -131,16 +132,8 @@ impl Drop for Transfer<'_> {
     }
 }
 
-fn version(value: &str) -> Option<[u32; 3]> {
-    let parts: Vec<_> = value.split('.').collect();
-    if parts.len() != 3 || parts.iter().any(|p| !p.bytes().all(|c| c.is_ascii_digit())) {
-        return None;
-    }
-    Some([
-        parts[0].parse().ok()?,
-        parts[1].parse().ok()?,
-        parts[2].parse().ok()?,
-    ])
+impl Package {
+    fn public_version(&self) -> &str { self.release_version.as_deref().unwrap_or(&self.version) }
 }
 
 fn client() -> Result<Client, String> {
@@ -228,10 +221,19 @@ async fn lookup(client: &Client, current: &str, channel: &str) -> Result<Option<
         "aarch64" => "arm64",
         _ => return Err("当前系统架构暂无安装包。".into()),
     };
-    load_update(current, arch, channel, |url| async move {
-        read_document(client, &url).await
-    })
-    .await
+    let read = |url: String| async move { read_document(client, &url).await };
+    let selected = load_update(current, arch, channel, read).await;
+    if channel != "preview" { return selected; }
+    let stable = load_update(current, arch, "stable", read).await;
+    match (selected, stable) {
+        (Ok(Some(a)), Ok(Some(b))) => {
+            let key = |v: &Available| semver::Version::parse(v.package.public_version()).ok();
+            Ok(Some(if key(&a) > key(&b) { a } else { b }))
+        }
+        (Ok(Some(item)), _) | (_, Ok(Some(item))) => Ok(Some(item)),
+        (Err(err), _) | (_, Err(err)) => Err(err),
+        _ => Ok(None),
+    }
 }
 
 fn parse_update(bytes: &[u8], current: &str, arch: &str, channel: &str) -> Result<Option<Available>, String> {
@@ -269,11 +271,12 @@ fn parse_update(bytes: &[u8], current: &str, arch: &str, channel: &str) -> Resul
     {
         return Err("安装包信息无效。".into());
     }
-    let new = version(&package.version).ok_or("新版的版本号无效。")?;
-    let old = version(current).ok_or("当前版本号无效。")?;
-    if (new[0] == 0) != (channel == "preview") { return Err("更新包版本与所选通道不符。".into()); }
-    let baseline = if channel == "preview" && old[0] != 0 { [0, 0, 0] } else { old };
-    Ok((new > baseline).then_some(Available {
+    let new = semver::Version::parse(package.public_version()).map_err(|_| "新版的版本号无效。")?;
+    let old = semver::Version::parse(current).map_err(|_| "当前版本号无效。")?;
+    if package.release_version.is_some() && new.pre.is_empty() != (channel == "stable") {
+        return Err("更新包版本与所选通道不符。".into());
+    }
+    Ok((new > old).then_some(Available {
         package,
         notes: manifest.notes,
     }))
@@ -282,7 +285,7 @@ fn parse_update(bytes: &[u8], current: &str, arch: &str, channel: &str) -> Resul
 #[tauri::command]
 pub(crate) async fn check_workbench_update(app: AppHandle, channel: String) -> Result<Option<Available>, String> {
     if !matches!(channel.as_str(), "stable" | "preview") { return Err("更新通道无效。".into()); }
-    lookup(&client()?, &app.package_info().version.to_string(), &channel).await
+    lookup(&client()?, option_env!("WORKBENCH_RELEASE_VERSION").unwrap_or(&app.package_info().version.to_string()), &channel).await
 }
 
 #[tauri::command]
@@ -304,7 +307,7 @@ pub(crate) async fn download_workbench_update(
     state.staged.lock().map_err(|_| "更新状态不可用。")?.take();
     let client = client()?;
     let current = app.package_info().version.to_string();
-    let latest = lookup(&client, &current, &expected.channel).await?;
+    let latest = lookup(&client, option_env!("WORKBENCH_RELEASE_VERSION").unwrap_or(&current), &expected.channel).await?;
     if latest.as_ref().map(|item| &item.package) != Some(&expected) {
         return Err("可用版本已变化，请重新检查更新。".into());
     }
@@ -567,8 +570,12 @@ mod tests {
                 "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             }]
         });
+        let mut manifest = manifest;
+        assert!(parse_update(&serde_json::to_vec(&manifest).unwrap(), "1.1.0", "x64", "preview").unwrap().is_none());
+        manifest["packages"][0]["release_version"] = serde_json::json!("1.2.0-beta.10");
         let bytes = serde_json::to_vec(&manifest).unwrap();
-        assert_eq!(parse_update(&bytes, "1.0.0", "x64", "preview").unwrap().unwrap().package.version, "0.2.0");
+        assert_eq!(parse_update(&bytes, "1.2.0-beta.2", "x64", "preview").unwrap().unwrap().package.public_version(), "1.2.0-beta.10");
+        assert!(parse_update(&bytes, "1.2.0", "x64", "preview").unwrap().is_none());
         assert!(parse_update(&bytes, "1.0.0", "x64", "stable").is_err());
     }
 
@@ -581,6 +588,7 @@ mod tests {
                 arch: "x64".into(),
                 channel: "stable".into(),
                 version: "1.2.3".into(),
+                release_version: None,
                 url: String::new(),
                 size: bytes.len() as u64,
                 sha256: format!("{:x}", Sha256::digest(bytes)),

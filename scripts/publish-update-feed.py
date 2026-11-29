@@ -5,11 +5,22 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import re
 from pathlib import Path
 import subprocess
 
 REPOSITORY = "Cass-ette/agent-workbench"
 BRANCH = "update-feed"
+
+
+def release_order(package: dict) -> tuple:
+    value = package.get("release_version", package["version"])
+    number = r"(0|[1-9][0-9]*)"
+    match = re.fullmatch(rf"{number}\.{number}\.{number}(?:-(alpha|beta|rc)\.([1-9][0-9]*))?", value)
+    if not match:
+        raise ValueError("Invalid public release version")
+    major, minor, patch, stage, serial = match.groups()
+    return (int(major), int(minor), int(patch), ("alpha", "beta", "rc", None).index(stage), int(serial or 0))
 
 
 def may_advance(previous: dict, current: dict) -> bool:
@@ -22,7 +33,7 @@ def may_advance(previous: dict, current: dict) -> bool:
         candidate = new.get(identity)
         if candidate is None:
             raise ValueError(f"Refusing to remove an existing installer: {identity}")
-        if tuple(map(int, candidate["version"].split("."))) < tuple(map(int, package["version"].split("."))):
+        if release_order(candidate) < release_order(package):
             return False
         if candidate.get("build", 0) < package.get("build", 0):
             return False
@@ -46,7 +57,9 @@ def validate_complete(manifest: dict) -> None:
         version = package.get("version", "")
         if len(version.split(".")) != 3 or not all(part.isdigit() for part in version.split(".")):
             raise ValueError("Installer versions must be numeric MAJOR.MINOR.PATCH")
-        if package.get("channel") != ("preview" if version.split(".")[0] == "0" else "stable"):
+        order = release_order(package)
+        preview = order[3] < 3 if "release_version" in package else version.startswith("0.")
+        if package.get("channel") != ("preview" if preview else "stable"):
             raise ValueError("Installer maturity must match its version number")
         if package.get("channel") != channel:
             raise ValueError("All installers in a manifest must use the same update channel")

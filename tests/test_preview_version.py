@@ -39,7 +39,7 @@ class PreviewVersionTests(unittest.TestCase):
             self.assertIn('versionName = "1.0.0"', (stable / "android/app/build.gradle.kts").read_text())
 
     def test_invalid_stable_version_does_not_mutate_sources(self):
-        for version in ("0.2.0", "1.0.0-preview", "1.0", "1.00.0", "1.0.0\n"):
+        for version in ("01.2.0", "1.0.0-preview", "1.0", "1.00.0", "1.0.0\n"):
             with self.subTest(version=version), self.assertRaisesRegex(ValueError, "Stable version"):
                 SCRIPT.prepare(Path("does-not-exist"), 42, version)
 

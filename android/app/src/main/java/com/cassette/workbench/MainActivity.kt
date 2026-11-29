@@ -864,7 +864,7 @@ termux-reload-settings
         HorizontalDivider()
         Text("环境选择建议", fontWeight = FontWeight.SemiBold)
         Text("Debian 启动快、耗电较低；Linux VM 提供独立内核、虚拟机内 root 和 Docker，但 QEMU 软件模拟更慢。SSH 可联网借用电脑或服务器。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text("Android ${BuildConfig.VERSION_NAME} · $refreshed", style = MaterialTheme.typography.labelSmall)
+        Text("Android ${BuildConfig.RELEASE_VERSION} · $refreshed", style = MaterialTheme.typography.labelSmall)
     }
     if (addingComputer) AddComputerDialog(model) { addingComputer = false }
     removingComputer?.let { target ->

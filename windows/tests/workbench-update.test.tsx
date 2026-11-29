@@ -75,9 +75,9 @@ it("有运行中的终端时不安装，安装包丢失时可以重新下载", a
 });
 
 it("测试版显示标记并允许下载", async () => {
-  invoke.mockResolvedValueOnce({ ...update, package: { ...update.package, version: "0.1.16", channel: "stable" } });
+  invoke.mockResolvedValueOnce({ ...update, package: { ...update.package, version: "0.1.16", release_version: "1.2.0-beta.1", channel: "preview" } });
   render(<WorkbenchUpdate running={0} />);
-  fireEvent.click(await screen.findByRole("button", { name: "测试版 0.1.16" }));
+  fireEvent.click(await screen.findByRole("button", { name: "测试版 1.2.0-beta.1" }));
   expect(screen.getByText("测试版 · 可下载安装")).toBeTruthy();
   expect(screen.getByRole("button", { name: "下载更新" })).toBeTruthy();
 });

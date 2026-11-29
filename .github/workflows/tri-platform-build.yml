@@ -13,6 +13,11 @@ on:
       stable_version:
         description: 'Exact stable version, e.g. 1.0.0 (leave empty for previews)'
         type: string
+      preview_platform:
+        description: 'Platforms to update in the preview feed'
+        type: choice
+        options: [all, desktop, macos]
+        default: all
       release_notes:
         description: 'Optional release notes'
         type: string
@@ -24,6 +29,8 @@ jobs:
   configure:
     runs-on: ubuntu-latest
     outputs:
+      release_version: ${{ steps.release.outputs.release_version }}
+      platform: ${{ steps.release.outputs.platform }}
       channel: ${{ steps.release.outputs.channel }}
       stable_version: ${{ steps.release.outputs.stable_version }}
     steps:
@@ -32,20 +39,38 @@ jobs:
         env:
           CHANNEL: ${{ inputs.channel || 'preview' }}
           STABLE_VERSION: ${{ inputs.stable_version }}
+          BETA_TARGET: '1.2.0'
+          BETA_FIRST_RUN: '57'
+          PLATFORM: ${{ inputs.preview_platform || 'all' }}
+          PUSH_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           python - <<'PY'
           import os, re
           channel, version = os.environ['CHANNEL'], os.environ['STABLE_VERSION'].strip()
+          platform = os.environ['PLATFORM']
+          if os.environ['GITHUB_EVENT_NAME'] == 'push' and 'Preview-Platform: macos' in os.environ['PUSH_MESSAGE'].splitlines():
+              platform = 'macos'
+          if os.environ['GITHUB_EVENT_NAME'] == 'push' and 'Preview-Platform: desktop' in os.environ['PUSH_MESSAGE'].splitlines():
+              platform = 'desktop'
+          assert platform in ('all', 'desktop', 'macos')
           if channel == 'stable':
+              assert platform == 'all', 'Stable releases require fresh installers on every platform'
               assert os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch' and os.environ['GITHUB_REF'] == 'refs/heads/main', 'Stable releases require an explicit dispatch on main'
-              assert re.fullmatch(r'[1-9][0-9]*\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)', version), 'Provide a stable MAJOR.MINOR.PATCH version'
+              assert re.fullmatch(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)', version), 'Provide a stable MAJOR.MINOR.PATCH version'
           else:
               assert channel == 'preview' and not version, 'Preview builds must not specify a stable version'
+          release_version = version
+          if channel == 'preview':
+              number = int(os.environ['GITHUB_RUN_NUMBER']) - int(os.environ['BETA_FIRST_RUN']) + 1
+              assert number > 0
+              release_version = f"{os.environ['BETA_TARGET']}-beta.{number}"
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write(f'channel={channel}\nstable_version={version}\n')
+              output.write(f'release_version={release_version}\nplatform={platform}\nchannel={channel}\nstable_version={version}\n')
           PY
 
   macos:
+    env:
+      WORKBENCH_RELEASE_VERSION: ${{ needs.configure.outputs.release_version }}
     needs: configure
     runs-on: macos-26
     timeout-minutes: 45
@@ -73,6 +98,9 @@ jobs:
           if-no-files-found: error
 
   windows:
+    env:
+      WORKBENCH_RELEASE_VERSION: ${{ needs.configure.outputs.release_version }}
+    if: needs.configure.outputs.platform != 'macos' || contains(github.event.head_commit.message, 'Test-Platforms: all')
     needs: configure
     runs-on: windows-latest
     timeout-minutes: 60
@@ -119,6 +147,9 @@ jobs:
           if-no-files-found: error
 
   android:
+    env:
+      WORKBENCH_RELEASE_VERSION: ${{ needs.configure.outputs.release_version }}
+    if: needs.configure.outputs.platform == 'all' || contains(github.event.head_commit.message, 'Test-Platforms: all')
     needs: configure
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -190,7 +221,14 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.repository == 'Cass-ette/agent-workbench' && github.ref == 'refs/heads/main'
+    env:
+      WORKBENCH_RELEASE_VERSION: ${{ needs.configure.outputs.release_version }}
+    if: >-
+      always() && !cancelled() && github.repository == 'Cass-ette/agent-workbench' && github.ref == 'refs/heads/main' &&
+      needs.configure.result == 'success' && needs.macos.result == 'success' &&
+      ((needs.windows.result == 'success' && needs.android.result == 'success') ||
+       (needs.configure.outputs.platform == 'desktop' && needs.windows.result == 'success' && needs.android.result == 'skipped') ||
+       (needs.configure.outputs.platform == 'macos' && needs.windows.result == 'skipped' && needs.android.result == 'skipped'))
     needs: [configure, macos, windows, android]
     runs-on: ubuntu-latest
     permissions:
@@ -209,6 +247,8 @@ jobs:
       - name: Prepare complete release
         env:
           RELEASE_NOTES: ${{ inputs.release_notes }}
+          PLATFORM: ${{ needs.configure.outputs.platform }}
+          GH_TOKEN: ${{ github.token }}
           CHANNEL: ${{ needs.configure.outputs.channel }}
           STABLE_VERSION: ${{ needs.configure.outputs.stable_version }}
         run: |
@@ -217,6 +257,9 @@ jobs:
           if [ "$CHANNEL" = stable ]; then
             tag="workbench-v$STABLE_VERSION"
             migration=(--android-development-compatible)
+          elif [ "$PLATFORM" != all ]; then
+            gh api -H 'Accept: application/vnd.github.raw+json' 'repos/Cass-ette/agent-workbench/contents/preview.json?ref=update-feed' > previous-preview.json
+            migration=(--preview-base previous-preview.json --preview-platform "$PLATFORM")
           fi
           printf 'RELEASE_TAG=%s\n' "$tag" >> "$GITHUB_ENV"
           python - <<'PY'
@@ -226,7 +269,7 @@ jobs:
           if not notes:
               name = 'stable-notes.zh-CN.md' if os.environ['CHANNEL'] == 'stable' else 'preview-notes.zh-CN.md'
               notes = Path('docs', name).read_text(encoding='utf-8')
-          heading = ('正式版 ' + os.environ['STABLE_VERSION']) if os.environ['CHANNEL'] == 'stable' else '测试版（Pre-release），可下载安装，尚未经维护者确认为正式版。'
+          heading = ('正式版 ' + os.environ['STABLE_VERSION']) if os.environ['CHANNEL'] == 'stable' else os.environ['WORKBENCH_RELEASE_VERSION'] + ' 测试版（Pre-release）'
           Path('release-notes.md').write_text(heading + '\n\n' + notes + '\n\n源码提交：' + os.environ['GITHUB_SHA'] + '\n', encoding='utf-8')
           PY
           python scripts/build-update-manifest.py --artifacts artifacts --notes release-notes.md \
@@ -244,7 +287,7 @@ jobs:
             gh release edit "$RELEASE_TAG" --draft=false --prerelease=false --latest
           else
           gh release create "$RELEASE_TAG" --draft --prerelease --target "$GITHUB_SHA" \
-            --title "Agent Workbench 测试版 #${GITHUB_RUN_NUMBER}" --notes-file release-notes.md
+            --title "Agent Workbench $WORKBENCH_RELEASE_VERSION 测试版" --notes-file release-notes.md
           gh release upload "$RELEASE_TAG" release-assets/*
           gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
           fi

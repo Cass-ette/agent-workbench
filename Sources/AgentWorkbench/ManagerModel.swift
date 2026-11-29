@@ -251,6 +251,7 @@ enum SessionMode: String, CaseIterable, Identifiable {
 enum ClientKind: String, CaseIterable, Identifiable {
     case claude
     case codex
+    case agy
 
     var id: String { rawValue }
 
@@ -258,6 +259,7 @@ enum ClientKind: String, CaseIterable, Identifiable {
         switch self {
         case .claude: "Claude"
         case .codex: "Codex"
+        case .agy: "agy"
         }
     }
 }
@@ -518,7 +520,7 @@ final class ManagerModel: ObservableObject {
         refreshSystemPermissionStatus()
         guard backend != nil else { return }
         var requiredClients = Set<String>()
-        for client in [activeClient, activeClient == .codex ? .claude : .codex] {
+        for client: ClientKind in activeClient == .codex ? [.codex, .claude] : [.claude, .codex] {
             if let state = try? await manageTools("tools-get", client: client) {
                 if state.screen { requiredClients.insert(client.rawValue) }
             }
@@ -609,12 +611,14 @@ final class ManagerModel: ObservableObject {
                 sessionMode = .new
             }
             UserDefaults.standard.set(activeClient.rawValue, forKey: "client.kind")
-            statusMessage = activeClient == .codex
+            statusMessage = activeClient == .agy ? "Antigravity 使用已安装的系统 CLI。" : activeClient == .codex
                 ? "Codex 使用独立 CODEX_HOME，不会修改原配置。"
                 : "Claude 使用隔离设置、MCP 和会话目录。"
             isStatusError = false
         }
     }
+    var usesSystemCLI: Bool { activeClient == .agy || launchScope == .system }
+    @Published var isAgyHistoryPresented = false
     @Published var launchScope: LaunchScope = .workbench {
         didSet { UserDefaults.standard.set(launchScope.rawValue, forKey: "launch.scope") }
     }
@@ -820,7 +824,7 @@ final class ManagerModel: ObservableObject {
             if request["reasoning_effort"] != nil && (requestedEffort == nil || !ReasoningEffort.levels.contains(requestedEffort!)) {
                 throw RemoteWorkbenchError.invalid("思考强度无效")
             }
-            guard !installingApplicationUpdate, let client = ClientKind(rawValue: text("client")) else { throw RemoteWorkbenchError.invalid("电脑正在更新或客户端无效") }
+            guard !installingApplicationUpdate, let client = ClientKind(rawValue: text("client")), client != .agy else { throw RemoteWorkbenchError.invalid("电脑正在更新或客户端无效") }
             if text("scope") != "system" {
                 if !permissionsPreflightComplete { await prepareSystemPermissions() }
                 guard canLaunchWithConfiguredScreenTool(for: client) else {
@@ -956,7 +960,7 @@ final class ManagerModel: ObservableObject {
 
     var canLaunch: Bool {
         guard !installingApplicationUpdate, !isFindingRecentSession, !workspace.isEmpty, FileManager.default.fileExists(atPath: workspace) else { return false }
-        if launchScope == .system { return true }
+        if usesSystemCLI { return true }
         return selectedProfile != nil && !selectedModel.isEmpty && !isLoadingModels
     }
 
@@ -1066,7 +1070,7 @@ final class ManagerModel: ObservableObject {
 
             let last = state.last_launch
             if let last, profiles.contains(where: { $0.id == last.profile_id }) {
-                activeClient = ClientKind(rawValue: last.client ?? "claude") ?? .claude
+                if activeClient != .agy { activeClient = ClientKind(rawValue: last.client ?? "claude") ?? .claude }
                 selectedProfileID = last.profile_id
                 gateway = selectedProfile?.gateway ?? defaultGateway
                 workspace = last.workspace
@@ -1423,7 +1427,7 @@ final class ManagerModel: ObservableObject {
 
     func requestLaunch() {
         guard !installingApplicationUpdate else { return }
-        if launchScope == .system {
+        if usesSystemCLI {
             launchGlobal(client: activeClient)
             return
         }
@@ -1510,6 +1514,7 @@ final class ManagerModel: ObservableObject {
     }
 
     func showGlobalHistory() async {
+        if activeClient == .agy { isAgyHistoryPresented = true; return }
         guard let backend else { return }
         guard !isLoadingHistory else { return }
         historyScope = "global"
@@ -1738,7 +1743,19 @@ final class ManagerModel: ObservableObject {
         isStatusError = false
     }
 
-    func launchGlobal(client: ClientKind, history: LocalHistoryEntry? = nil, directory: String? = nil) {
+    func resumeAgy(_ row: AgyConversation) -> Bool {
+        let reference = "agy:" + row.id
+        if let open = terminalSessions.first(where: { $0.isRunning && $0.sourceHistoryRef == reference }) {
+            selectTerminal(open.id)
+            return true
+        }
+        guard row.status == "idle" else { setError("该 agy 会话状态为 " + row.status + "，请先在原终端确认。"); return false }
+        launchGlobal(client: .agy, agyConversation: row)
+        return !isStatusError && !installingApplicationUpdate
+    }
+
+    func launchGlobal(client: ClientKind, history: LocalHistoryEntry? = nil, directory: String? = nil,
+                      agyConversation: AgyConversation? = nil) {
         guard !installingApplicationUpdate else { return }
         let directory = history?.workspace ?? directory ?? workspace
         var isDirectory: ObjCBool = false
@@ -1751,11 +1768,21 @@ final class ManagerModel: ObservableObject {
             FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil
         } ?? "/bin/zsh"
         var command = [client.rawValue]
-        if let history {
+        if client == .agy {
+            guard let executable = AntigravityCLI.executable else { setError("找不到 agy，请先安装 Antigravity CLI。"); return }
+            command = [executable]
+            if let row = agyConversation {
+                guard UUID(uuidString: row.id) != nil else { setError("agy 会话 ID 无效。"); return }
+                command += ["--conversation", row.id]
+            }
+        } else if let history {
             guard UUID(uuidString: history.sessionID) != nil else { setError("历史会话标识无效。"); return }
             command += [client == .codex ? "resume" : "--resume", history.sessionID]
         }
-        let shellCommand = "cd \(shellQuote(directory)) && \(command.map(shellQuote).joined(separator: " ")); exec \(shellQuote(shellPath)) -l -i"
+        let invocation = command.map(shellQuote).joined(separator: " ")
+        let shellCommand = client == .agy
+            ? "cd \(shellQuote(directory)) && exec \(invocation)"
+            : "cd \(shellQuote(directory)) && \(invocation); exec \(shellQuote(shellPath)) -l -i"
         var inherited = ProcessInfo.processInfo.environment
         // These describe our actual PTY, regardless of how Finder or another
         // terminal launched the app. Keep CLI homes, credentials and proxies.
@@ -1768,8 +1795,8 @@ final class ManagerModel: ObservableObject {
             environment: inherited.map { "\($0.key)=\($0.value)" }
         )
         let session = TerminalSession(client: client, profile: nil, model: "系统配置",
-                                      workspace: directory, sessionMode: history == nil ? .new : .resume,
-                                      gateway: "系统环境", launchSpec: launch, isGlobal: true, sourceHistoryRef: history?.history_ref)
+                                      workspace: directory, sessionMode: history == nil && agyConversation == nil ? .new : .resume,
+                                      gateway: "系统环境", launchSpec: launch, isGlobal: true, sourceHistoryRef: agyConversation.map { "agy:" + $0.id } ?? history?.history_ref)
         terminalSessions.append(session)
         selectTerminal(session.id)
         statusMessage = history.map { "正在用系统 CLI 恢复「\($0.title)」。" } ?? "已用系统配置启动 \(client.title)。"

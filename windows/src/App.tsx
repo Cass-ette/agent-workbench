@@ -783,7 +783,6 @@ function App() {
           <section className="setup-panel">
             <div className="section-heading">
               <div>
-                <span className="eyebrow">TASK SETUP</span>
                 <h1>启动工作会话</h1>
               </div>
               <div className="profile-current">
@@ -806,6 +805,21 @@ function App() {
                 <div className="segmented-control" role="group" aria-label="选择启动方式">
                   <button aria-pressed={launchScope === "workbench"} onClick={() => setLaunchScope("workbench")}>工作台配置</button>
                   <button aria-pressed={launchScope === "system"} onClick={() => setLaunchScope("system")}>系统 CLI</button>
+                </div>
+              </div>
+
+              <div className="field workspace-field">
+                <label htmlFor="workspace">项目目录</label>
+                <div className="path-control">
+                  <input id="workspace" value={config.workspace} onChange={(event) => {
+                    const workspace = event.currentTarget.value;
+                    setConfig((current) => ({ ...current, workspace }));
+                    if (selectedHistory && selectedHistory.workspace !== workspace) {
+                      setSelectedHistory(null);
+                      setSessionMode("new");
+                    }
+                  }} placeholder="选择或输入项目目录" />
+                  <button className="browse-button" onClick={chooseWorkspace} title="浏览项目目录"><FolderOpen size={16} /><span>浏览</span></button>
                 </div>
               </div>
 
@@ -835,34 +849,11 @@ function App() {
                       <RefreshCw size={14} className={isLoadingModels ? "spinning" : ""} />
                     </button>
                   </div>
-                  <div className="manual-model">
-                    <label htmlFor="manual-model-id">模型 ID（可手动填写）</label>
-                    <input id="manual-model-id" value={config.model} maxLength={250} disabled={!selectedProfile} placeholder="输入网关支持的模型 ID" onChange={(event) => {
-                      const model = event.currentTarget.value.trim();
-                      setConfig((current) => ({ ...current, model }));
-                    }} />
-                  </div>
                   {modelLoadError && <span className="model-load-error" role="status">模型列表读取失败：{modelLoadError}</span>}
-                  <span className="model-load-note">Claude 需 Messages，Codex 需 Responses；仅支持 Chat Completions 的网关不能直接供 Codex 使用。</span>
                   {catalogNotice && <span className="model-load-note" role="status">{catalogNotice}</span>}
                   {!catalogNotice && !modelLoadError && !isLoadingModels && selectedProfile && !models.length && <span className="model-load-note">网关未返回可用模型</span>}
                 </div>
               )}
-
-              <div className="field workspace-field">
-                <label htmlFor="workspace">项目目录</label>
-                <div className="path-control">
-                  <input id="workspace" value={config.workspace} onChange={(event) => {
-                    const workspace = event.currentTarget.value;
-                    setConfig((current) => ({ ...current, workspace }));
-                    if (selectedHistory && selectedHistory.workspace !== workspace) {
-                      setSelectedHistory(null);
-                      setSessionMode("new");
-                    }
-                  }} placeholder="选择或输入项目目录" />
-                  <button className="browse-button" onClick={chooseWorkspace} title="浏览项目目录"><FolderOpen size={16} /><span>浏览</span></button>
-                </div>
-              </div>
 
               {launchScope === "workbench" && (
                 <div className="field mode-field">
@@ -888,10 +879,22 @@ function App() {
                 {isStarting ? "正在启动" : sessionMode === "resume" && launchScope === "workbench" ? "启动分支" : "启动"}
               </button>
             </div>
-            {launchScope === "workbench" && <div className="startup-reasoning">
-              <ReasoningSlider value={startupEffort} onChange={setStartupEffort} label="启动默认思考强度" />
-              <small>按客户端、调用配置和模型分别保存；当前会话使用终端旁的入口调整。</small>
-            </div>}
+            {launchScope === "workbench" && <details className="advanced-launch">
+              <summary>更多启动设置 · 思考强度 {startupEffort === "default" ? "客户端默认" : startupEffort}</summary>
+              <div className="advanced-fields">
+                <div>
+                  <div className="manual-model">
+                    <label htmlFor="manual-model-id">模型 ID（可手动填写）</label>
+                    <input id="manual-model-id" value={config.model} maxLength={250} disabled={!selectedProfile} placeholder="输入网关支持的模型 ID" onChange={(event) => {
+                      const model = event.currentTarget.value.trim();
+                      setConfig((current) => ({ ...current, model }));
+                    }} />
+                  </div>
+                  <small>{config.client === "codex" ? "Codex 使用 Responses 接口。" : "Claude 使用 Messages 接口。"}</small>
+                </div>
+                <ReasoningSlider value={startupEffort} onChange={setStartupEffort} label="启动默认思考强度" />
+              </div>
+            </details>}
             <div className="setup-footnote">
               <span><CircleHelp size={13} />{launchScope === "system" ? "沿用系统已有命令、Key 和配置" : "每个标签使用独立终端进程"}</span>
               {launchScope === "workbench" && selectedProfile && <span className="gateway-address">{selectedProfile.gateway}</span>}

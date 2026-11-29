@@ -317,7 +317,7 @@ struct TerminalPanel: View {
                 .background(palette.color("mantle"))
                 .overlay(alignment: .bottom) { Divider() }
 
-            if let session = model.selectedTerminal {
+            if let session = model.selectedTerminal, session.client != .agy {
                 HStack { Spacer(); CurrentSessionReasoning(model: model, session: session).id(session.id) }
                     .padding(.horizontal, 14).padding(.vertical, 5).background(palette.color("mantle"))
             }

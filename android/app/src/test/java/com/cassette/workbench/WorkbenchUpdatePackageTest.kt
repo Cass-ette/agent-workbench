@@ -79,8 +79,8 @@ class WorkbenchUpdatePackageTest {
     @Test fun packageAndPreviewStatusIgnoreGithubAndManifestLabels() {
         val packageInfo = AndroidUpdateCandidate(0, "android", "stable", "universal", "0.1.32", "development")
         assertEquals(packageInfo, selectAndroidUpdatePackage(listOf(packageInfo), listOf("arm64-v8a"), "development", "stable"))
-        org.junit.Assert.assertTrue(isPreviewVersion(packageInfo.version))
-        org.junit.Assert.assertFalse(isPreviewVersion("1.0.0"))
+        org.junit.Assert.assertTrue(compareReleaseVersions("1.2.0-beta.10", "1.2.0-beta.2") > 0)
+        org.junit.Assert.assertTrue(compareReleaseVersions("1.2.0", "1.2.0-rc.2") > 0)
     }
 
     @Test fun stableAndPreviewFixedFeedsAreIndependent() {

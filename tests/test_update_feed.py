@@ -31,6 +31,16 @@ class UpdateFeedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "maturity"):
             FEED.validate_complete(manifest(incorrectly_classified))
 
+    def test_public_versions_use_stage_and_numeric_serial(self):
+        base = package("macos", "1.2.0")
+        versions = ["1.1.0", "1.2.0-beta.2", "1.2.0-beta.10", "1.2.0-rc.1", "1.2.0"]
+        keys = [FEED.release_order(dict(base, release_version=v)) for v in versions]
+        self.assertEqual(sorted(keys), keys)
+        for public, channel in (("0.2.0", "stable"), ("1.2.0-beta.1", "preview")):
+            entries = [dict(package(platform, "1.2.0"), release_version=public, channel=channel)
+                       for platform in ("macos", "windows", "android")]
+            FEED.validate_complete(manifest(entries))
+
     def test_old_build_cannot_move_feed_backwards(self):
         current = manifest([package("macos", "0.2.0"), package("windows", "0.2.0"),
                             package("android", "0.2.0", build=21, signing="development")])

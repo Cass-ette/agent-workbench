@@ -50,6 +50,8 @@ private struct UpdatePackage: Codable, Equatable, Sendable {
     let arch: String
     let channel: String
     let version: String
+    let release_version: String?
+    var displayVersion: String { release_version ?? version }
     let url: URL
     let size: Int64
     let sha256: String
@@ -73,14 +75,6 @@ private struct UpdateFailure: LocalizedError {
 }
 
 private struct MacUpdateService: Sendable {
-    // Numeric versions work with all three platform installers; 0.x denotes preview.
-    static func version(_ value: String) -> [Int]? {
-        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 3, parts.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }) else { return nil }
-        let numbers = parts.compactMap { Int($0) }
-        return numbers.count == 3 ? numbers : nil
-    }
-
     static func lookup(current: String, channel: String) async throws -> AvailableUpdate? {
         let limit = 512 * 1024
         #if WORKBENCH_LOCAL_UPDATE_TEST
@@ -89,23 +83,37 @@ private struct MacUpdateService: Sendable {
         let data = try file.read(upToCount: limit + 1) ?? Data()
         return try parse(data, current: current, channel: MacUpdateSource.channel)
         #else
-        return try await ReleaseFeed.load(channel: channel, read: readRemote) { data in
-            try parse(data, current: current, channel: channel)
+        func candidate(_ selected: String) async throws -> AvailableUpdate? {
+            try await ReleaseFeed.load(channel: selected, read: readRemote) { data in
+                try parse(data, current: current, channel: selected)
+            }
         }
+        guard channel == "preview" else { return try await candidate(channel) }
+        async let stable = candidate("stable")
+        async let preview = candidate("preview")
+        let candidates = await [try? stable, try? preview].compactMap { $0 }
+        if let newest = candidates.max(by: {
+            (ReleaseFeed.versionOrder($0.package.displayVersion) ?? []).lexicographicallyPrecedes(ReleaseFeed.versionOrder($1.package.displayVersion) ?? [])
+        }) { return newest }
+        // Surface a failed check if neither feed supplied an upgrade.
+        _ = try await (stable, preview)
+        return nil
         #endif
     }
 
     private static func parse(_ data: Data, current: String, channel: String? = nil) throws -> AvailableUpdate? {
         guard data.count <= 512 * 1024 else { throw UpdateFailure("发布清单过大。") }
         let manifest = try JSONDecoder().decode(UpdateManifest.self, from: data)
-        guard manifest.schema == 1, let installed = version(current) else { throw UpdateFailure("无法识别更新清单或当前版本。") }
+        guard manifest.schema == 1, let installed = ReleaseFeed.versionOrder(current) else { throw UpdateFailure("无法识别更新清单或当前版本。") }
         let packages = manifest.packages.filter {
             $0.platform == "macos" && (channel == nil || $0.channel == channel) && $0.arch == MacUpdateSource.architecture
         }
         guard packages.count <= 1, let package = packages.first, package.valid,
-              let latest = version(package.version) else { throw UpdateFailure("发布清单没有适用于这台 Mac 的安装包。") }
-        let baseline = channel == "preview" && installed.first != 0 ? [0, 0, 0] : installed
-        return baseline.lexicographicallyPrecedes(latest) ? AvailableUpdate(package: package, notes: manifest.notes) : nil
+              let latest = ReleaseFeed.versionOrder(package.displayVersion) else { throw UpdateFailure("发布清单没有适用于这台 Mac 的安装包。") }
+        if package.release_version != nil && (latest[3] < 3) != (package.channel == "preview") {
+            throw UpdateFailure("版本号与更新通道不符。")
+        }
+        return installed.lexicographicallyPrecedes(latest) ? AvailableUpdate(package: package, notes: manifest.notes) : nil
     }
 
     private static func readRemote(_ url: URL) async throws -> Data {
@@ -185,7 +193,8 @@ private struct MacUpdateService: Sendable {
               try candidate.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]).isDirectory == true,
               try candidate.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
               let bundle = Bundle(url: candidate), bundle.bundleIdentifier == MacUpdateSource.bundleIdentifier,
-              bundle.infoDictionary?["CFBundleShortVersionString"] as? String == package.version else {
+              bundle.infoDictionary?["CFBundleShortVersionString"] as? String == package.version,
+              package.release_version == nil || bundle.infoDictionary?["WorkbenchReleaseVersion"] as? String == package.release_version else {
             throw UpdateFailure("安装包的应用或版本与发布清单不符。")
         }
         try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", candidate.path], error: "未能验证应用签名。")
@@ -290,7 +299,7 @@ private final class UpdateDownload: NSObject, URLSessionDownloadDelegate, Sendab
 
 @MainActor
 final class WorkbenchUpdates: ObservableObject {
-    let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+    let current = Bundle.main.infoDictionary?["WorkbenchReleaseVersion"] as? String ?? Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
     @Published private var available: AvailableUpdate?
     @Published private(set) var checking = false
     @Published private(set) var downloading = false
@@ -323,9 +332,9 @@ final class WorkbenchUpdates: ObservableObject {
         }
     }
 
-    var nextVersion: String? { installed ? nil : available?.package.version }
+    var nextVersion: String? { installed ? nil : available?.package.displayVersion }
     var notes: String { available?.notes ?? "" }
-    var isPreview: Bool { available.map { ReleaseFeed.isPreview($0.package.version) } ?? false }
+    var isPreview: Bool { available?.package.channel == "preview" }
     func setReceivePreviewUpdates(_ enabled: Bool) {
         guard receivePreviewUpdates != enabled, !checking, !downloading, !installing else { return }
         receivePreviewUpdates = enabled

@@ -92,6 +92,7 @@ describe("工作会话配置", () => {
       return normalInvoke(command, args);
     });
     await openApp();
+    fireEvent.click(screen.getByText(/更多启动设置/));
     fireEvent.change(screen.getByRole("slider", { name: /启动默认思考强度/ }), { target: { value: "3" } });
     fireEvent.click(screen.getByRole("button", { name: "新建会话" }));
     await screen.findByRole("tab");

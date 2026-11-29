@@ -48,17 +48,19 @@ internal data class AndroidUpdate(
     val sha256: String,
     val notes: String,
     val channel: String = "stable",
+    val releaseVersion: String? = null,
 ) {
+    val displayVersion get() = releaseVersion ?: version
     fun samePackage(other: AndroidUpdate?) = other != null && copy(notes = "") == other.copy(notes = "")
 
     fun cache() = JSONObject()
         .put("version", version).put("build", build).put("url", url).put("size", size)
-        .put("sha256", sha256).put("notes", notes).put("channel", channel).toString()
+        .put("sha256", sha256).put("notes", notes).put("channel", channel).put("release_version", releaseVersion).toString()
 
     companion object {
         fun decode(data: JSONObject, notes: String) = AndroidUpdate(
             data.getString("version"), data.getLong("build"), data.getString("url"),
-            data.getLong("size"), data.getString("sha256"), notes, data.optString("channel", "stable"),
+            data.getLong("size"), data.getString("sha256"), notes, data.optString("channel", "stable"), data.optString("release_version").takeIf { it.isNotBlank() },
         ).also {
             val uri = URI(it.url)
             require(it.channel in listOf("stable", "preview") && it.version.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+")) && it.build > 0 &&
@@ -148,10 +150,30 @@ internal fun <T> loadWorkbenchUpdate(
     selectFallback: (String) -> String,
 ): T = loadWorkbenchUpdate("stable", read, parse) { selectFallback(it).let(::listOf) }
 
-internal fun isPreviewVersion(version: String) = version.substringBefore('.') == "0"
+internal fun compareReleaseVersions(left: String, right: String): Int {
+    fun key(version: String): List<Int> {
+        val match = Regex("""(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(alpha|beta|rc)\.([1-9][0-9]*))?""").matchEntire(version)
+            ?: error("版本号无效。")
+        val (_, _, _, stage, serial) = match.destructured
+        return (1..3).map { match.groupValues[it].toInt() } +
+            listOf(listOf("alpha", "beta", "rc", "").indexOf(stage), serial.toIntOrNull() ?: 0)
+    }
+    val a = key(left)
+    val b = key(right)
+    return a.indices.map { a[it].compareTo(b[it]) }.firstOrNull { it != 0 } ?: 0
+}
 
 private object AndroidUpdateService {
-    fun lookup(channel: String): AndroidUpdate? = loadWorkbenchUpdate(channel, ::readDocument, { data -> parse(data, channel) }) { data ->
+    fun lookup(channel: String): AndroidUpdate? {
+        if (channel == "stable") return candidate(channel)
+        val preview = runCatching { candidate("preview") }
+        val stable = runCatching { candidate("stable") }
+        return listOfNotNull(preview.getOrNull(), stable.getOrNull()).maxWithOrNull { a, b ->
+            compareReleaseVersions(a.displayVersion, b.displayVersion)
+        } ?: run { preview.getOrThrow(); stable.getOrThrow() }
+    }
+
+    private fun candidate(channel: String): AndroidUpdate? = loadWorkbenchUpdate(channel, ::readDocument, { data -> parse(data, channel) }) { data ->
         val releases = JSONArray(data)
         selectReleaseManifests((0 until releases.length()).map { index ->
             val release = releases.getJSONObject(index)
@@ -182,9 +204,8 @@ private object AndroidUpdateService {
         )?.let { packages.getJSONObject(it.index) }
             ?: error(if (BuildConfig.DEBUG) "此开发预览版暂无匹配的更新包。" else "发布清单没有适用于这台设备的安装包。")
         val update = AndroidUpdate.decode(packageInfo, document.optString("notes"))
-        check((isPreviewVersion(update.version)) == (channel == "preview")) { "更新包版本与所选通道不符。" }
-        val currentBuild = if (channel == "preview" && !isPreviewVersion(BuildConfig.VERSION_NAME)) 0 else BuildConfig.VERSION_CODE
-        return update.takeIf { it.build > currentBuild }
+        check(update.releaseVersion == null || ("-" in update.releaseVersion) == (channel == "preview")) { "更新包版本与所选通道不符。" }
+        return update.takeIf { it.build > BuildConfig.VERSION_CODE && compareReleaseVersions(it.displayVersion, BuildConfig.RELEASE_VERSION) > 0 }
     }
 
     private fun readDocument(address: String): String = read(address) { input ->
@@ -297,9 +318,9 @@ class WorkbenchUpdates(private val application: Application) : AndroidViewModel(
     var progress by mutableFloatStateOf(0f); private set
     var show by mutableStateOf(false)
     val ready get() = staged != null
-    val nextVersion get() = selected?.version
+    val nextVersion get() = selected?.displayVersion
     val notes get() = selected?.notes.orEmpty()
-    val isPreview get() = selected?.let { isPreviewVersion(it.version) } == true
+    val isPreview get() = selected?.channel == "preview"
 
     private val checkLoop = object : Runnable {
         override fun run() {
@@ -456,7 +477,7 @@ internal fun WorkbenchUpdateDialog(updates: WorkbenchUpdates, running: Int, busy
                 }
                 Text(if (updates.receivePreviewUpdates) "测试版通道 · 可能包含未完成改动" else "稳定版通道")
                 if (updates.isPreview) Text("测试版 · 可下载安装")
-                Text("当前版本 ${BuildConfig.VERSION_NAME}" + (updates.nextVersion?.let { " · 新版本 $it" } ?: ""))
+                Text("当前版本 ${BuildConfig.RELEASE_VERSION}" + (updates.nextVersion?.let { " · 新版本 $it" } ?: ""))
                 if (updates.nextVersion != null) Text(updates.notes.ifBlank { "此版本暂无更新说明。" })
                 if (updates.checking) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (updates.downloading) LinearProgressIndicator(progress = { updates.progress }, modifier = Modifier.fillMaxWidth())

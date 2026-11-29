@@ -5,6 +5,7 @@ from pathlib import Path
 import plistlib
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 
@@ -66,6 +67,23 @@ class UpdateManifestTests(unittest.TestCase):
             self.assertEqual(copied.stat().st_size, item["size"])
             self.assertEqual(hashlib.sha256(copied.read_bytes()).hexdigest(), item["sha256"])
         self.assertEqual(len((self.output / "SHA256SUMS.txt").read_text().splitlines()), 3)
+
+    def test_desktop_beta_preserves_android_package_and_hash(self):
+        previous = MANIFEST.build_manifest(self.artifacts, "old", "workbench-preview-11-1", self.output)
+        old_android = previous["packages"][-1]
+        info = {"CFBundleIdentifier": "com.cassette.agentworkbench", "CFBundleShortVersionString": "1.2.0",
+                "WorkbenchReleaseVersion": "1.2.0-beta.1"}
+        with zipfile.ZipFile(next((self.artifacts / "macos-agent-workbench").glob("*.zip")), "w") as archive:
+            archive.writestr("Agent Workbench.app/Contents/Info.plist", plistlib.dumps(info))
+        def download(args, check):
+            name, destination = args[-3], Path(args[-1])
+            (destination / name).write_bytes((self.output / name).read_bytes())
+        with patch.object(MANIFEST.subprocess, "run", side_effect=download):
+            result = MANIFEST.build_manifest(self.artifacts, "new", "workbench-preview-12-1", self.root / "new",
+                                             preview_base=previous, preview_platform="desktop")
+        self.assertEqual(result["packages"][-1], old_android)
+        self.assertEqual([p["release_version"] for p in result["packages"][:2]], ["1.2.0-beta.1"] * 2)
+        self.assertTrue(all(p["channel"] == "preview" for p in result["packages"]))
 
     def test_stable_requires_explicit_channel_and_release_variant(self):
         preview = self.artifacts / "android-agent-workbench-preview-apk"

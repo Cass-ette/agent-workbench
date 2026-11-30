@@ -61,6 +61,18 @@ print(json.dumps({"home": os.environ["HOME"], "args": sys.argv[1:], "cwd": os.ge
         self.assertNotEqual(self.invoke("agy-history", "--workspace", str(self.root))["home"], history["home"])
         self.assertNotEqual(self.invoke("agy-history", "--agy-protocol", "genai")["home"], history["home"])
 
+    def test_permission_modes_reach_agy_and_keep_the_same_conversation_home(self):
+        session_id = str(uuid.uuid4())
+        homes = set()
+        for mode, flags in (("standard", []), ("restricted", ["--sandbox"]),
+                            ("dangerous", ["--dangerously-skip-permissions", "--sandbox=false"])):
+            for resume in ([], ["--session-id", session_id]):
+                result = self.invoke("agy-launch", "--agy-permission", mode, *resume)
+                expected = ["--model", "custom"] + (["--conversation", session_id] if resume else [])
+                self.assertEqual(result["args"], expected + flags)
+                homes.add(result["home"])
+        self.assertEqual(len(homes), 1)
+
     def test_gemini_gateway_uses_its_version_path(self):
         result = self.invoke("agy-launch", "--agy-protocol", "genai")
         self.assertEqual(result["protocol"], "genai")

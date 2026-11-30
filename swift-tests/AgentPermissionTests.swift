@@ -28,10 +28,19 @@ final class AgentPermissionTests: XCTestCase {
         XCTAssertFalse(environment.contains { $0.contains("must-not-forward") })
     }
 
-    func testTwoClientsKeepIndependentPermissionSettings() throws {
-        let selected = AgentPermissions(codex: .standard, claude: .full)
+    func testLegacyDangerousSettingsKeepAntigravityOnNativeApproval() throws {
+        let legacy = Data(#"{"codex":"dangerous","claude":"dangerous"}"#.utf8)
+        let saved = try JSONDecoder().decode(AgentPermissions.self, from: legacy)
+        XCTAssertEqual(saved.mode(for: .codex), .dangerous)
+        XCTAssertEqual(saved.mode(for: .claude), .dangerous)
+        XCTAssertEqual(saved.mode(for: .agy), .standard)
+    }
+
+    func testThreeClientsKeepIndependentPermissionSettings() throws {
+        let selected = AgentPermissions(codex: .standard, claude: .full, agy: .restricted)
         let copy = try JSONDecoder().decode(AgentPermissions.self, from: JSONEncoder().encode(selected))
         XCTAssertEqual(copy.mode(for: .codex), .standard)
         XCTAssertEqual(copy.mode(for: .claude), .full)
+        XCTAssertEqual(copy.mode(for: .agy), .restricted)
     }
 }

@@ -1804,6 +1804,7 @@ final class ManagerModel: ObservableObject {
 
     private func launchPrivateAgy(_ entry: LocalHistoryEntry? = nil, forkFrom sourceEntry: LocalHistoryEntry? = nil) {
         guard !installingApplicationUpdate else { return }
+        guard ensureAgentPermissions(), let permissions = agentPermissions?.mode(for: .agy) else { return }
         let profile = entry.map { row in profiles.first { $0.id == row.profile_id } } ?? selectedProfile
         let model = entry?.model ?? selectedModel
         let directory = entry?.workspace ?? workspace
@@ -1816,7 +1817,8 @@ final class ManagerModel: ObservableObject {
         let protocolName = entry?.agy_protocol ?? agyProtocol
         guard ["openai", "genai"].contains(protocolName) else { setError("无法确认原网关协议。"); return }
         var args = [backend.scriptURL.path, "agy-launch", "--profile-id", profile.id, "--model", model,
-                    "--workspace", directory, "--agy-protocol", protocolName, "--gateway-url", targetGateway]
+                    "--workspace", directory, "--agy-protocol", protocolName, "--gateway-url", targetGateway,
+                    "--agy-permission", permissions.rawValue]
         if let entry { args += ["--session-id", entry.sessionID] }
         if let sourceEntry {
             args += ["--fork-history", "--history-ref", sourceEntry.history_ref, "--session-id", sourceEntry.sessionID]
@@ -1831,7 +1833,7 @@ final class ManagerModel: ObservableObject {
                                         environment: environment)
         let session = TerminalSession(client: .agy, profile: profile, model: model, workspace: directory,
                                       sessionMode: entry == nil && sourceEntry == nil ? .new : .resume, gateway: targetGateway, launchSpec: launch,
-                                      sourceHistoryRef: entry?.history_ref, permissions: "Antigravity 原生审批")
+                                      sourceHistoryRef: entry?.history_ref, permissions: permissions.label(for: .agy))
         terminalSessions.append(session)
         selectTerminal(session.id)
         statusMessage = "正在使用「\(profile.name)」启动 Antigravity。"

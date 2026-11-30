@@ -642,6 +642,10 @@ def run_agy(arguments):
         command = ["conversations", "list", "--sort", "age", "--limit", "0"]
     else:
         command = ["--model", arguments.model]
+        if arguments.agy_permission == "restricted":
+            command.append("--sandbox")
+        elif arguments.agy_permission == "dangerous":
+            command += ["--dangerously-skip-permissions", "--sandbox=false"]
         effort = agent_reasoning.normalize(arguments.reasoning_effort)
         if effort:
             command += ["--effort", effort]
@@ -1429,6 +1433,7 @@ def main():
     parser.add_argument("--fork-history", action="store_true")
     parser.add_argument("--permission-mode", choices=["restricted", "standard", "full", "dangerous"], default="restricted")
     parser.add_argument("--reasoning-effort", choices=["default", *agent_reasoning.LEVELS])
+    parser.add_argument("--agy-permission", choices=["standard", "restricted", "dangerous"], default="standard")
     parser.add_argument("--agy-protocol", choices=["openai", "genai"], default="openai")
     arguments = parser.parse_args()
     migrate_legacy_layout()

@@ -1,16 +1,16 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.4 测试版（Pre-release）\n\n## macOS 会话恢复\n\n侧栏「恢复最近对话」统一显示 Claude、Codex 和 Antigravity 的跨项目历史。默认显示顶部选中的客户端，可切到「全部客户端」。三个客户端共用最近、按目录、按项目、归档和重命名。\n\n右侧会话菜单只查当前客户端和目录。可立即恢复最近一条，或选择具体会话按原配置恢复。Claude 和 Codex 工作台模式还支持从历史创建分支。\n\n旧版 agy 历史会用原隔离目录的指纹核对配置。原配置已移除或无法匹配时会提示。Windows、Android 进度见 [#47](https://github.com/Cass-ette/agent-workbench/issues/47)。\n\n\n源码提交：409f8e5dbbba5310babb6dd2d82356ed06e98d1b",
+  "notes": "1.2.0-beta.5 测试版（Pre-release）\n\n## macOS · Antigravity 跨配置创建分支\n\n选彩色 Google G →「工作台配置」，选目标 Key、模型和项目目录。右侧会话菜单选「从历史创建分支」，挑一条已空闲的 Antigravity 对话，再点「启动分支」。\n\n确认弹窗列出目标配置、模型和网关。新分支继承对话记录，使用独立 ID。原对话和分支可分别按各自配置恢复。项目文件仍由两条对话共用，工作台不复制项目目录或外部附件。\n\n侧栏保留统一跨目录历史与分类。Windows、Android 适配进度见 [#47](https://github.com/Cass-ette/agent-workbench/issues/47)。\n\n\n源码提交：beb39de68da3b504459bca4bccb86cef0a39ab41",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46414937008-1/Agent-Workbench-macos-universal-1.2.0-beta.4.zip",
-      "size": 6777278,
-      "sha256": "7856aa4326fbae5895fc1dd79e8bc184957f1bad7db3e26a62072b7a05310c38",
-      "release_version": "1.2.0-beta.4"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46418139989-1/Agent-Workbench-macos-universal-1.2.0-beta.5.zip",
+      "size": 6779087,
+      "sha256": "db7eadf702e85993f210408694048747742221d3d398facde76e9b75ebef9f31",
+      "release_version": "1.2.0-beta.5"
     },
     {
       "platform": "windows",

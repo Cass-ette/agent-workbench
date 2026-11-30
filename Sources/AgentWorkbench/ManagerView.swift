@@ -451,7 +451,7 @@ struct ManagerView: View {
                 Button("新会话") { model.selectSessionMode(.new) }
                 Button("恢复最近对话") { model.selectSessionMode(.continue) }
                 Button("选择对话恢复") { Task { await model.showHistory(restore: true) } }
-                if model.activeClient != .agy && !model.usesSystemCLI {
+                if !model.usesSystemCLI {
                     Button("从历史创建分支") { model.selectSessionMode(.resume) }
                 }
             } label: {
@@ -466,7 +466,7 @@ struct ManagerView: View {
             Button {
                 model.requestLaunch()
             } label: {
-                Label(model.activeClient != .agy && model.sessionMode == .resume && !model.usesSystemCLI ? "启动分支" : "启动", systemImage: "play.fill")
+                Label(model.sessionMode == .resume && !model.usesSystemCLI ? "启动分支" : "启动", systemImage: "play.fill")
             }
             .buttonStyle(.borderedProminent)
             .disabled(!model.canLaunch)

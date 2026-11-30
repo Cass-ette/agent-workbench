@@ -1456,7 +1456,13 @@ final class ManagerModel: ObservableObject {
             launchGlobal(client: activeClient)
             return
         }
-        if activeClient == .agy { launchPrivateAgy(); return }
+        if activeClient == .agy {
+            if sessionMode == .resume, selectedHistory != nil {
+                pendingSessionMode = .resume
+                isRestoreConfirmationPresented = true
+            } else { launchPrivateAgy() }
+            return
+        }
         refreshSystemPermissionStatus()
         guard permissionsPreflightComplete else {
             Task { await prepareSystemPermissions() }
@@ -1723,13 +1729,18 @@ final class ManagerModel: ObservableObject {
 
     func launchConfirmed() {
         guard !installingApplicationUpdate, let selectedProfile else { return }
-        guard ensureAgentPermissions() else { return }
         let mode = pendingSessionMode
         let history = mode == .resume ? selectedHistory : nil
         guard mode != .resume || history != nil else { return }
-        launchWorkbench(client: history?.clientKind ?? activeClient, profile: selectedProfile,
-                        model: selectedModel, directory: workspace, targetGateway: gateway,
-                        mode: mode, history: history)
+        if activeClient == .agy {
+            guard let history, history.clientKind == .agy, !usesSystemCLI else { return }
+            launchPrivateAgy(forkFrom: history)
+        } else {
+            guard ensureAgentPermissions() else { return }
+            launchWorkbench(client: history?.clientKind ?? activeClient, profile: selectedProfile,
+                            model: selectedModel, directory: workspace, targetGateway: gateway,
+                            mode: mode, history: history)
+        }
         pendingSessionMode = .new
         selectedHistory = nil
         sessionMode = .new
@@ -1791,7 +1802,7 @@ final class ManagerModel: ObservableObject {
         isStatusError = false
     }
 
-    private func launchPrivateAgy(_ entry: LocalHistoryEntry? = nil) {
+    private func launchPrivateAgy(_ entry: LocalHistoryEntry? = nil, forkFrom sourceEntry: LocalHistoryEntry? = nil) {
         guard !installingApplicationUpdate else { return }
         let profile = entry.map { row in profiles.first { $0.id == row.profile_id } } ?? selectedProfile
         let model = entry?.model ?? selectedModel
@@ -1807,6 +1818,9 @@ final class ManagerModel: ObservableObject {
         var args = [backend.scriptURL.path, "agy-launch", "--profile-id", profile.id, "--model", model,
                     "--workspace", directory, "--agy-protocol", protocolName, "--gateway-url", targetGateway]
         if let entry { args += ["--session-id", entry.sessionID] }
+        if let sourceEntry {
+            args += ["--fork-history", "--history-ref", sourceEntry.history_ref, "--session-id", sourceEntry.sessionID]
+        }
         let effort = reasoningEffort(client: .agy, profile: profile.id, model: model)
         if effort != "default" { args += ["--reasoning-effort", effort] }
         let source = ProcessInfo.processInfo.environment
@@ -1816,7 +1830,7 @@ final class ManagerModel: ObservableObject {
         let launch = TerminalLaunchSpec(executable: backend.pythonPath, arguments: args, workspace: directory,
                                         environment: environment)
         let session = TerminalSession(client: .agy, profile: profile, model: model, workspace: directory,
-                                      sessionMode: entry == nil ? .new : .resume, gateway: targetGateway, launchSpec: launch,
+                                      sessionMode: entry == nil && sourceEntry == nil ? .new : .resume, gateway: targetGateway, launchSpec: launch,
                                       sourceHistoryRef: entry?.history_ref, permissions: "Antigravity 原生审批")
         terminalSessions.append(session)
         selectTerminal(session.id)

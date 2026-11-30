@@ -111,3 +111,32 @@ print(json.dumps({"home": os.environ["HOME"], "args": sys.argv[1:], "cwd": os.ge
         restored, = listing("--workspace", str(self.project), "--include-archived", free=["custom"])
         self.assertTrue(restored["archived"])
         self.assertEqual(restored["title"], "Renamed")
+
+    def test_fork_uses_new_id_and_refuses_busy_or_unrecognized_sources(self):
+        import sqlite3
+        sys.path.insert(0, str(BACKEND.parent))
+        import agy_history
+
+        original_id = str(uuid.uuid4())
+        original = self.root.resolve() / (original_id + ".db")
+        with sqlite3.connect(original) as db:
+            db.execute("CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT)")
+            db.execute("INSERT INTO trajectory_meta VALUES(?,?)", (str(uuid.uuid4()), original_id))
+            db.execute("CREATE TABLE steps (idx INTEGER, payload TEXT)")
+            db.execute("INSERT INTO steps VALUES(1,'first response')")
+        before = original.read_bytes()
+        source = {"id": original_id, "_path": str(original), "agy_idle": True}
+        target = self.root / "target"
+        branch_id = agy_history.fork_conversation(source, target)
+        folder = target / ".gemini/antigravity-cli/conversations"
+        branch = folder / (branch_id + ".db")
+        self.assertNotEqual(branch_id, original_id)
+        with sqlite3.connect(branch) as db:
+            self.assertEqual(db.execute("SELECT cascade_id FROM trajectory_meta").fetchone(), (branch_id,))
+            self.assertEqual(db.execute("SELECT payload FROM steps").fetchone(), ("first response",))
+            db.execute("INSERT INTO steps VALUES(2,'independent reply')")
+        self.assertEqual(original.read_bytes(), before)
+        for invalid in [dict(source, agy_idle=False), dict(source, id=str(uuid.uuid4()))]:
+            with self.assertRaises(ValueError):
+                agy_history.fork_conversation(invalid, target)
+        self.assertEqual(list(folder.iterdir()), [branch])

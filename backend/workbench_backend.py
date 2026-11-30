@@ -642,13 +642,21 @@ def run_agy(arguments):
         command = ["conversations", "list", "--sort", "age", "--limit", "0"]
     else:
         command = ["--model", arguments.model]
-        if arguments.session_id:
-            command += ["--conversation", str(uuid.UUID(arguments.session_id))]
         effort = agent_reasoning.normalize(arguments.reasoning_effort)
         if effort:
             command += ["--effort", effort]
         environment.update(AGY_LLM_GATEWAY_URL=base, AGY_LLM_GATEWAY_WIRE_PROTOCOL=protocol,
                            AGY_LLM_GATEWAY_MODELS=arguments.model, AGY_LLM_GATEWAY_API_KEY=read_profile_key(profile))
+        session_id = str(uuid.UUID(arguments.session_id)) if arguments.session_id else None
+        if arguments.fork_history:
+            source = next((r for r in local_agy_rows(workspace)
+                           if r["id"] == session_id and r["history_ref"] == arguments.history_ref), None)
+            if not source:
+                raise RuntimeError("当前目录找不到指定的 Antigravity 原对话。")
+            session_id = agy_history.fork_conversation(source, home)
+            print("已创建独立 Antigravity 分支：" + session_id, flush=True)
+        if session_id:
+            command[2:2] = ["--conversation", session_id]
         remember_workspace(workspace)
         save_last_launch(profile, arguments.model, workspace, "resume" if arguments.session_id else "new",
                          "agy", MANAGER_LAST_LAUNCH)

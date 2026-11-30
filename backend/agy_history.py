@@ -2,10 +2,12 @@
 from contextlib import closing
 import hashlib
 import json
+import os
+import tempfile
 from pathlib import Path
 import sqlite3
 from urllib.parse import unquote, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from session_history import _session_ref, _same_workspace, MAX_SESSION_ROWS
 
@@ -70,8 +72,8 @@ def rows(root, system_home, profiles, models, base_for, workspace=None, warnings
             directory = settings.get("workspace", directory)
             if workspace and not _same_workspace(directory, workspace):
                 continue
-            path = data / "conversations" / (sid + ".db")
-            if not path.is_file() or path.is_symlink():
+            path = data.resolve() / "conversations" / (sid + ".db")
+            if not path.is_file() or path.resolve() != path:
                 continue
             profile_id = settings.get("profile_id", "global" if system else "")
             result.append(dict(id=sid, client="agy", history_ref=_session_ref("agy", path), _path=str(path),
@@ -81,3 +83,36 @@ def rows(root, system_home, profiles, models, base_for, workspace=None, warnings
                                agy_protocol=settings.get("protocol", ""), agy_idle=(status or "").endswith("_IDLE") and not busy,
                                scope="global" if system else "workbench"))
     return sorted(result, key=lambda row: row["updated_at"], reverse=True)[:MAX_SESSION_ROWS]
+
+
+def fork_conversation(source, target_home):
+    """Snapshot one trajectory, then publish it under a fresh conversation ID."""
+    source_path = Path(source["_path"])
+    if not source["agy_idle"]:
+        raise ValueError("原 Antigravity 对话仍在运行，请等本轮结束再创建分支。")
+    if source_path.is_symlink() or source_path.resolve() != source_path or not source_path.is_file():
+        raise ValueError("原 Antigravity 会话文件已移动。")
+    folder = target_home / ".gemini/antigravity-cli/conversations"
+    if folder.resolve() != target_home.resolve() / ".gemini/antigravity-cli/conversations":
+        raise ValueError("目标会话目录无效。")
+    folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+    fork_id = str(uuid4())
+    with tempfile.TemporaryDirectory(dir=folder, prefix=".fork-") as staging:
+        snapshot = Path(staging) / "snapshot.db"
+        try:
+            with closing(sqlite3.connect(source_path.as_uri() + "?mode=ro", uri=True)) as original, \
+                 closing(sqlite3.connect(snapshot)) as branch:
+                original.backup(branch)
+                branch.execute("PRAGMA journal_mode=DELETE")
+                # Preserve historical step/trajectory IDs. Only the enclosing conversation
+                # changes owner. agy reconstructs its summary from the new trajectory on resume.
+                changed = branch.execute("UPDATE trajectory_meta SET cascade_id=? WHERE cascade_id=?",
+                                         (fork_id, source["id"])).rowcount
+                if changed != 1:
+                    raise ValueError("无法确认原 Antigravity 对话的存储格式，未创建分支。")
+                branch.commit()
+        except sqlite3.Error as exc:
+            raise ValueError("无法复制 Antigravity 会话数据库，未创建分支。") from exc
+        snapshot.chmod(0o600)
+        os.link(snapshot, folder / (fork_id + ".db"))
+    return fork_id

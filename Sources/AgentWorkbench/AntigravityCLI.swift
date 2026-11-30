@@ -63,11 +63,12 @@ struct AgyHistorySheet: View {
     @State private var loading = true
     @State private var search = ""
     @State private var resumeError = ""
+    @State private var loadedContext: [String] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack { Text("Antigravity 会话").font(.headline); Spacer(); Button("关闭") { dismiss() } }
-            Text("显示本机 agy 的全部会话。恢复时的工作目录：\(model.workspace)").font(.callout).foregroundStyle(.secondary)
+            Text(model.usesSystemCLI ? "系统 agy 会话 · 恢复目录：\(model.workspace)" : "当前配置和模型的会话 · \(model.workspace)").font(.callout).foregroundStyle(.secondary)
             TextField("搜索标题或会话 ID", text: $search)
             if !resumeError.isEmpty { Text(resumeError).foregroundStyle(.secondary) }
             if loading { ProgressView() }
@@ -83,15 +84,26 @@ struct AgyHistorySheet: View {
                         Spacer()
                         Button("恢复") {
                             if model.resumeAgy(row) { dismiss() } else { resumeError = model.statusMessage }
-                        }
+                        }.disabled(loadedContext != model.agyHistoryContext)
                     }
                 }
             }
             Spacer(minLength: 0)
         }.padding(20).frame(minWidth: 540, minHeight: 360)
-        .task {
-            do { rows = try await AntigravityCLI.conversations() }
-            catch { self.error = error.localizedDescription }
+        .task(id: model.agyHistoryContext) {
+            let context = model.agyHistoryContext
+            loading = true
+            error = ""
+            rows = []
+            do {
+                let found = try await model.agyConversations()
+                guard !Task.isCancelled, context == model.agyHistoryContext else { return }
+                rows = found
+                loadedContext = context
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.error = error.localizedDescription
+            }
             loading = false
         }
     }

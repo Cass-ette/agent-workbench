@@ -22,6 +22,8 @@ cp backend/tool_bridge.py backend/screen_mcp.py "$APP_PATH/Contents/Resources/ba
 cp backend/usage_records.py "$APP_PATH/Contents/Resources/backend/usage_records.py"
 cp backend/gateway_billing.py "$APP_PATH/Contents/Resources/backend/gateway_billing.py"
 cp backend/model_pricing.py backend/pricing_service.py backend/pricing_reference.json backend/deepseek_reference.json "$APP_PATH/Contents/Resources/backend/"
+mkdir -p "$APP_PATH/Contents/Resources/Harness"
+cp Resources/Harness/*.pdf Resources/Harness/LICENSE "$APP_PATH/Contents/Resources/Harness"
 cp Resources/AppIcon.icns "$APP_PATH/Contents/Resources/AppIcon.icns"
 cp shared/CATPPUCCIN-LICENSE "$APP_PATH/Contents/Resources/CATPPUCCIN-LICENSE"
 chmod 755 "$APP_PATH/Contents/MacOS/AgentWorkbench"

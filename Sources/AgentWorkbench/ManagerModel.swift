@@ -259,7 +259,7 @@ enum ClientKind: String, CaseIterable, Identifiable {
         switch self {
         case .claude: "Claude"
         case .codex: "Codex"
-        case .agy: "agy"
+        case .agy: "Antigravity"
         }
     }
 }
@@ -611,13 +611,31 @@ final class ManagerModel: ObservableObject {
                 sessionMode = .new
             }
             UserDefaults.standard.set(activeClient.rawValue, forKey: "client.kind")
-            statusMessage = activeClient == .agy ? "Antigravity 使用已安装的系统 CLI。" : activeClient == .codex
+            statusMessage = activeClient == .agy ? "Antigravity 可使用工作台调用配置或系统 CLI。" : activeClient == .codex
                 ? "Codex 使用独立 CODEX_HOME，不会修改原配置。"
                 : "Claude 使用隔离设置、MCP 和会话目录。"
             isStatusError = false
         }
     }
-    var usesSystemCLI: Bool { activeClient == .agy || launchScope == .system }
+    @Published private var agyScope = LaunchScope(rawValue: UserDefaults.standard.string(forKey: "agy.scope") ?? "") ?? .system
+    @Published private var agyProtocols = UserDefaults.standard.dictionary(forKey: "agy.protocols") as? [String: String] ?? [:]
+    var effectiveScope: LaunchScope {
+        get { activeClient == .agy ? agyScope : launchScope }
+        set {
+            if activeClient == .agy {
+                agyScope = newValue
+                UserDefaults.standard.set(newValue.rawValue, forKey: "agy.scope")
+            } else { launchScope = newValue }
+        }
+    }
+    var agyProtocol: String {
+        get { agyProtocols[selectedProfileID] ?? "openai" }
+        set {
+            agyProtocols[selectedProfileID] = newValue
+            UserDefaults.standard.set(agyProtocols, forKey: "agy.protocols")
+        }
+    }
+    var usesSystemCLI: Bool { effectiveScope == .system }
     @Published var isAgyHistoryPresented = false
     @Published var launchScope: LaunchScope = .workbench {
         didSet { UserDefaults.standard.set(launchScope.rawValue, forKey: "launch.scope") }
@@ -1070,7 +1088,9 @@ final class ManagerModel: ObservableObject {
 
             let last = state.last_launch
             if let last, profiles.contains(where: { $0.id == last.profile_id }) {
-                if activeClient != .agy { activeClient = ClientKind(rawValue: last.client ?? "claude") ?? .claude }
+                if UserDefaults.standard.string(forKey: "client.kind") == nil {
+                    activeClient = ClientKind(rawValue: last.client ?? "claude") ?? .claude
+                }
                 selectedProfileID = last.profile_id
                 gateway = selectedProfile?.gateway ?? defaultGateway
                 workspace = last.workspace
@@ -1431,6 +1451,7 @@ final class ManagerModel: ObservableObject {
             launchGlobal(client: activeClient)
             return
         }
+        if activeClient == .agy { launchPrivateAgy(); return }
         refreshSystemPermissionStatus()
         guard permissionsPreflightComplete else {
             Task { await prepareSystemPermissions() }
@@ -1743,14 +1764,57 @@ final class ManagerModel: ObservableObject {
         isStatusError = false
     }
 
+    private var agyArguments: [String] {
+        ["--profile-id", selectedProfileID, "--model", selectedModel, "--workspace", workspace,
+         "--agy-protocol", agyProtocol, "--gateway-url", gateway]
+    }
+
+    var agyHistoryContext: [String] { [effectiveScope.rawValue] + agyArguments }
+
+    func agyConversations() async throws -> [AgyConversation] {
+        if usesSystemCLI { return try await AntigravityCLI.conversations() }
+        guard let backend, selectedProfile != nil, !selectedModel.isEmpty, !workspace.isEmpty else {
+            throw BackendError(message: "请选择调用 Key、模型和工作目录。")
+        }
+        let data = try await backend.run(["agy-history"] + agyArguments)
+        return try AntigravityCLI.parseList(String(decoding: data, as: UTF8.self))
+    }
+
+    private func launchPrivateAgy(_ row: AgyConversation? = nil) {
+        guard !installingApplicationUpdate else { return }
+        guard let backend, canLaunch, let profile = selectedProfile else {
+            setError("请选择可用的调用 Key、模型和工作目录。"); return
+        }
+        guard AntigravityCLI.executable != nil else {
+            setError("找不到 agy，请先安装 Antigravity CLI。"); return
+        }
+        var args = [backend.scriptURL.path, "agy-launch"] + agyArguments
+        if let row { args += ["--session-id", row.id] }
+        if selectedReasoningEffort != "default" { args += ["--reasoning-effort", selectedReasoningEffort] }
+        let source = ProcessInfo.processInfo.environment
+        let environment = ["HOME=\(NSHomeDirectory())", "PATH=\(source["PATH"] ?? "/usr/bin:/bin")",
+                           "SHELL=\(source["SHELL"] ?? "/bin/zsh")", "LANG=en_US.UTF-8",
+                           "TERM=xterm-256color", "COLORTERM=truecolor"] + agentNetworkEnvironment(source)
+        let launch = TerminalLaunchSpec(executable: backend.pythonPath, arguments: args, workspace: workspace,
+                                        environment: environment)
+        let session = TerminalSession(client: .agy, profile: profile, model: selectedModel, workspace: workspace,
+                                      sessionMode: row == nil ? .new : .resume, gateway: gateway, launchSpec: launch,
+                                      sourceHistoryRef: row.map { "agy-workbench:" + $0.id }, permissions: "Antigravity 原生审批")
+        terminalSessions.append(session)
+        selectTerminal(session.id)
+        statusMessage = "正在使用「\(profile.name)」启动 Antigravity。"
+        isStatusError = false
+    }
+
     func resumeAgy(_ row: AgyConversation) -> Bool {
-        let reference = "agy:" + row.id
+        let reference = (usesSystemCLI ? "agy:" : "agy-workbench:") + row.id
         if let open = terminalSessions.first(where: { $0.isRunning && $0.sourceHistoryRef == reference }) {
             selectTerminal(open.id)
             return true
         }
         guard row.status == "idle" else { setError("该 agy 会话状态为 " + row.status + "，请先在原终端确认。"); return false }
-        launchGlobal(client: .agy, agyConversation: row)
+        if usesSystemCLI { launchGlobal(client: .agy, agyConversation: row) }
+        else { launchPrivateAgy(row) }
         return !isStatusError && !installingApplicationUpdate
     }
 

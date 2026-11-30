@@ -25,6 +25,8 @@ stage_app() {
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/backend"
     cp "$binary" "$app/Contents/MacOS/AgentWorkbench"
     cp Resources/Info.plist "$app/Contents/Info.plist"
+    mkdir -p "$app/Contents/Resources/Harness"
+    cp Resources/Harness/*.pdf Resources/Harness/LICENSE "$app/Contents/Resources/Harness"
     cp Resources/AppIcon.icns "$app/Contents/Resources/"
     cp backend/{session_history,usage_records,gateway_billing,model_pricing,pricing_service}.py "$app/Contents/Resources/backend/"
     cp backend/{pricing_reference,deepseek_reference}.json "$app/Contents/Resources/backend/"

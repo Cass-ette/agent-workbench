@@ -357,28 +357,29 @@ struct ManagerView: View {
     @State private var reasoningPresented = false
     private var configuration: some View {
         HStack(spacing: 10) {
-            Picker("客户端", selection: $model.activeClient) {
+            HStack(spacing: 2) {
                 ForEach(ClientKind.allCases) { client in
-                    Text(client.title).tag(client)
-                }
-            }
-            .pickerStyle(.segmented)
-            .fixedSize()
-            .help("选择要启动的 Agent")
-
-            if model.activeClient == .agy {
-                Button("恢复 agy 会话") { model.isAgyHistoryPresented = true }
-            } else {
-                Picker("启动方式", selection: $model.launchScope) {
-                    ForEach(LaunchScope.allCases) { scope in
-                        Text(scope.title).tag(scope)
+                    Button { model.activeClient = client } label: {
+                        HarnessIcon(client: client)
+                            .frame(width: 32, height: 27)
+                            .background(model.activeClient == client ? Color.accentColor.opacity(0.20) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 5))
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .help(client.title)
+                    .accessibilityLabel(client.title)
+                    .accessibilityAddTraits(model.activeClient == client ? .isSelected : [])
                 }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .fixedSize()
-                .help("工作台配置使用这里选的 Key 和模型。系统 CLI 沿用你在终端直接运行该命令时的配置。")
             }
+
+            Picker("启动方式", selection: $model.effectiveScope) {
+                ForEach(LaunchScope.allCases) { scope in Text(scope.title).tag(scope) }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
+            .help("工作台配置使用这里选的 Key 和模型。系统 CLI 沿用终端配置。")
 
             if !model.usesSystemCLI {
                 VStack(alignment: .leading, spacing: 3) {
@@ -421,7 +422,7 @@ struct ManagerView: View {
                 .popover(isPresented: $reasoningPresented) {
                     VStack(alignment: .leading, spacing: 14) {
                         ReasoningEffortSlider(value: $model.selectedReasoningEffort, label: "启动默认思考强度")
-                        Text("按客户端、调用配置和模型分别保存，用于之后启动或恢复。客户端默认不额外指定；当前运行会话请使用终端旁的思考强度入口。")
+                        Text(model.activeClient == .agy ? "应用于使用当前配置和模型新建或恢复的 Antigravity 会话。" : "按客户端、调用配置和模型分别保存，用于之后启动或恢复。客户端默认不额外指定；当前运行会话请使用终端旁的思考强度入口。")
                             .font(.caption).foregroundStyle(.secondary)
                     }.padding(18).frame(width: 350)
                 }
@@ -447,7 +448,10 @@ struct ManagerView: View {
             .frame(minWidth: 130, maxWidth: .infinity)
             .help(model.workspace.isEmpty ? "选择 Agent 工作目录" : model.workspace)
 
-            if !model.usesSystemCLI {
+            if model.activeClient == .agy {
+                Button("恢复会话") { model.isAgyHistoryPresented = true }
+                    .disabled(!model.canLaunch)
+            } else if !model.usesSystemCLI {
                 Menu {
                     ForEach(SessionMode.allCases) { mode in
                         Button {
@@ -473,7 +477,7 @@ struct ManagerView: View {
             Button {
                 model.requestLaunch()
             } label: {
-                Label(model.sessionMode == .resume && !model.usesSystemCLI ? "启动分支" : "启动", systemImage: "play.fill")
+                Label(model.activeClient != .agy && model.sessionMode == .resume && !model.usesSystemCLI ? "启动分支" : "启动", systemImage: "play.fill")
             }
             .buttonStyle(.borderedProminent)
             .disabled(!model.canLaunch)
@@ -820,6 +824,20 @@ private struct UsageDetailsView: View {
     }
 }
 
+private struct HarnessIcon: View {
+    let client: ClientKind
+    var body: some View {
+        if let url = Bundle.main.url(forResource: client.rawValue, withExtension: "pdf", subdirectory: "Harness"),
+           let image = NSImage(contentsOf: url) {
+            Image(nsImage: image)
+                .renderingMode(client == .agy ? .original : .template)
+                .resizable().scaledToFit().frame(width: 18, height: 18)
+        } else {
+            Text(String(client.title.prefix(1))).font(.headline)
+        }
+    }
+}
+
 private struct ModelPickerSheet: View {
     @State private var manualModel = ""
     @ObservedObject var model: ManagerModel
@@ -863,9 +881,18 @@ private struct ModelPickerSheet: View {
                 }
                 .disabled(manualModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || manualModel.count > 250 || manualModel.contains(where: { $0.isNewline || $0 == "\0" }))
             }.padding(.horizontal, 18).padding(.bottom, 10)
-            Text("Claude 需要 Anthropic Messages，Codex 需要 OpenAI Responses；只支持 Chat Completions 的网关不能直接供 Codex 使用。")
-                .font(.system(size: 10)).foregroundStyle(.secondary)
-                .padding(.horizontal, 18).padding(.bottom, 10)
+            if model.activeClient == .agy {
+                Picker("此配置的 Antigravity 网关协议", selection: $model.agyProtocol) {
+                    Text("OpenAI Chat Completions").tag("openai")
+                    Text("Gemini GenerateContent").tag("genai")
+                }.padding(.horizontal, 18)
+                Text("网关需接受 Bearer Key。API 地址填写到版本或代理前缀，例如 /v1 或 /v1beta。")
+                    .font(.caption).foregroundStyle(.secondary).padding(.bottom, 10)
+            } else {
+                Text("Claude 需要 Anthropic Messages，Codex 需要 OpenAI Responses；只支持 Chat Completions 的网关不能直接供 Codex 使用。")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 18).padding(.bottom, 10)
+            }
             TextField("搜索模型名称", text: $model.modelSearch)
                 .textFieldStyle(.roundedBorder)
                 .padding(.horizontal, 18)

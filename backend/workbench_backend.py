@@ -9,12 +9,14 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -592,6 +594,52 @@ def set_profile_gateway_from_stdin(profile_id):
     data[profile_id] = {**(entry if isinstance(entry, dict) else {}), "name": profile["name"], "gateway": gateway, "model_catalog_url": catalog_url}
     private_write(PROFILE_INDEX, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps({"profile_id": profile_id, "gateway": gateway, "model_catalog_url": catalog_url, "model_count": len(catalog["models"]), **catalog}, ensure_ascii=False))
+
+
+def run_agy(arguments):
+    profile = next((p for p in load_profiles() if p["id"] == arguments.profile_id), None)
+    if not profile or not arguments.workspace:
+        raise RuntimeError("请选择调用配置和工作目录。")
+    workspace = Path(arguments.workspace).expanduser().resolve(strict=True)
+    if not workspace.is_dir():
+        raise RuntimeError("工作目录必须是文件夹。")
+    validate_model_id(arguments.model)
+    path = os.pathsep.join([os.environ.get("PATH", os.defpath), str(USER_ROOT / ".local/bin"),
+                            "/opt/homebrew/bin", "/usr/local/bin"])
+    executable = shutil.which("agy", path=path)
+    if not executable:
+        raise RuntimeError("找不到 agy，请先安装 Antigravity CLI。")
+    gateway = profile["gateway"]
+    if arguments.gateway_url and normalize_gateway(arguments.gateway_url) != gateway:
+        raise RuntimeError("调用配置地址已变更，请刷新配置后重试。")
+    protocol = arguments.agy_protocol
+    if protocol == "openai":
+        base = gateway_api_base(gateway)
+    else:
+        base = gateway if urlparse(gateway).path else gateway + "/v1beta"
+    identity = json.dumps([profile["id"], base, protocol, arguments.model, str(workspace)])
+    home = TEST_ROOT / "agy" / hashlib.sha256(identity.encode()).hexdigest()
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    allowed = {"TERM", "COLORTERM", "LANG", "LC_CTYPE", "TMPDIR", "SHELL"}
+    environment = {k: v for k, v in os.environ.items()
+                   if k in allowed or k.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}}
+    environment.update(HOME=str(home), PATH=path)
+    if arguments.action == "agy-history":
+        command = ["conversations", "list", "--sort", "age", "--limit", "0"]
+    else:
+        command = ["--model", arguments.model]
+        if arguments.session_id:
+            command += ["--conversation", str(uuid.UUID(arguments.session_id))]
+        effort = agent_reasoning.normalize(arguments.reasoning_effort)
+        if effort:
+            command += ["--effort", effort]
+        environment.update(AGY_LLM_GATEWAY_URL=base, AGY_LLM_GATEWAY_WIRE_PROTOCOL=protocol,
+                           AGY_LLM_GATEWAY_MODELS=arguments.model, AGY_LLM_GATEWAY_API_KEY=read_profile_key(profile))
+        remember_workspace(workspace)
+        save_last_launch(profile, arguments.model, workspace, "resume" if arguments.session_id else "new",
+                         "agy", MANAGER_LAST_LAUNCH)
+    os.chdir(workspace)
+    os.execve(executable, [executable, *command], environment)
 
 
 def launch_profile(profile_id, model, workspace_value, session_mode, gateway_value=None, permission_mode="restricted", reasoning_effort=None):
@@ -1332,7 +1380,7 @@ def main():
         "profile-pricing", "save-pricing-source-stdin",
         "gui-state", "history-list", "history-list-global", "history-archive-stdin", "history-rename-stdin", "history-projects", "history-project-archive-stdin", "history-project-create-stdin", "history-project-rename-stdin", "history-project-delete-stdin", "history-project-assign-stdin", "history-launch", "history-import-launch", "history-resume-original",
         "profile-models", "add-profile-stdin", "remove-profile", "set-gateway-stdin",
-        "set-profile-gateway-stdin", "launch", "codex-launch",
+        "set-profile-gateway-stdin", "launch", "codex-launch", "agy-launch", "agy-history",
         "tools-get", "tools-save", "tools-import",
         "screen-probe",
     ])
@@ -1349,6 +1397,7 @@ def main():
     parser.add_argument("--fork-history", action="store_true")
     parser.add_argument("--permission-mode", choices=["restricted", "standard", "full", "dangerous"], default="restricted")
     parser.add_argument("--reasoning-effort", choices=["default", *agent_reasoning.LEVELS])
+    parser.add_argument("--agy-protocol", choices=["openai", "genai"], default="openai")
     arguments = parser.parse_args()
     migrate_legacy_layout()
     if arguments.action.startswith("tools-"):
@@ -1424,6 +1473,8 @@ def main():
     if arguments.action == "set-profile-gateway-stdin":
         if not arguments.profile_id: raise RuntimeError("缺少 profile-id。")
         set_profile_gateway_from_stdin(arguments.profile_id); return 0
+    if arguments.action in {"agy-launch", "agy-history"}:
+        return run_agy(arguments)
     if arguments.action == "launch":
         if not arguments.profile_id or not arguments.workspace:
             raise RuntimeError("启动 Claude 时必须指定 profile-id 和工作目录。")

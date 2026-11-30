@@ -641,6 +641,7 @@ def run_agy(arguments):
     if arguments.action == "agy-history":
         command = ["conversations", "list", "--sort", "age", "--limit", "0"]
     else:
+        tool_args(home, "agy")
         command = ["--model", arguments.model]
         if arguments.agy_permission == "restricted":
             command.append("--sandbox")
@@ -1438,7 +1439,7 @@ def main():
     arguments = parser.parse_args()
     migrate_legacy_layout()
     if arguments.action.startswith("tools-"):
-        if arguments.client not in ("codex", "claude"):
+        if arguments.client not in ("codex", "claude", "agy"):
             raise RuntimeError("请选择客户端")
         module = tools_module()
         root = TEST_ROOT / "tools" / arguments.client
@@ -1448,9 +1449,9 @@ def main():
             if arguments.action == "tools-save":
                 result = module.save_settings(root, payload, arguments.client)
             else:
-                if payload.get("kind") == "plugin" and arguments.client != "claude":
+                if payload.get("kind") == "plugin" and arguments.client == "codex":
                     raise RuntimeError("完整 Claude 插件仅能导入 Claude；Codex 可分别接入其 MCP 和 Skills")
-                result = module.import_directory(root, payload["path"], payload["kind"])
+                result = module.import_directory(root, payload["path"], payload["kind"], arguments.client)
         print(json.dumps(result, ensure_ascii=False)); return 0
     if arguments.action == "menu": return menu()
     if arguments.action == "setup": setup_key(); return 0

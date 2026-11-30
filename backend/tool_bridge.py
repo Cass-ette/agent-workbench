@@ -34,7 +34,7 @@ def toml(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def normalize_servers(value):
+def normalize_servers(value, client=None):
     if not isinstance(value, dict):
         raise ValueError("MCP 配置须为 JSON 对象")
     servers = value.get("mcpServers", value.get("mcp_servers", value))
@@ -46,6 +46,16 @@ def normalize_servers(value):
     for name, server in servers.items():
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", name) or not isinstance(server, dict):
             raise ValueError("服务名仅可包含字母、数字、下划线和连字符")
+        if client == "agy":
+            server = dict(server)
+            if "serverUrl" in server:
+                if "url" in server:
+                    raise ValueError("url 与 serverUrl 只需填写一个")
+                server["url"] = server.pop("serverUrl")
+            if "disabled" in server:
+                if type(server["disabled"]) is not bool or "enabled" in server:
+                    raise ValueError("disabled 须为布尔值，且不能同时填写 enabled")
+                server["enabled"] = not server.pop("disabled")
         if set(server) - allowed:
             raise ValueError("配置含暂不支持的 MCP 字段；请使用 command/args/env 或 HTTP url/headers")
         item = dict(server)
@@ -79,7 +89,7 @@ def normalize_servers(value):
 
 def native_servers(servers, client):
     result = {}
-    for name, original in normalize_servers(servers).items():
+    for name, original in normalize_servers(servers, client).items():
         if original.get("enabled", True) is False:
             continue
         item = dict(original)
@@ -90,6 +100,20 @@ def native_servers(servers, client):
                 raise ValueError("Codex 不支持旧 SSE MCP；请改用 Streamable HTTP")
             if "headers" in item:
                 item["http_headers"] = item.pop("headers")
+        elif client == "agy":
+            local = "command" in item
+            supported = {"command", "args", "env"} if local else {"url", "headers", "http_headers"}
+            if transport not in (("stdio",) if local else ("http", "streamable_http")):
+                raise ValueError("Antigravity 支持 stdio 和 Streamable HTTP，请核对 MCP 传输方式")
+            unknown = set(item) - supported
+            if unknown:
+                raise ValueError("Antigravity 工具配置暂不支持字段：" + ", ".join(sorted(unknown)))
+            if not local:
+                item["serverUrl"] = item.pop("url")
+                if "http_headers" in item:
+                    if "headers" in item:
+                        raise ValueError("headers 与 http_headers 只需填写一个")
+                    item["headers"] = item.pop("http_headers")
         else:
             if "http_headers" in item:
                 item["headers"] = item.pop("http_headers")
@@ -145,7 +169,7 @@ def settings(root):
 
 def save_settings(root, payload, client=None):
     value = settings(root)
-    value["mcpServers"] = normalize_servers(json.loads(payload.get("config", "{}")))
+    value["mcpServers"] = normalize_servers(json.loads(payload.get("config", "{}")), client)
     value["screen"] = payload.get("screen") is True
     disabled = payload.get("disabled", [])
     for item in value["items"]:
@@ -156,6 +180,9 @@ def save_settings(root, payload, client=None):
         native_servers(value["mcpServers"], client)
         for item in value["items"]:
             if item["enabled"] and item["kind"] == "plugin":
+                if client == "agy":
+                    agy_plugin_manifest(Path(root) / "components" / item["id"])
+                    continue
                 if client != "claude":
                     raise ValueError("完整 Claude 插件仅能用于 Claude")
                 native_servers(plugin_mcp(Path(root) / "components" / item["id"]), client)
@@ -170,10 +197,22 @@ def public_settings(root):
     return {**value, "config": json.dumps({"mcpServers": value["mcpServers"]}, ensure_ascii=False, indent=2)}
 
 
-def import_directory(root, source, kind):
+def agy_plugin_manifest(source):
+    for marker in (".antigravity-plugin/plugin.json", ".gemini-plugin/plugin.json", "plugin.json"):
+        path = source / marker
+        if path.is_file():
+            manifest = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("name"), str) or not manifest["name"].strip():
+                raise ValueError("Antigravity 插件清单需要有效的 name")
+            return path
+    raise ValueError("请选择含 Antigravity 插件清单的目录（.antigravity-plugin/plugin.json、.gemini-plugin/plugin.json 或 plugin.json）")
+
+
+def import_directory(root, source, kind, client=None):
     source = Path(source).expanduser().resolve()
     marker = source / ("SKILL.md" if kind == "skill" else ".claude-plugin/plugin.json")
-    if kind not in ("skill", "plugin") or not marker.is_file():
+    agy_plugin = kind == "plugin" and client == "agy"
+    if kind not in ("skill", "plugin") or (not agy_plugin and not marker.is_file()):
         raise ValueError("请选择包含 SKILL.md 的技能目录或包含 .claude-plugin/plugin.json 的 Claude 插件目录")
     # Copy a dedicated component, never an entire external client home. No hooks
     # or services run during import. Imported plugin execution requires Save.
@@ -189,6 +228,8 @@ def import_directory(root, source, kind):
             files.append(path)
         if len(files) > 10000 or size > 100 * 1024 * 1024:
             raise ValueError("组件超过 100 MB 或一万文件；请选择单个技能/插件")
+    if agy_plugin:
+        agy_plugin_manifest(source)
     digest = hashlib.sha256()
     for path in sorted(files):
         for field in (str(path.relative_to(source)).encode(), path.read_bytes()):
@@ -243,6 +284,77 @@ def plugin_mcp(component):
     return result
 
 
+def agy_config_object(path):
+    value = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    if not isinstance(value, dict):
+        raise ValueError(f"Antigravity 配置 {path.name} 须为 JSON 对象")
+    return value
+
+
+def apply_agy_tools(root, home, servers, items):
+    import fcntl  # The Antigravity launcher currently ships on macOS.
+    config = home / ".gemini/config"
+    plugins = config / "plugins"
+    mcp_path = config / "mcp_config.json"
+    settings_path = config / "config.json"
+    ownership = home / ".workbench-mcp-names.json"
+    lock = home / ".workbench-tools.lock"
+    for path in (config.parent, config, plugins, mcp_path, settings_path, ownership, lock):
+        if path.is_symlink():
+            raise ValueError(f"Antigravity 工具目录含符号链接：{path.name}")
+    config.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with lock.open("a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        mcp = agy_config_object(mcp_path)
+        preferences = agy_config_object(settings_path)
+        states = preferences.get("plugins", {})
+        existing = mcp.get("mcpServers", {})
+        if not isinstance(states, dict) or not isinstance(existing, dict):
+            raise ValueError("Antigravity 的 plugins 和 mcpServers 配置须为对象")
+        owned = set(json.loads(ownership.read_text())) if ownership.exists() else set()
+        collisions = set(servers).intersection(existing) - owned
+        if collisions:
+            raise ValueError("私有 agy 目录已有同名 MCP 服务：" + ", ".join(sorted(collisions)))
+        merged = {key: value for key, value in existing.items() if key not in owned}
+        merged.update(servers)
+        changed = False
+        for item in items:
+            component = root / "components" / item["id"]
+            name = "workbench-" + item["id"]
+            target = plugins / name
+            if target.is_symlink():
+                raise ValueError("Antigravity 插件副本含符号链接")
+            if item["enabled"]:
+                if item["kind"] == "plugin":
+                    copy_component(component, target)
+                else:
+                    def build_skill(stage):
+                        manifest = {"name": name, "version": "1.0.0", "description": item["name"]}
+                        private_write(stage / ".antigravity-plugin/plugin.json", json.dumps(manifest))
+                        slug = skill_name(component / "SKILL.md", item["slug"])
+                        shutil.copytree(component, stage / "skills" / slug)
+                    publish_directory(target, build_skill)
+            if target.exists():
+                state = states.setdefault(name, {})
+                if not isinstance(state, dict):
+                    raise ValueError("Antigravity 插件开关格式错误")
+                if state.get("enabled") != item["enabled"]:
+                    state["enabled"] = item["enabled"]
+                    changed = True
+        if changed:
+            preferences["plugins"] = states
+            private_write(settings_path, json.dumps(preferences, ensure_ascii=False, indent=2))
+        # Claim new names before publishing. A retry can finish either write.
+        pending = owned.union(servers)
+        if pending != owned:
+            private_write(ownership, json.dumps(sorted(pending)))
+        if merged != existing:
+            mcp["mcpServers"] = merged
+            private_write(mcp_path, json.dumps(mcp, ensure_ascii=False, indent=2))
+        if pending != set(servers):
+            private_write(ownership, json.dumps(sorted(servers)))
+
+
 def apply_tools(root, home, client, screen_command=None):
     root, home = Path(root), Path(home)
     value = settings(root)
@@ -254,6 +366,9 @@ def apply_tools(root, home, client, screen_command=None):
             raise ValueError("当前运行环境不提供系统屏幕读取，请停用此选项或连接远端截图 MCP")
         servers["workbench_screen"] = {"command": screen_command[0], "args": screen_command[1:]}
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if client == "agy":
+        apply_agy_tools(root, home, servers, value["items"])
+        return []
     enabled = [item for item in value["items"] if item["enabled"]]
     plugins = []
     skill_config = []

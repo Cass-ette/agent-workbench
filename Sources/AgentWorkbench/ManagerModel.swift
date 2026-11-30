@@ -520,12 +520,12 @@ final class ManagerModel: ObservableObject {
 
     /// Reads the enabled tool configuration and resolves TCC state before a
     /// model session is launched. The active client is checked first, then
-    /// the other client so switching clients does not defer the first prompt.
+    /// the remaining clients so switching clients does not defer the first prompt.
     func prepareSystemPermissions() async {
         refreshSystemPermissionStatus()
         guard backend != nil else { return }
         var requiredClients = Set<String>()
-        for client: ClientKind in activeClient == .codex ? [.codex, .claude] : [.claude, .codex] {
+        for client in [activeClient] + ClientKind.allCases.filter({ $0 != activeClient }) {
             if let state = try? await manageTools("tools-get", client: client) {
                 if state.screen { requiredClients.insert(client.rawValue) }
             }
@@ -1450,6 +1450,21 @@ final class ManagerModel: ObservableObject {
         workspaces = Array(workspaces.prefix(12))
     }
 
+    private func screenToolReady(for client: ClientKind) -> Bool {
+        refreshSystemPermissionStatus()
+        guard permissionsPreflightComplete else {
+            Task { await prepareSystemPermissions() }
+            setError("正在检查系统权限，请稍候再启动 Agent。")
+            return false
+        }
+        guard canLaunchWithConfiguredScreenTool(for: client) else {
+            isToolsPresented = true
+            setError("屏幕读取暂不可用，请在工具与插件中检查屏幕录制授权和实际截图状态。")
+            return false
+        }
+        return true
+    }
+
     func requestLaunch() {
         guard !installingApplicationUpdate else { return }
         if usesSystemCLI {
@@ -1463,17 +1478,7 @@ final class ManagerModel: ObservableObject {
             } else { launchPrivateAgy() }
             return
         }
-        refreshSystemPermissionStatus()
-        guard permissionsPreflightComplete else {
-            Task { await prepareSystemPermissions() }
-            setError("正在检查系统权限，请稍候再启动 Agent。")
-            return
-        }
-        guard canLaunchWithConfiguredScreenTool(for: activeClient) else {
-            isToolsPresented = true
-            setError("屏幕读取工具尚未获得 macOS 屏幕录制授权。请先完成授权，再启动 Agent。")
-            return
-        }
+        guard screenToolReady(for: activeClient) else { return }
         guard ensureAgentPermissions() else { return }
         if sessionMode == .continue {
             restoreRecentInProject()
@@ -1706,16 +1711,7 @@ final class ManagerModel: ObservableObject {
             launchGlobal(client: entry.clientKind, history: entry)
             return
         }
-        guard permissionsPreflightComplete else {
-            Task { await prepareSystemPermissions() }
-            setError("正在检查系统权限，请稍候再恢复 Agent 对话。")
-            return
-        }
-        guard canLaunchWithConfiguredScreenTool(for: entry.clientKind) else {
-            isToolsPresented = true
-            setError("屏幕读取工具尚未获得 macOS 屏幕录制授权。请先完成授权，再恢复 Agent 对话。")
-            return
-        }
+        guard screenToolReady(for: entry.clientKind) else { return }
         guard ensureAgentPermissions() else { return }
         let originalProfile = profiles.first { $0.id == entry.profile_id }
         guard let originalProfile else {
@@ -1804,6 +1800,7 @@ final class ManagerModel: ObservableObject {
 
     private func launchPrivateAgy(_ entry: LocalHistoryEntry? = nil, forkFrom sourceEntry: LocalHistoryEntry? = nil) {
         guard !installingApplicationUpdate else { return }
+        guard screenToolReady(for: .agy) else { return }
         guard ensureAgentPermissions(), let permissions = agentPermissions?.mode(for: .agy) else { return }
         let profile = entry.map { row in profiles.first { $0.id == row.profile_id } } ?? selectedProfile
         let model = entry?.model ?? selectedModel

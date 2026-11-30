@@ -122,6 +122,38 @@ class ToolBridgeTests(unittest.TestCase):
             self.assertIn(str(root / "components"), server["args"][0])
             self.assertNotIn(str(source), server["args"][0])
 
+    def test_agy_native_plugins_and_wrapped_skills_follow_their_own_switches(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root, home, plugin, skill = (base / name for name in ("tools", "private", "demo", "sample"))
+            (plugin / ".antigravity-plugin").mkdir(parents=True)
+            manifest = '{"name":"demo","version":"1.0.0","description":"demo"}'
+            (plugin / ".antigravity-plugin/plugin.json").write_text(manifest)
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("---\nname: probe\ndescription: test\n---\nOnly a fixture")
+            T.import_directory(root, plugin, "plugin", "agy")
+            state = T.import_directory(root, skill, "skill", "agy")
+            self.assertFalse(any(item["enabled"] for item in state["items"]))
+            T.apply_tools(root, home, "agy")
+            folder = home / ".gemini/config/plugins"
+            self.assertFalse(folder.exists())
+            T.save_settings(root, {"config": "{}"}, "agy")
+            self.assertEqual(T.apply_tools(root, home, "agy"), [])
+            plug_name, skill_name = ["workbench-" + item["id"] for item in state["items"]]
+            self.assertEqual((folder / plug_name / ".antigravity-plugin/plugin.json").read_text(), manifest)
+            self.assertTrue((folder / skill_name / "skills/probe/SKILL.md").is_file())
+            prefs = folder.parent / "config.json"
+            data = json.loads(prefs.read_text())
+            data["plugins"]["other"] = {"enabled": True}
+            prefs.write_text(json.dumps(data))
+            T.save_settings(root, {"config": "{}", "disabled": [state["items"][0]["id"]]}, "agy")
+            T.apply_tools(root, home, "agy")
+            self.assertEqual(json.loads(prefs.read_text())["plugins"], {
+                "other": {"enabled": True}, plug_name: {"enabled": False}, skill_name: {"enabled": True}})
+            for invalid in ({"type": "sse"}, {"bearer_token_env_var": "SECRET"}):
+                with self.assertRaises(ValueError):
+                    T.save_settings(root, {"config": json.dumps({"bad": {"url": "https://example.org", **invalid}})}, "agy")
+
     def test_screen_mcp_stdio_handshake_and_declared_tool_without_capturing(self):
         script = Path(T.__file__).with_name("screen_mcp.py")
         requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},

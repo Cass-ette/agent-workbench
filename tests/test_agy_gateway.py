@@ -73,6 +73,28 @@ print(json.dumps({"home": os.environ["HOME"], "args": sys.argv[1:], "cwd": os.ge
                 homes.add(result["home"])
         self.assertEqual(len(homes), 1)
 
+    def test_native_tools_are_applied_on_launch_and_resume_in_private_home_only(self):
+        def save(payload):
+            result = subprocess.run([sys.executable, str(BACKEND), "tools-save", "--client", "agy"],
+                                    input=json.dumps(payload), env=self.env, check=True, capture_output=True, text=True)
+            return json.loads(result.stdout)
+        config = {"remote": {"serverUrl": "https://example.org/mcp", "disabled": False, "headers": {"X-Test": "yes"}}}
+        self.assertTrue(save({"config": json.dumps(config), "screen": True})["screen"])
+        home = Path(self.invoke("agy-history")["home"])
+        path = home / ".gemini/config/mcp_config.json"
+        self.assertFalse(path.exists())
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"other": 5, "mcpServers": {"workbench_manual": {"command": "keep"}}}))
+        self.invoke("agy-launch")
+        native = json.loads(path.read_text())
+        self.assertEqual(native["mcpServers"]["workbench_remote"],
+                         {"serverUrl": "https://example.org/mcp", "headers": {"X-Test": "yes"}})
+        self.assertEqual(Path(native["mcpServers"]["workbench_screen"]["args"][0]).name, "screen_mcp.py")
+        self.assertFalse((self.root / ".gemini").exists())
+        save({"config": "{}"})
+        self.invoke("agy-launch", "--session-id", str(uuid.uuid4()))
+        self.assertEqual(json.loads(path.read_text()), {"other": 5, "mcpServers": {"workbench_manual": {"command": "keep"}}})
+
     def test_gemini_gateway_uses_its_version_path(self):
         result = self.invoke("agy-launch", "--agy-protocol", "genai")
         self.assertEqual(result["protocol"], "genai")

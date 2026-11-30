@@ -1,16 +1,16 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.5 测试版（Pre-release）\n\n## macOS · Antigravity 跨配置创建分支\n\n选彩色 Google G →「工作台配置」，选目标 Key、模型和项目目录。右侧会话菜单选「从历史创建分支」，挑一条已空闲的 Antigravity 对话，再点「启动分支」。\n\n确认弹窗列出目标配置、模型和网关。新分支继承对话记录，使用独立 ID。原对话和分支可分别按各自配置恢复。项目文件仍由两条对话共用，工作台不复制项目目录或外部附件。\n\n侧栏保留统一跨目录历史与分类。Windows、Android 适配进度见 [#47](https://github.com/Cass-ette/agent-workbench/issues/47)。\n\n\n源码提交：beb39de68da3b504459bca4bccb86cef0a39ab41",
+  "notes": "1.2.0-beta.6 测试版（Pre-release）\n\n## macOS · Antigravity 权限\n\n打开侧栏「权限设置」，可单独为 Antigravity 选择原生审批、原生审批并启用终端沙箱，或跳过工具审批并关闭终端沙箱。保存后，新建、恢复和跨配置分支会使用所选权限；当前终端的权限标签显示启动时实际选择的模式。\n\n已有 Codex 和 Claude 设置会保留。旧版已启用红色危险模式的用户，可勾选「也对 Antigravity 跳过审批并关闭终端沙箱」后保存。系统 CLI 使用自己的权限设置。\n\n\n源码提交：cf5ba0d4b64c79a5051205176e78559328f8bdb3",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46418139989-1/Agent-Workbench-macos-universal-1.2.0-beta.5.zip",
-      "size": 6779087,
-      "sha256": "db7eadf702e85993f210408694048747742221d3d398facde76e9b75ebef9f31",
-      "release_version": "1.2.0-beta.5"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46427475690-1/Agent-Workbench-macos-universal-1.2.0-beta.6.zip",
+      "size": 6795346,
+      "sha256": "aa5b73d7afa5953059ba30449166cc2f56ba664ec69c82af3639e968cbe0d0f1",
+      "release_version": "1.2.0-beta.6"
     },
     {
       "platform": "windows",

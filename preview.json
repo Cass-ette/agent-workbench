@@ -1,16 +1,16 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.2 测试版（Pre-release）\n\n## macOS\n\n任务配置栏使用三个图标切换 Claude、Codex 和 Antigravity。将鼠标停在图标上可查看名称。\n\n点彩色 A →「工作台配置」，选择调用 Key、模型和项目目录，即可用自己的网关启动已安装的 agy。默认使用 OpenAI Chat Completions，在「选择模型」中可改用兼容 Bearer Key 的 Gemini GenerateContent 网关。支持指定启动思考强度。\n\n「恢复会话」列出当前配置、网关协议、模型和项目目录下的会话，按原 ID 继续。「系统 CLI」仍可打开已有的系统 agy 会话。\n\n本次更新面向 macOS。Windows 和 Android 的 Antigravity 适配进度见 [#47](https://github.com/Cass-ette/agent-workbench/issues/47)。\n\n\n源码提交：2a11338f7556fe770a4d3e866eea057322a13933",
+  "notes": "1.2.0-beta.3 测试版（Pre-release）\n\n## macOS\n\n修复 Antigravity 选择按钮在 macOS 上显示为空白的问题。现在 Claude 和 Codex 右边显示彩色 Google G，悬停显示 Antigravity，点击即可切换。\n\n点彩色 Google G →「工作台配置」，选择调用 Key、模型和项目目录，即可用自己的网关启动已安装的 agy。默认使用 OpenAI Chat Completions，在「选择模型」中可改用兼容 Bearer Key 的 Gemini GenerateContent 网关。支持指定启动思考强度。\n\n「恢复会话」列出当前配置、网关协议、模型和项目目录下的会话，按原 ID 继续。「系统 CLI」仍可打开已有的系统 agy 会话。\n\n本次更新面向 macOS。Windows 和 Android 的 Antigravity 适配进度见 [#47](https://github.com/Cass-ette/agent-workbench/issues/47)。\n\n\n源码提交：092b28fe53531a083b390cb7a5e0f6a1381a7383",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46408157015-1/Agent-Workbench-macos-universal-1.2.0-beta.2.zip",
-      "size": 6833185,
-      "sha256": "cfac45ac1a50c6093c94ee966186938fa8b605c02809eaa00d6c70c838d06ed1",
-      "release_version": "1.2.0-beta.2"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46412353829-1/Agent-Workbench-macos-universal-1.2.0-beta.3.zip",
+      "size": 6826724,
+      "sha256": "5ce5a46b6e92a3f4effdf05a5295bfc04da57322a7d2c721d4f537eb0e079a29",
+      "release_version": "1.2.0-beta.3"
     },
     {
       "platform": "windows",

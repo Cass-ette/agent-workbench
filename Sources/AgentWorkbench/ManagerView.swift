@@ -65,7 +65,6 @@ struct ManagerView: View {
             BillingSettingsSheet(model: model)
         }
         .sheet(isPresented: $showSSHConnection) { SSHConnectionSheet(model: model) }
-        .sheet(isPresented: $model.isAgyHistoryPresented) { AgyHistorySheet(model: model) }
         .sheet(isPresented: $model.isHistoryPresented) {
             HistoryPickerSheet(model: model)
         }
@@ -448,31 +447,21 @@ struct ManagerView: View {
             .frame(minWidth: 130, maxWidth: .infinity)
             .help(model.workspace.isEmpty ? "选择 Agent 工作目录" : model.workspace)
 
-            if model.activeClient == .agy {
-                Button("恢复会话") { model.isAgyHistoryPresented = true }
-                    .disabled(!model.canLaunch)
-            } else if !model.usesSystemCLI {
-                Menu {
-                    ForEach(SessionMode.allCases) { mode in
-                        Button {
-                            model.selectSessionMode(mode)
-                        } label: {
-                            if model.sessionMode == mode {
-                                Label(mode.title, systemImage: "checkmark")
-                            } else {
-                                Text(mode.title)
-                            }
-                        }
-                    }
-                } label: {
-                    Label(model.sessionMode.compactTitle, systemImage: "clock.arrow.circlepath")
-                        .lineLimit(1)
-                        .frame(maxWidth: 145)
+            Menu {
+                Button("新会话") { model.selectSessionMode(.new) }
+                Button("恢复最近对话") { model.selectSessionMode(.continue) }
+                Button("选择对话恢复") { Task { await model.showHistory(restore: true) } }
+                if model.activeClient != .agy && !model.usesSystemCLI {
+                    Button("从历史创建分支") { model.selectSessionMode(.resume) }
                 }
-                .menuStyle(.borderlessButton)
-                .help(model.selectedHistory.map { "分支来源：\($0.title)" } ??
-                      "恢复最近对话沿用原配置。从历史创建分支使用当前选中的配置。")
+            } label: {
+                Label(model.sessionMode.compactTitle, systemImage: "clock.arrow.circlepath")
+                    .lineLimit(1)
+                    .frame(maxWidth: 145)
             }
+            .menuStyle(.borderlessButton)
+            .help(model.selectedHistory.map { "分支来源：\($0.title)" } ??
+                  "恢复使用对话的原配置，范围为当前项目目录。")
 
             Button {
                 model.requestLaunch()
@@ -579,9 +568,15 @@ private struct HistoryPickerSheet: View {
     @State private var query = ""
     @State private var showArchived = false
 
+    @State private var clientFilter: String
+    init(model: ManagerModel) {
+        self.model = model
+        _clientFilter = State(initialValue: model.activeClient.rawValue)
+    }
+
     private var filtered: [LocalHistoryEntry] {
         return model.historySessions.filter {
-            $0.isArchived == showArchived && (query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)
+            $0.isArchived == showArchived && (clientFilter == "all" || $0.client == clientFilter) && (query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)
                 || ($0.preview?.localizedCaseInsensitiveContains(query) ?? false)
                 || ($0.project_path?.localizedCaseInsensitiveContains(query) ?? false)
                 || $0.workspace.localizedCaseInsensitiveContains(query)
@@ -604,9 +599,10 @@ private struct HistoryPickerSheet: View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(model.historyScope == "global" ? "恢复最近对话" : "从当前项目的历史创建分支").font(.headline)
+                    Text(model.historyScope == "global" ? "恢复最近对话" : model.historyScope == "restoreWorkspace" ? "恢复当前目录的对话" : "从当前项目的历史创建分支").font(.headline)
                     Text(model.historyScope == "global"
                          ? "从所有项目中选一条对话，点击即用原配置恢复。"
+                         : model.historyScope == "restoreWorkspace" ? "当前目录 · \(model.workspace) · 点击用原配置恢复。"
                          : "只列出「\(URL(fileURLWithPath: model.workspace).lastPathComponent)」中的对话。分支使用当前选择的调用配置与模型。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -615,6 +611,12 @@ private struct HistoryPickerSheet: View {
                     .keyboardShortcut(.cancelAction)
             }
             .padding(16)
+            if model.historyScope == "global" {
+                Picker("客户端", selection: $clientFilter) {
+                    ForEach(ClientKind.allCases) { client in Text(client.title).tag(client.rawValue) }
+                    Text("全部客户端").tag("all")
+                }.pickerStyle(.segmented).padding(.horizontal, 16).padding(.bottom, 10)
+            }
             Picker("归档状态", selection: $showArchived) {
                 Text("未归档").tag(false)
                 Text("已归档").tag(true)
@@ -654,6 +656,9 @@ private struct HistoryPickerSheet: View {
                 .textFieldStyle(.roundedBorder)
                 .padding(.horizontal, 16)
                 .padding(.bottom, 10)
+            if !model.isLoadingHistory && !model.historyWarning.isEmpty {
+                Text(model.historyWarning).font(.caption).foregroundStyle(.orange)
+            }
             if model.isLoadingHistory {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !model.historyError.isEmpty {
@@ -661,7 +666,7 @@ private struct HistoryPickerSheet: View {
                                       description: Text(model.historyError))
             } else if filtered.isEmpty && !byProject {
                 ContentUnavailableView("没有找到本地历史", systemImage: "clock.arrow.circlepath",
-                                      description: Text("目前没有可供 Claude 或 Codex 恢复的本机会话。"))
+                                      description: Text("当前客户端和筛选条件下没有匹配的对话。"))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
@@ -771,7 +776,7 @@ private struct HistoryPickerSheet: View {
                     Text(entry.updatedDate, style: .relative)
                         .font(.caption2).foregroundStyle(.tertiary)
                 }
-                Text("\(entry.client == "codex" ? "Codex" : "Claude") · \(entry.model.isEmpty ? "模型未知" : entry.model) · \(entry.isGlobal ? "系统 CLI" : (entry.profile_name.isEmpty ? "来源配置未知" : entry.profile_name))")
+                Text("\(entry.clientKind.title) · \(entry.model.isEmpty ? "模型未知" : entry.model) · \(entry.isGlobal ? "系统 CLI" : (entry.profile_name.isEmpty ? "来源配置未知" : entry.profile_name))")
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 if let preview = entry.preview, !preview.isEmpty {
                     Text(preview).font(.caption).foregroundStyle(.secondary).lineLimit(2)

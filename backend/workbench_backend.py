@@ -596,6 +596,21 @@ def set_profile_gateway_from_stdin(profile_id):
     print(json.dumps({"profile_id": profile_id, "gateway": gateway, "model_catalog_url": catalog_url, "model_count": len(catalog["models"]), **catalog}, ensure_ascii=False))
 
 
+def agy_base(gateway, protocol):
+    if protocol == "openai":
+        return gateway_api_base(gateway)
+    return gateway if urlparse(gateway).path else gateway + "/v1beta"
+
+
+def local_agy_rows(workspace=None, models=None, warnings=None):
+    import agy_history
+    models = models or {}
+    last = load_last_launch(MANAGER_LAST_LAUNCH)
+    if last and last.get("client") == "agy":
+        models.setdefault(last["profile_id"], []).append(last["model"])
+    return agy_history.rows(TEST_ROOT / "agy", USER_ROOT, load_profiles(), models, agy_base, workspace, warnings)
+
+
 def run_agy(arguments):
     profile = next((p for p in load_profiles() if p["id"] == arguments.profile_id), None)
     if not profile or not arguments.workspace:
@@ -613,13 +628,12 @@ def run_agy(arguments):
     if arguments.gateway_url and normalize_gateway(arguments.gateway_url) != gateway:
         raise RuntimeError("调用配置地址已变更，请刷新配置后重试。")
     protocol = arguments.agy_protocol
-    if protocol == "openai":
-        base = gateway_api_base(gateway)
-    else:
-        base = gateway if urlparse(gateway).path else gateway + "/v1beta"
-    identity = json.dumps([profile["id"], base, protocol, arguments.model, str(workspace)])
-    home = TEST_ROOT / "agy" / hashlib.sha256(identity.encode()).hexdigest()
+    import agy_history
+    base = agy_base(gateway, protocol)
+    home = TEST_ROOT / "agy" / agy_history.scope_id(profile["id"], base, protocol, arguments.model, workspace)
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_write(home / "workbench-profile.json", json.dumps(dict(profile_id=profile["id"], model=arguments.model,
+                  workspace=str(workspace), gateway=gateway, protocol=protocol)))
     allowed = {"TERM", "COLORTERM", "LANG", "LC_CTYPE", "TMPDIR", "SHELL"}
     environment = {k: v for k, v in os.environ.items()
                    if k in allowed or k.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}}
@@ -818,15 +832,18 @@ def history_list(workspace=None, client=None, include_archived=False):
     print(json.dumps({"sessions": session_history.public_rows(rows)}, ensure_ascii=False))
 
 
-def global_history_list(workspace=None, client=None, include_archived=False):
+def global_history_list(workspace=None, client=None, include_archived=False, agy_models=None):
     session_history = history_module()
     codex_roots, claude_roots = global_history_roots()
     workbench_codex, workbench_claude = history_roots()
     rows = session_history.scan_all_history(
         workbench_codex, workbench_claude, codex_roots, claude_roots, workspace=workspace, client=client)
+    warnings = []
+    if agy_models is not None and client in (None, "agy"):
+        rows = sorted(rows + local_agy_rows(workspace, agy_models, warnings), key=lambda r: r["updated_at"], reverse=True)
     rows = session_history.archive_rows(rows, TEST_ROOT / "history-archive", include_archived)
     rows = session_history.apply_metadata(rows, TEST_ROOT)
-    print(json.dumps({"sessions": session_history.public_rows(rows)}, ensure_ascii=False))
+    print(json.dumps({"sessions": session_history.public_rows(rows), "warnings": list(dict.fromkeys(warnings))}, ensure_ascii=False))
 
 
 def archive_history_from_stdin():
@@ -834,10 +851,16 @@ def archive_history_from_stdin():
     if not isinstance(payload, dict) or not isinstance(payload.get("archived"), bool):
         raise RuntimeError("归档请求格式不正确。")
     session_history = history_module()
-    codex_roots, claude_roots = history_roots()
-    global_codex, global_claude = global_history_roots()
-    row = session_history.resolve_history(payload.get("history_ref"), payload.get("history_id"), payload.get("client"),
-                                          codex_roots + global_codex, claude_roots + global_claude)
+    if payload.get("client") == "agy":
+        row = next((r for r in local_agy_rows() if r["history_ref"] == payload.get("history_ref")
+                    and r["id"] == payload.get("history_id")), None)
+        if row is None:
+            raise RuntimeError("找不到原 Antigravity 会话。")
+    else:
+        codex_roots, claude_roots = history_roots()
+        global_codex, global_claude = global_history_roots()
+        row = session_history.resolve_history(payload.get("history_ref"), payload.get("history_id"), payload.get("client"),
+                                              codex_roots + global_codex, claude_roots + global_claude)
     session_history.set_archived(row, TEST_ROOT / "history-archive", payload["archived"])
     print(json.dumps({"archived": payload["archived"]}))
 
@@ -1392,7 +1415,8 @@ def main():
     parser.add_argument("--history-ref")
     parser.add_argument("--include-archived", action="store_true")
     parser.add_argument("--session-id")
-    parser.add_argument("--client", choices=["codex", "claude"])
+    parser.add_argument("--client", choices=["codex", "claude", "agy"])
+    parser.add_argument("--include-agy", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--fork-history", action="store_true")
     parser.add_argument("--permission-mode", choices=["restricted", "standard", "full", "dangerous"], default="restricted")
@@ -1439,7 +1463,10 @@ def main():
     if arguments.action == "plan": plan(arguments.model); return 0
     if arguments.action == "gui-state": gui_state(); return 0
     if arguments.action == "history-list": history_list(arguments.workspace, arguments.client, arguments.include_archived); return 0
-    if arguments.action == "history-list-global": global_history_list(arguments.workspace, arguments.client, arguments.include_archived); return 0
+    if arguments.action == "history-list-global":
+        global_history_list(arguments.workspace, arguments.client, arguments.include_archived,
+                            json.load(sys.stdin) if arguments.include_agy else None)
+        return 0
     if arguments.action == "history-archive-stdin": archive_history_from_stdin(); return 0
     if arguments.action == "history-rename-stdin": history_metadata_from_stdin("rename"); return 0
     if arguments.action == "history-projects": history_projects(arguments.include_archived); return 0

@@ -57,7 +57,7 @@ struct LocalHistoryEntry: Decodable, Identifiable, Equatable {
     let sessionID: String
     let history_ref: String
     let client: String
-    let title: String
+    var title: String
     let workspace: String
     let model: String
     let configured_model: String?
@@ -72,13 +72,17 @@ struct LocalHistoryEntry: Decodable, Identifiable, Equatable {
     var custom_title: Bool? = nil
     var archived: Bool? = nil
 
+    var agy_protocol: String? = nil
+    var agy_idle: Bool? = nil
+
     enum CodingKeys: String, CodingKey {
+        case agy_protocol, agy_idle
         case sessionID = "id"
         case history_ref, client, title, workspace, model, configured_model, profile_id, profile_name, gateway, updated_at, scope, preview, archived, project_id, project_path, custom_title
     }
 
     var id: String { history_ref }
-    var clientKind: ClientKind { client == "codex" ? .codex : .claude }
+    var clientKind: ClientKind { ClientKind(rawValue: client) ?? .claude }
     var isGlobal: Bool { scope == "global" }
     var isArchived: Bool { archived ?? false }
     var updatedDate: Date { Date(timeIntervalSince1970: TimeInterval(updated_at)) }
@@ -94,6 +98,7 @@ struct HistoryProject: Decodable, Identifiable, Equatable {
 }
 
 private struct HistoryListResponse: Decodable {
+    var warnings: [String]?
     let sessions: [LocalHistoryEntry]
 }
 
@@ -636,7 +641,6 @@ final class ManagerModel: ObservableObject {
         }
     }
     var usesSystemCLI: Bool { effectiveScope == .system }
-    @Published var isAgyHistoryPresented = false
     @Published var launchScope: LaunchScope = .workbench {
         didSet { UserDefaults.standard.set(launchScope.rawValue, forKey: "launch.scope") }
     }
@@ -703,6 +707,7 @@ final class ManagerModel: ObservableObject {
         isStatusError = false
     }
     @Published var historyError = ""
+    @Published var historyWarning = ""
     @Published var historyScope: String = "workspace"
     @Published var addProfileError = ""
     @Published var addProfileStatus = ""
@@ -1497,7 +1502,7 @@ final class ManagerModel: ObservableObject {
     }
 
     private func restoreRecentInProject() {
-        guard let backend, !installingApplicationUpdate, !isFindingRecentSession else { return }
+        guard backend != nil, !installingApplicationUpdate, !isFindingRecentSession else { return }
         guard !workspace.isEmpty else { setError("请先选择项目目录。"); return }
         let directory = workspace
         let client = activeClient
@@ -1505,10 +1510,10 @@ final class ManagerModel: ObservableObject {
         Task {
             defer { isFindingRecentSession = false }
             do {
-                let data = try await backend.run(["history-list-global", "--workspace", directory, "--client", client.rawValue])
+                let rows = try await readDesktopHistory(["history-list-global", "--workspace", directory], client: client)
                 guard workspace == directory, activeClient == client else { return }
-                guard let entry = try JSONDecoder().decode(HistoryListResponse.self, from: data).sessions.first else {
-                    setError("当前项目暂无 \(client.title) 对话可恢复。")
+                guard let entry = rows.first else {
+                    setError(historyWarning.isEmpty ? "当前项目暂无 \(client.title) 对话可恢复。" : historyWarning)
                     return
                 }
                 restoreOriginal(entry)
@@ -1516,17 +1521,35 @@ final class ManagerModel: ObservableObject {
         }
     }
 
-    func showHistory() async {
-        guard let backend else { return }
+    private func readDesktopHistory(_ args: [String], client: ClientKind? = nil) async throws -> [LocalHistoryEntry] {
+        guard let backend else { throw BackendError(message: "本机后端尚未就绪。") }
+        var options = args
+        if let client { options += ["--client", client.rawValue] }
+        var input: Data?
+        if client == nil || client == .agy {
+            let candidates = Dictionary(uniqueKeysWithValues: profiles.map { profile in
+                let entry = modelCatalog.entry(profile: profile.id, gateway: profile.gateway ?? defaultGateway,
+                                               catalogURL: profile.model_catalog_url ?? "")
+                return (profile.id, Array(Set(entry.models + [entry.selected]).subtracting([""])))
+            })
+            input = try JSONEncoder().encode(candidates)
+            options.append("--include-agy")
+        }
+        let result = try JSONDecoder().decode(HistoryListResponse.self, from: await backend.run(options, stdin: input))
+        historyWarning = result.warnings?.joined(separator: " ") ?? ""
+        return result.sessions
+    }
+
+    func showHistory(restore: Bool = false) async {
+        guard backend != nil else { return }
         guard !isLoadingHistory else { return }
         guard !workspace.isEmpty else { setError("请先选择项目目录。"); return }
-        historyScope = "workspace"
+        historyScope = restore ? "restoreWorkspace" : "workspace"
         isHistoryPresented = true
         isLoadingHistory = true
         historyError = ""
         do {
-            let data = try await backend.run(["history-list-global", "--workspace", workspace, "--include-archived"])
-            historySessions = try JSONDecoder().decode(HistoryListResponse.self, from: data).sessions
+            historySessions = try await readDesktopHistory(["history-list-global", "--workspace", workspace, "--include-archived"], client: activeClient)
             await loadHistoryProjects()
         } catch {
             historyError = error.localizedDescription
@@ -1535,16 +1558,14 @@ final class ManagerModel: ObservableObject {
     }
 
     func showGlobalHistory() async {
-        if activeClient == .agy { isAgyHistoryPresented = true; return }
-        guard let backend else { return }
+        guard backend != nil else { return }
         guard !isLoadingHistory else { return }
         historyScope = "global"
         isHistoryPresented = true
         isLoadingHistory = true
         historyError = ""
         do {
-            let data = try await backend.run(["history-list-global", "--include-archived"])
-            historySessions = try JSONDecoder().decode(HistoryListResponse.self, from: data).sessions
+            historySessions = try await readDesktopHistory(["history-list-global", "--include-archived"])
             await loadHistoryProjects()
         } catch {
             historyError = error.localizedDescription
@@ -1567,10 +1588,8 @@ final class ManagerModel: ObservableObject {
             historySessions = historySessions.map { row in
                 guard row.history_ref == entry.history_ref else { return row }
                 var updated = row
-                updated = LocalHistoryEntry(sessionID: row.sessionID, history_ref: row.history_ref, client: row.client, title: title,
-                    workspace: row.workspace, model: row.model, configured_model: row.configured_model, profile_id: row.profile_id,
-                    profile_name: row.profile_name, gateway: row.gateway, updated_at: row.updated_at, scope: row.scope,
-                    preview: row.preview, project_id: row.project_id, project_path: row.project_path, custom_title: true, archived: row.archived)
+                updated.title = title
+                updated.custom_title = true
                 return updated
             }
             statusMessage = "会话名称已保存。"; isStatusError = false
@@ -1586,12 +1605,11 @@ final class ManagerModel: ObservableObject {
     }
 
     private func showHistoryData() async {
-        guard let backend else { return }
+        guard backend != nil else { return }
         do {
             var args = ["history-list-global", "--include-archived"]
-            if historyScope == "workspace" { args += ["--workspace", workspace] }
-            let data = try await backend.run(args)
-            historySessions = try JSONDecoder().decode(HistoryListResponse.self, from: data).sessions
+            if historyScope != "global" { args += ["--workspace", workspace] }
+            historySessions = try await readDesktopHistory(args, client: historyScope == "global" ? nil : activeClient)
             await loadHistoryProjects()
         } catch { historyError = error.localizedDescription }
     }
@@ -1667,6 +1685,15 @@ final class ManagerModel: ObservableObject {
         }
         if let existing = terminalSessions.first(where: { $0.isRunning && $0.sourceHistoryRef == entry.history_ref }) {
             selectTerminal(existing.id)
+            return
+        }
+        if entry.clientKind == .agy {
+            guard entry.agy_idle == true else { setError("该 Antigravity 会话仍在运行，请先检查原终端。"); return }
+            if entry.isGlobal {
+                launchGlobal(client: .agy, history: entry)
+            } else {
+                launchPrivateAgy(entry)
+            }
             return
         }
         if entry.isGlobal {
@@ -1764,62 +1791,40 @@ final class ManagerModel: ObservableObject {
         isStatusError = false
     }
 
-    private var agyArguments: [String] {
-        ["--profile-id", selectedProfileID, "--model", selectedModel, "--workspace", workspace,
-         "--agy-protocol", agyProtocol, "--gateway-url", gateway]
-    }
-
-    var agyHistoryContext: [String] { [effectiveScope.rawValue] + agyArguments }
-
-    func agyConversations() async throws -> [AgyConversation] {
-        if usesSystemCLI { return try await AntigravityCLI.conversations() }
-        guard let backend, selectedProfile != nil, !selectedModel.isEmpty, !workspace.isEmpty else {
-            throw BackendError(message: "请选择调用 Key、模型和工作目录。")
-        }
-        let data = try await backend.run(["agy-history"] + agyArguments)
-        return try AntigravityCLI.parseList(String(decoding: data, as: UTF8.self))
-    }
-
-    private func launchPrivateAgy(_ row: AgyConversation? = nil) {
+    private func launchPrivateAgy(_ entry: LocalHistoryEntry? = nil) {
         guard !installingApplicationUpdate else { return }
-        guard let backend, canLaunch, let profile = selectedProfile else {
-            setError("请选择可用的调用 Key、模型和工作目录。"); return
+        let profile = entry.map { row in profiles.first { $0.id == row.profile_id } } ?? selectedProfile
+        let model = entry?.model ?? selectedModel
+        let directory = entry?.workspace ?? workspace
+        let targetGateway = entry?.gateway ?? gateway
+        guard let backend, let profile, !model.isEmpty, !directory.isEmpty else {
+            setError(entry == nil ? "请选择调用 Key、模型和工作目录。" : "无法确认这条历史的原调用配置。请选回原配置、模型和目录后启动一次，再恢复。")
+            return
         }
-        guard AntigravityCLI.executable != nil else {
-            setError("找不到 agy，请先安装 Antigravity CLI。"); return
-        }
-        var args = [backend.scriptURL.path, "agy-launch"] + agyArguments
-        if let row { args += ["--session-id", row.id] }
-        if selectedReasoningEffort != "default" { args += ["--reasoning-effort", selectedReasoningEffort] }
+        guard AntigravityCLI.executable != nil else { setError("找不到 agy，请先安装 Antigravity CLI。"); return }
+        let protocolName = entry?.agy_protocol ?? agyProtocol
+        guard ["openai", "genai"].contains(protocolName) else { setError("无法确认原网关协议。"); return }
+        var args = [backend.scriptURL.path, "agy-launch", "--profile-id", profile.id, "--model", model,
+                    "--workspace", directory, "--agy-protocol", protocolName, "--gateway-url", targetGateway]
+        if let entry { args += ["--session-id", entry.sessionID] }
+        let effort = reasoningEffort(client: .agy, profile: profile.id, model: model)
+        if effort != "default" { args += ["--reasoning-effort", effort] }
         let source = ProcessInfo.processInfo.environment
         let environment = ["HOME=\(NSHomeDirectory())", "PATH=\(source["PATH"] ?? "/usr/bin:/bin")",
                            "SHELL=\(source["SHELL"] ?? "/bin/zsh")", "LANG=en_US.UTF-8",
                            "TERM=xterm-256color", "COLORTERM=truecolor"] + agentNetworkEnvironment(source)
-        let launch = TerminalLaunchSpec(executable: backend.pythonPath, arguments: args, workspace: workspace,
+        let launch = TerminalLaunchSpec(executable: backend.pythonPath, arguments: args, workspace: directory,
                                         environment: environment)
-        let session = TerminalSession(client: .agy, profile: profile, model: selectedModel, workspace: workspace,
-                                      sessionMode: row == nil ? .new : .resume, gateway: gateway, launchSpec: launch,
-                                      sourceHistoryRef: row.map { "agy-workbench:" + $0.id }, permissions: "Antigravity 原生审批")
+        let session = TerminalSession(client: .agy, profile: profile, model: model, workspace: directory,
+                                      sessionMode: entry == nil ? .new : .resume, gateway: targetGateway, launchSpec: launch,
+                                      sourceHistoryRef: entry?.history_ref, permissions: "Antigravity 原生审批")
         terminalSessions.append(session)
         selectTerminal(session.id)
         statusMessage = "正在使用「\(profile.name)」启动 Antigravity。"
         isStatusError = false
     }
 
-    func resumeAgy(_ row: AgyConversation) -> Bool {
-        let reference = (usesSystemCLI ? "agy:" : "agy-workbench:") + row.id
-        if let open = terminalSessions.first(where: { $0.isRunning && $0.sourceHistoryRef == reference }) {
-            selectTerminal(open.id)
-            return true
-        }
-        guard row.status == "idle" else { setError("该 agy 会话状态为 " + row.status + "，请先在原终端确认。"); return false }
-        if usesSystemCLI { launchGlobal(client: .agy, agyConversation: row) }
-        else { launchPrivateAgy(row) }
-        return !isStatusError && !installingApplicationUpdate
-    }
-
-    func launchGlobal(client: ClientKind, history: LocalHistoryEntry? = nil, directory: String? = nil,
-                      agyConversation: AgyConversation? = nil) {
+    func launchGlobal(client: ClientKind, history: LocalHistoryEntry? = nil, directory: String? = nil) {
         guard !installingApplicationUpdate else { return }
         let directory = history?.workspace ?? directory ?? workspace
         var isDirectory: ObjCBool = false
@@ -1835,9 +1840,9 @@ final class ManagerModel: ObservableObject {
         if client == .agy {
             guard let executable = AntigravityCLI.executable else { setError("找不到 agy，请先安装 Antigravity CLI。"); return }
             command = [executable]
-            if let row = agyConversation {
-                guard UUID(uuidString: row.id) != nil else { setError("agy 会话 ID 无效。"); return }
-                command += ["--conversation", row.id]
+            if let history {
+                guard UUID(uuidString: history.sessionID) != nil else { setError("agy 会话 ID 无效。"); return }
+                command += ["--conversation", history.sessionID]
             }
         } else if let history {
             guard UUID(uuidString: history.sessionID) != nil else { setError("历史会话标识无效。"); return }
@@ -1859,8 +1864,8 @@ final class ManagerModel: ObservableObject {
             environment: inherited.map { "\($0.key)=\($0.value)" }
         )
         let session = TerminalSession(client: client, profile: nil, model: "系统配置",
-                                      workspace: directory, sessionMode: history == nil && agyConversation == nil ? .new : .resume,
-                                      gateway: "系统环境", launchSpec: launch, isGlobal: true, sourceHistoryRef: agyConversation.map { "agy:" + $0.id } ?? history?.history_ref)
+                                      workspace: directory, sessionMode: history == nil ? .new : .resume,
+                                      gateway: "系统环境", launchSpec: launch, isGlobal: true, sourceHistoryRef: history?.history_ref)
         terminalSessions.append(session)
         selectTerminal(session.id)
         statusMessage = history.map { "正在用系统 CLI 恢复「\($0.title)」。" } ?? "已用系统配置启动 \(client.title)。"

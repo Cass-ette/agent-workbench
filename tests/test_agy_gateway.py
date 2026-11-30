@@ -69,3 +69,45 @@ print(json.dumps({"home": os.environ["HOME"], "args": sys.argv[1:], "cwd": os.ge
         (self.config / "gateway.json").write_text('{"url":"https://example.com/gemini/v1beta"}')
         self.assertEqual(self.invoke("agy-launch", "--agy-protocol", "genai")["url"],
                          "https://example.com/gemini/v1beta")
+
+    def test_common_history_uses_original_home_and_directory_for_legacy_and_new_sessions(self):
+        import sqlite3
+        def add_summary(home, project):
+            sid = str(uuid.uuid4())
+            data = Path(home) / ".gemini/antigravity-cli"
+            (data / "conversations").mkdir(parents=True, exist_ok=True)
+            (data / "conversations" / (sid + ".db")).touch()
+            with sqlite3.connect(data / "conversation_summaries.db") as db:
+                db.execute("CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id, title, preview, "
+                           "workspace_uris, last_modified_time, status, not_fully_idle)")
+                db.execute("INSERT INTO conversation_summaries VALUES(?,?,?,?,?,?,?)", (sid, "test", "preview",
+                           json.dumps([project.as_uri()]), "2026-11-29 12:00:00+00:00", "CASCADE_RUN_STATUS_IDLE", 0))
+            return sid
+        def backend(action, args=(), payload=None):
+            result = subprocess.run([sys.executable, str(BACKEND), action, *args], input=json.dumps(payload or {}),
+                                    text=True, capture_output=True, check=True, env=self.env)
+            return json.loads(result.stdout)
+        home = self.invoke("agy-launch")["home"]
+        local = add_summary(home, self.project.resolve())
+        system = add_summary(self.root, self.root.resolve())
+        select = ["--client", "agy", "--include-agy"]
+        def listing(*more, **models):
+            return backend("history-list-global", select + list(more), models)["sessions"]
+        self.assertEqual({r["id"] for r in listing()}, {local, system})
+        row, = listing("--workspace", str(self.project))
+        self.assertEqual((row["profile_id"], row["model"], row["agy_protocol"], row["agy_idle"]),
+                         ("free", "custom", "openai", True))
+        (Path(home) / "workbench-profile.json").unlink()
+        (self.config / "manager-last-launch.json").unlink()
+        unmatched, = listing("--workspace", str(self.project), free=["wrong"])
+        self.assertEqual(unmatched["profile_id"], "")
+        legacy, = listing("--workspace", str(self.project), free=["custom"])
+        self.assertEqual(legacy["profile_id"], "free")
+        self.assertEqual(legacy["history_ref"], row["history_ref"])
+        backend("history-rename-stdin", payload={"history_ref": row["history_ref"], "title": "Renamed"})
+        backend("history-archive-stdin", payload={"history_ref": row["history_ref"], "history_id": local,
+                                                 "client": "agy", "archived": True})
+        self.assertEqual([r["id"] for r in listing()], [system])
+        restored, = listing("--workspace", str(self.project), "--include-archived", free=["custom"])
+        self.assertTrue(restored["archived"])
+        self.assertEqual(restored["title"], "Renamed")

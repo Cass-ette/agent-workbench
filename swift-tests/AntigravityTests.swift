@@ -27,15 +27,15 @@ final class AntigravityTests: XCTestCase {
         XCTAssertGreaterThan(visibleColors, size * size / 5)
     }
 
-    func testNativeHistoryRecognizesIDsAndPreservesTitle() throws {
-        let id = UUID().uuidString.lowercased()
-        let text = """
-        Saved conversations: 1 (total 4.5 KB)
-        ID                                    SIZE      MODIFIED          STATUS  TITLE
-        \(id)  4.5 KB    2026-11-29 10:20  idle    Compare two papers
-        """
-        let records = try AntigravityCLI.parseList(text)
-        XCTAssertEqual(records, [AgyConversation(id: id, modified: "2026-11-29 10:20", status: "idle", title: "Compare two papers")])
-        XCTAssertThrowsError(try AntigravityCLI.parseList("Unsupported format"))
+    func testCommonHistoryRecognizesAntigravityAndPreservesOriginalProtocol() throws {
+        let data = Data("""
+        {"id":"session","history_ref":"row","client":"agy","workspace":"/tmp/project","title":"Conversation",
+         "model":"original","profile_id":"p-original","profile_name":"Original","gateway":"https://example.test",
+         "updated_at":123,"scope":"workbench","agy_protocol":"genai","agy_idle":true}
+        """.utf8)
+        let row = try JSONDecoder().decode(LocalHistoryEntry.self, from: data)
+        XCTAssertEqual(row.clientKind, .agy)
+        XCTAssertEqual(row.agy_protocol, "genai")
+        XCTAssertEqual(row.agy_idle, true)
     }
 }

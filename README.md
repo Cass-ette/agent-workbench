@@ -49,7 +49,7 @@ Android 默认没有 root，因此不定义手机系统级“全局部署”或�
 
 ## macOS
 
-macOS 测试版支持使用本机已安装的 Antigravity CLI（实测 agy 1.5.20）。在任务配置栏点彩色 Google G，选择「工作台配置」，再选调用 Key、模型和项目目录。「选择模型」里可按配置选择 OpenAI Chat Completions 或 Gemini GenerateContent；两种网关都需支持 Bearer Key。模型也可手动填写。点击「恢复会话」会列出同一配置、网关协议、模型和目录下的 agy 会话。「系统 CLI」沿用终端里的 agy 配置。Windows 和 Android 的适配进度见 [#47](https://github.com/Cass-ette/agent-workbench/issues/47)。
+macOS 测试版支持使用本机已安装的 Antigravity CLI（实测 agy 1.5.20）。在任务配置栏点彩色 Google G，选择「工作台配置」，再选调用 Key、模型和项目目录。「选择模型」里可按配置选择 OpenAI Chat Completions 或 Gemini GenerateContent；两种网关都需支持 Bearer Key。模型也可手动填写。侧栏「恢复最近对话」跨目录查找，默认显示所选客户端，也可切到「全部客户端」。右侧会话菜单按当前客户端和目录恢复最近或选定的对话，沿用该对话的原配置。「系统 CLI」沿用终端里的 agy 配置。Windows 和 Android 的适配进度见 [#47](https://github.com/Cass-ette/agent-workbench/issues/47)。
 
 macOS SwiftUI terminal-first Agent workbench for Claude Code, Codex CLI and Antigravity CLI. It keeps real coding sessions in independent embedded PTY tabs, while gateway and model settings stay in reusable task profiles. A private CCHP deployment is optional; each saved key profile can point at its own local or HTTPS gateway.
 

@@ -1,9 +1,7 @@
-## macOS
+## macOS 会话恢复
 
-修复 Antigravity 选择按钮在 macOS 上显示为空白的问题。现在 Claude 和 Codex 右边显示彩色 Google G，悬停显示 Antigravity，点击即可切换。
+侧栏「恢复最近对话」统一显示 Claude、Codex 和 Antigravity 的跨项目历史。默认显示顶部选中的客户端，可切到「全部客户端」。三个客户端共用最近、按目录、按项目、归档和重命名。
 
-点彩色 Google G →「工作台配置」，选择调用 Key、模型和项目目录，即可用自己的网关启动已安装的 agy。默认使用 OpenAI Chat Completions，在「选择模型」中可改用兼容 Bearer Key 的 Gemini GenerateContent 网关。支持指定启动思考强度。
+右侧会话菜单只查当前客户端和目录。可立即恢复最近一条，或选择具体会话按原配置恢复。Claude 和 Codex 工作台模式还支持从历史创建分支。
 
-「恢复会话」列出当前配置、网关协议、模型和项目目录下的会话，按原 ID 继续。「系统 CLI」仍可打开已有的系统 agy 会话。
-
-本次更新面向 macOS。Windows 和 Android 的 Antigravity 适配进度见 [#47](https://github.com/Cass-ette/agent-workbench/issues/47)。
+旧版 agy 历史会用原隔离目录的指纹核对配置。原配置已移除或无法匹配时会提示。Windows、Android 进度见 [#47](https://github.com/Cass-ette/agent-workbench/issues/47)。

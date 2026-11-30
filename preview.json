@@ -1,16 +1,16 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.3 测试版（Pre-release）\n\n## macOS\n\n修复 Antigravity 选择按钮在 macOS 上显示为空白的问题。现在 Claude 和 Codex 右边显示彩色 Google G，悬停显示 Antigravity，点击即可切换。\n\n点彩色 Google G →「工作台配置」，选择调用 Key、模型和项目目录，即可用自己的网关启动已安装的 agy。默认使用 OpenAI Chat Completions，在「选择模型」中可改用兼容 Bearer Key 的 Gemini GenerateContent 网关。支持指定启动思考强度。\n\n「恢复会话」列出当前配置、网关协议、模型和项目目录下的会话，按原 ID 继续。「系统 CLI」仍可打开已有的系统 agy 会话。\n\n本次更新面向 macOS。Windows 和 Android 的 Antigravity 适配进度见 [#47](https://github.com/Cass-ette/agent-workbench/issues/47)。\n\n\n源码提交：092b28fe53531a083b390cb7a5e0f6a1381a7383",
+  "notes": "1.2.0-beta.4 测试版（Pre-release）\n\n## macOS 会话恢复\n\n侧栏「恢复最近对话」统一显示 Claude、Codex 和 Antigravity 的跨项目历史。默认显示顶部选中的客户端，可切到「全部客户端」。三个客户端共用最近、按目录、按项目、归档和重命名。\n\n右侧会话菜单只查当前客户端和目录。可立即恢复最近一条，或选择具体会话按原配置恢复。Claude 和 Codex 工作台模式还支持从历史创建分支。\n\n旧版 agy 历史会用原隔离目录的指纹核对配置。原配置已移除或无法匹配时会提示。Windows、Android 进度见 [#47](https://github.com/Cass-ette/agent-workbench/issues/47)。\n\n\n源码提交：409f8e5dbbba5310babb6dd2d82356ed06e98d1b",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46412353829-1/Agent-Workbench-macos-universal-1.2.0-beta.3.zip",
-      "size": 6826724,
-      "sha256": "5ce5a46b6e92a3f4effdf05a5295bfc04da57322a7d2c721d4f537eb0e079a29",
-      "release_version": "1.2.0-beta.3"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46414937008-1/Agent-Workbench-macos-universal-1.2.0-beta.4.zip",
+      "size": 6777278,
+      "sha256": "7856aa4326fbae5895fc1dd79e8bc184957f1bad7db3e26a62072b7a05310c38",
+      "release_version": "1.2.0-beta.4"
     },
     {
       "platform": "windows",

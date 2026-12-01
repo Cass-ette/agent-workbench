@@ -275,6 +275,16 @@ enum LaunchScope: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    static let sharedKey = "launch.scope.shared"
+
+    static func restore(from defaults: UserDefaults, client: ClientKind) -> Self {
+        if let value = defaults.string(forKey: sharedKey).flatMap(Self.init(rawValue:)) { return value }
+        let legacyKey = client == .agy ? "agy.scope" : "launch.scope"
+        let value = defaults.string(forKey: legacyKey).flatMap(Self.init(rawValue:)) ?? (client == .agy ? .system : .workbench)
+        defaults.set(value.rawValue, forKey: sharedKey)
+        return value
+    }
+
     var title: String {
         switch self {
         case .workbench: "工作台配置"
@@ -622,17 +632,7 @@ final class ManagerModel: ObservableObject {
             isStatusError = false
         }
     }
-    @Published private var agyScope = LaunchScope(rawValue: UserDefaults.standard.string(forKey: "agy.scope") ?? "") ?? .system
     @Published private var agyProtocols = UserDefaults.standard.dictionary(forKey: "agy.protocols") as? [String: String] ?? [:]
-    var effectiveScope: LaunchScope {
-        get { activeClient == .agy ? agyScope : launchScope }
-        set {
-            if activeClient == .agy {
-                agyScope = newValue
-                UserDefaults.standard.set(newValue.rawValue, forKey: "agy.scope")
-            } else { launchScope = newValue }
-        }
-    }
     var agyProtocol: String {
         get { agyProtocols[selectedProfileID] ?? "openai" }
         set {
@@ -640,9 +640,9 @@ final class ManagerModel: ObservableObject {
             UserDefaults.standard.set(agyProtocols, forKey: "agy.protocols")
         }
     }
-    var usesSystemCLI: Bool { effectiveScope == .system }
+    var usesSystemCLI: Bool { launchScope == .system }
     @Published var launchScope: LaunchScope = .workbench {
-        didSet { UserDefaults.standard.set(launchScope.rawValue, forKey: "launch.scope") }
+        didSet { reasoningDefaults.set(launchScope.rawValue, forKey: LaunchScope.sharedKey) }
     }
     @Published var profiles: [KeyProfile] = []
     @Published var selectedProfileID = ""
@@ -806,7 +806,7 @@ final class ManagerModel: ObservableObject {
                     "profiles": profiles.map { ["id": $0.id, "name": $0.name, "gateway": $0.gateway ?? defaultGateway, "model_catalog_url": $0.model_catalog_url ?? ""] },
                     "workspace": workspace, "workspaces": workspaces, "client": activeClient.rawValue,
                     "profile_id": selectedProfileID, "model": selectedModel,
-                    "permissions": ["codex": agentPermissions?.codex.rawValue ?? "unreviewed", "claude": agentPermissions?.claude.rawValue ?? "unreviewed"],
+                    "permissions": Dictionary(uniqueKeysWithValues: ClientKind.allCases.map { ($0.rawValue, agentPermissions?.mode(for: $0).rawValue ?? "unreviewed") }),
                     "sessions": terminalSessions.map(remoteSessionRow)] as [String: Any]
         }
         if op == "models" {
@@ -940,7 +940,7 @@ final class ManagerModel: ObservableObject {
         reasoningPreferences = modelDefaults.dictionary(forKey: "reasoning.preferences") as? [String: String] ?? [:]
         self.modelLoader = modelLoader
         activeClient = ClientKind(rawValue: UserDefaults.standard.string(forKey: "client.kind") ?? "") ?? .claude
-        launchScope = LaunchScope(rawValue: UserDefaults.standard.string(forKey: "launch.scope") ?? "") ?? .workbench
+        launchScope = LaunchScope.restore(from: modelDefaults, client: activeClient)
     }
 
     var selectedProfile: KeyProfile? {
@@ -1380,9 +1380,8 @@ final class ManagerModel: ObservableObject {
                 throw BackendError(message: "本机没有确认删除这把 Key。")
             }
             try await refreshProfiles()
-            favoriteKeys = favoriteKeys.filter {
-                !$0.hasPrefix("claude|\(profile.id)|") && !$0.hasPrefix("codex|\(profile.id)|")
-            }
+            let prefixes = ClientKind.allCases.map { "\($0.rawValue)|\(profile.id)|" }
+            favoriteKeys = favoriteKeys.filter { key in !prefixes.contains(where: key.hasPrefix) }
             UserDefaults.standard.set(Array(favoriteKeys).sorted(), forKey: "models.favorite")
             if billingSettingsProfileID == profile.id {
                 isBillingSettingsPresented = false
@@ -1469,13 +1468,6 @@ final class ManagerModel: ObservableObject {
         guard !installingApplicationUpdate else { return }
         if usesSystemCLI {
             launchGlobal(client: activeClient)
-            return
-        }
-        if activeClient == .agy {
-            if sessionMode == .resume, selectedHistory != nil {
-                pendingSessionMode = .resume
-                isRestoreConfirmationPresented = true
-            } else { launchPrivateAgy() }
             return
         }
         guard screenToolReady(for: activeClient) else { return }
@@ -1729,7 +1721,7 @@ final class ManagerModel: ObservableObject {
         let history = mode == .resume ? selectedHistory : nil
         guard mode != .resume || history != nil else { return }
         if activeClient == .agy {
-            guard let history, history.clientKind == .agy, !usesSystemCLI else { return }
+            guard !usesSystemCLI, history == nil || history?.clientKind == .agy else { return }
             launchPrivateAgy(forkFrom: history)
         } else {
             guard ensureAgentPermissions() else { return }

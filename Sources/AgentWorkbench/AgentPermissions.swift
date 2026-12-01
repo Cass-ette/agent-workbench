@@ -38,14 +38,33 @@ struct AgentPermissions: Codable, Equatable {
     var codex: AgentPermissionMode = .standard
     var claude: AgentPermissionMode = .standard
     var agy: AgentPermissionMode? = nil // Older installations only recorded Codex and Claude.
+    var bypassAll: Bool? = nil // Missing in older per-client settings.
     static let storageKey = "agentPermissions.v1"
 
-    func mode(for client: ClientKind) -> AgentPermissionMode {
+    private func storedMode(for client: ClientKind) -> AgentPermissionMode {
         switch client {
         case .codex: return codex
         case .claude: return claude
         case .agy: return agy ?? .standard
         }
+    }
+
+    func normalMode(for client: ClientKind) -> AgentPermissionMode {
+        let mode = storedMode(for: client)
+        return mode == .dangerous ? .standard : mode
+    }
+
+    func mode(for client: ClientKind) -> AgentPermissionMode {
+        guard let bypassAll else { return storedMode(for: client) }
+        return bypassAll ? .dangerous : normalMode(for: client)
+    }
+
+    var allDangerous: Bool {
+        ClientKind.allCases.allSatisfy { mode(for: $0) == .dangerous }
+    }
+
+    var hasMixedLegacyModes: Bool {
+        bypassAll == nil && !allDangerous && ClientKind.allCases.contains { mode(for: $0) == .dangerous }
     }
 
     static func load() -> Self? {
@@ -63,25 +82,20 @@ struct AgentPermissionsSheet: View {
     @State private var safeCodex: AgentPermissionMode
     @State private var safeClaude: AgentPermissionMode
     @State private var agyMode: AgentPermissionMode
-    @State private var includeAgy: Bool
     @State private var systemPermissionMessage = ""
 
     init(model: ManagerModel) {
         self.model = model
-        let currentCodex = model.agentPermissions?.codex ?? .standard
-        let currentClaude = model.agentPermissions?.claude ?? .standard
-        let currentAgy = model.agentPermissions?.mode(for: .agy) ?? .standard
-        _agyMode = State(initialValue: currentAgy == .dangerous && currentCodex == .dangerous && currentClaude == .dangerous ? .standard : currentAgy)
-        _includeAgy = State(initialValue: currentAgy == .dangerous)
-        _dangerous = State(initialValue: currentCodex == .dangerous && currentClaude == .dangerous)
-        _safeCodex = State(initialValue: currentCodex == .dangerous ? .standard : currentCodex)
-        _safeClaude = State(initialValue: currentClaude == .dangerous ? .standard : currentClaude)
+        let current = model.agentPermissions ?? AgentPermissions()
+        _dangerous = State(initialValue: current.allDangerous)
+        _safeCodex = State(initialValue: current.normalMode(for: .codex))
+        _safeClaude = State(initialValue: current.normalMode(for: .claude))
+        _agyMode = State(initialValue: current.normalMode(for: .agy))
     }
 
     private var needsConfirmation: Bool {
         (safeCodex == .full && model.agentPermissions?.codex != .full)
             || (safeClaude == .full && model.agentPermissions?.claude != .full)
-            || (agyMode == .dangerous && model.agentPermissions?.agy != .dangerous)
     }
 
     var body: some View {
@@ -89,9 +103,13 @@ struct AgentPermissionsSheet: View {
             Text("Agent 权限设置").font(.title2.weight(.semibold))
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("分别设置 Codex、Claude 和 Antigravity 工作台会话的启动权限。")
+                    Text("危险模式统一应用于 Codex、Claude 和 Antigravity。关闭后，各客户端使用下方的权限设置。")
+                    if model.agentPermissions?.hasMixedLegacyModes == true {
+                        Text("旧版只对部分客户端开启了危险模式。保存时，三个客户端将一起使用这里选择的设置。")
+                            .foregroundStyle(.secondary)
+                    }
                     Toggle(isOn: $dangerous) {
-                        Label("跳过命令审批并关闭沙箱限制", systemImage: "exclamationmark.triangle.fill")
+                        Label("所有客户端：跳过命令审批并关闭沙箱限制", systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.red)
                     }
                     .tint(.red)
@@ -112,22 +130,13 @@ struct AgentPermissionsSheet: View {
                     .disabled(dangerous)
                     Text("标准模式按 Claude 自己的规则确认命令、联网与文件操作；它与 Codex 的文件沙箱不同。跳过确认会允许工具直接执行。")
                         .foregroundStyle(.secondary)
-                    if dangerous {
-                        Toggle("也对 Antigravity 跳过审批并关闭终端沙箱", isOn: $includeAgy)
-                            .foregroundStyle(.red)
+                    Picker("Antigravity 权限", selection: $agyMode) {
+                        Text("原生审批（推荐）").tag(AgentPermissionMode.standard)
+                        Text("原生审批，启用终端沙箱").tag(AgentPermissionMode.restricted)
                     }
-                    if dangerous && includeAgy {
-                        Text("Antigravity 权限 · 跳过工具确认，关闭终端沙箱").foregroundStyle(.red)
-                    } else {
-                        Picker("Antigravity 权限", selection: $agyMode) {
-                            Text("原生审批（推荐）").tag(AgentPermissionMode.standard)
-                            Text("原生审批，启用终端沙箱").tag(AgentPermissionMode.restricted)
-                            if !dangerous { Text("跳过审批，无沙箱（危险）").tag(AgentPermissionMode.dangerous) }
-                        }
-                        .foregroundStyle(agyMode == .dangerous ? Color.red : Color.primary)
-                        Text("原生审批按 agy 的规则处理工具请求。终端沙箱额外限制命令执行。")
-                            .foregroundStyle(.secondary)
-                    }
+                    .disabled(dangerous)
+                    Text("原生审批按 agy 的规则处理工具请求。终端沙箱额外限制命令执行。")
+                        .foregroundStyle(.secondary)
                     if needsConfirmation && !dangerous {
                         Toggle("我确认启用上述高权限，理解它可访问当前账号可读写的项目外文件。", isOn: $confirmed)
                             .foregroundStyle(.orange)
@@ -174,9 +183,8 @@ struct AgentPermissionsSheet: View {
                 Spacer()
                 Button("取消") { model.isAgentPermissionsPresented = false }
                 Button("保存权限设置") {
-                    model.saveAgentPermissions(AgentPermissions(codex: dangerous ? .dangerous : safeCodex,
-                                                               claude: dangerous ? .dangerous : safeClaude,
-                                                               agy: dangerous && includeAgy ? .dangerous : agyMode))
+                    model.saveAgentPermissions(AgentPermissions(codex: safeCodex, claude: safeClaude,
+                                                               agy: agyMode, bypassAll: dangerous))
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(needsConfirmation && !dangerous && !confirmed)
@@ -185,11 +193,7 @@ struct AgentPermissionsSheet: View {
         .font(.system(size: 13))
         .padding(24)
         .frame(width: 560, height: min(740, (NSScreen.main?.visibleFrame.height ?? 800) - 60))
-        .onChange(of: dangerous) { _, enabled in
-            includeAgy = enabled
-            if agyMode == .dangerous { agyMode = .standard }
-            confirmed = false
-        }
+        .onChange(of: dangerous) { _, _ in confirmed = false }
         .onChange(of: agyMode) { _, _ in confirmed = false }
         .onChange(of: safeCodex) { _, _ in confirmed = false }
         .onChange(of: safeClaude) { _, _ in confirmed = false }

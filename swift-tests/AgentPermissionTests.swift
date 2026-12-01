@@ -34,6 +34,32 @@ final class AgentPermissionTests: XCTestCase {
         XCTAssertEqual(saved.mode(for: .codex), .dangerous)
         XCTAssertEqual(saved.mode(for: .claude), .dangerous)
         XCTAssertEqual(saved.mode(for: .agy), .standard)
+        XCTAssertTrue(saved.hasMixedLegacyModes)
+        XCTAssertFalse(saved.allDangerous)
+    }
+
+    func testSharedDangerousSwitchOverridesEveryClientAndRestoresNormalModesAfterReload() throws {
+        var settings = AgentPermissions(codex: .restricted, claude: .full, agy: .restricted, bypassAll: true)
+        settings = try JSONDecoder().decode(AgentPermissions.self, from: JSONEncoder().encode(settings))
+        XCTAssertTrue(ClientKind.allCases.allSatisfy { settings.mode(for: $0) == .dangerous })
+        XCTAssertTrue(settings.allDangerous)
+        XCTAssertFalse(settings.hasMixedLegacyModes)
+        settings.bypassAll = false
+        XCTAssertEqual(settings.mode(for: .claude), .full)
+        XCTAssertEqual(settings.mode(for: .codex), .restricted)
+        XCTAssertEqual(settings.mode(for: .agy), .restricted)
+    }
+
+    func testSharedScopeMigratesFromLastActiveClientOnlyOnce() {
+        let name = "LaunchScopeTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set("system", forKey: "agy.scope")
+        defaults.set("workbench", forKey: "launch.scope")
+        XCTAssertEqual(LaunchScope.restore(from: defaults, client: .agy), .system)
+        XCTAssertEqual(LaunchScope.restore(from: defaults, client: .claude), .system)
+        defaults.set("workbench", forKey: LaunchScope.sharedKey)
+        XCTAssertEqual(LaunchScope.restore(from: defaults, client: .agy), .workbench)
     }
 
     func testThreeClientsKeepIndependentPermissionSettings() throws {

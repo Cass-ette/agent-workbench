@@ -372,7 +372,7 @@ struct ManagerView: View {
                 }
             }
 
-            Picker("启动方式", selection: $model.effectiveScope) {
+            Picker("启动方式", selection: $model.launchScope) {
                 ForEach(LaunchScope.allCases) { scope in Text(scope.title).tag(scope) }
             }
             .labelsHidden()
@@ -426,7 +426,7 @@ struct ManagerView: View {
                     }.padding(18).frame(width: 350)
                 }
             } else {
-                Text(model.activeClient == .agy ? "Antigravity · 系统 CLI" : "沿用终端配置")
+                Text("沿用终端配置")
                     .lineLimit(1)
                     .foregroundStyle(.secondary)
                     .frame(minWidth: 150, idealWidth: 205, maxWidth: 235, alignment: .leading)
@@ -979,7 +979,7 @@ private struct GatewaySettingsSheet: View {
                     .help("关闭")
             }
             Text(model.selectedProfile == nil || model.selectedProfile?.id == "free"
-                 ? "设置新 Key 使用的默认 API 基础地址（支持自定义路径）。无需使用 CCHP；Claude 需要 Anthropic Messages 兼容接口，Codex 需要 OpenAI Responses 兼容接口。远程地址必须使用 HTTPS。"
+                 ? "设置新 Key 使用的默认 API 基础地址（支持自定义路径）。无需使用 CCHP；Claude 需要 Anthropic Messages 兼容接口，Codex 需要 OpenAI Responses，Antigravity 可选 OpenAI Chat Completions 或 Gemini GenerateContent。远程地址必须使用 HTTPS。"
                  : "修改当前 Key 对应的网关 API 基础地址（支持自定义路径）。远程地址必须使用 HTTPS。其他 Key 配置和已运行的终端不会改变。")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
@@ -1169,7 +1169,7 @@ private struct AddProfileSheet: View {
 
             ModelCatalogAddressFields(shared: $sharedCatalog, url: $catalogURL)
             Toggle("保存时读取模型列表", isOn: $readModels)
-            Text("支持 /proxy/v1 等 API 前缀；未提供模型列表的网关可手动填写模型 ID。Claude 需 Messages 接口，Codex 需 Responses 接口。")
+            Text("支持 /proxy/v1 等 API 前缀；未提供模型列表的网关可手动填写模型 ID。Claude 需 Messages 接口，Codex 需 Responses，Antigravity 可选 Chat Completions 或 Gemini GenerateContent。")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
             Label("读取列表不会发起推理；取消读取时不校验 Key。Key 以权限 600 保存于本机。",
                   systemImage: "lock.shield")

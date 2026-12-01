@@ -1,16 +1,16 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.7 测试版（Pre-release）\n\n## macOS · Antigravity 工具与插件\n\n打开「工具与插件」会选中工作台当前客户端。在 Antigravity 页中可配置 MCP、启用本机屏幕读取，或导入 Skill 和 Antigravity 本地插件。勾选并保存后，下次新建、恢复或跨配置创建分支时加载。屏幕读取需要 macOS 屏幕录制授权，以及支持图片工具结果的模型和网关。\n\n\n源码提交：adc49bb293557025947f8d2e651d6e34dc088b29",
+  "notes": "1.2.0-beta.8 测试版（Pre-release）\n\n## macOS · 三个客户端共用权限开关和启动方式\n\n在「Agent 权限设置」打开危险模式并保存后，Codex、Claude 和 Antigravity 都会跳过审批并关闭沙箱。关闭开关可恢复分别保存的常规权限。旧版曾对三个客户端设置不同危险权限的用户，可以在权限页看到迁移提示。\n\n切换客户端会沿用当前选择的「工作台配置」或「系统 CLI」。升级时采用上次选中客户端的启动方式。Antigravity 现在也走共用的新建、恢复和分支入口；删除调用配置时一并清理该配置的模型收藏。\n\n\n源码提交：44c731e69a0638d6c99ae770688b18e2121ec9ff",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46444196767-1/Agent-Workbench-macos-universal-1.2.0-beta.7.zip",
-      "size": 6804825,
-      "sha256": "fb7f2747d3c76209a617bb0463931bc568d915e73440b118608c42db332c19d9",
-      "release_version": "1.2.0-beta.7"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46574310870-1/Agent-Workbench-macos-universal-1.2.0-beta.8.zip",
+      "size": 6800134,
+      "sha256": "1a50eba3dab925403373a59755ef34dd80289d63e6e9555ee10c592ec7292f7d",
+      "release_version": "1.2.0-beta.8"
     },
     {
       "platform": "windows",

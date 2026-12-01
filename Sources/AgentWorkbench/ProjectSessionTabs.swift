@@ -15,6 +15,7 @@ struct ProjectSessionTabs: NSViewRepresentable {
     let select: (UUID) -> Void
     let close: (UUID) -> Void
     let move: (UUID, UUID, Bool) -> Void
+    var rename: ((UUID) -> Void)? = nil
 
     func makeNSView(context: Context) -> ProjectTabScrollView {
         let view = ProjectTabScrollView()
@@ -27,7 +28,7 @@ struct ProjectSessionTabs: NSViewRepresentable {
     }
     func updateNSView(_ view: ProjectTabScrollView, context: Context) {
         guard let document = view.documentView as? ProjectTabDocument else { return }
-        document.configure(items: items, selected: selected, palette: palette, select: select, close: close, move: move)
+        document.configure(items: items, selected: selected, palette: palette, select: select, close: close, move: move, rename: rename)
     }
 }
 
@@ -59,7 +60,7 @@ final class ProjectTabDocument: NSView {
 
     func configure(items: [ProjectTabItem], selected: UUID?, palette: WorkbenchPalette,
                    select: @escaping (UUID) -> Void, close: @escaping (UUID) -> Void,
-                   move: @escaping (UUID, UUID, Bool) -> Void) {
+                   move: @escaping (UUID, UUID, Bool) -> Void, rename: ((UUID) -> Void)? = nil) {
         self.palette = palette; self.move = move
         order = items.map(\.id)
         for id in Array(tabs.keys) where !order.contains(id) { tabs.removeValue(forKey: id)?.removeFromSuperview() }
@@ -69,6 +70,7 @@ final class ProjectTabDocument: NSView {
             if tab.superview == nil { addSubview(tab); tabs[item.id] = tab }
             tab.item = item; tab.selected = selected == item.id; tab.palette = palette
             tab.onSelect = { select(item.id) }; tab.onClose = { close(item.id) }
+            tab.onRename = rename.map { action in { action(item.id) } }
             tab.onMove = { [weak self] direction in
                 guard let self, let index = order.firstIndex(of: item.id), order.indices.contains(index + direction) else { return }
                 move(item.id, order[index + direction], direction > 0)
@@ -142,6 +144,7 @@ final class ProjectTabView: NSView, NSDraggingSource {
     var palette = WorkbenchPalette.light
     var onSelect: (() -> Void)?
     var onClose: (() -> Void)?
+    var onRename: (() -> Void)?
     var onMove: ((Int) -> Void)?
     private let closeButton = NSButton()
     override var isFlipped: Bool { true }
@@ -150,7 +153,7 @@ final class ProjectTabView: NSView, NSDraggingSource {
         self.item = item
         super.init(frame: .zero)
         setAccessibilityElement(true); setAccessibilityRole(.button)
-        setAccessibilityHelp("点击选择项目；拖动调整顺序；右侧关闭。也可用右键菜单移动。")
+        setAccessibilityHelp("点击选择项目；拖动调整顺序；右侧关闭。右键可重命名或移动。")
         closeButton.isBordered = false
         closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭项目会话")
         closeButton.target = self; closeButton.action = #selector(closeTab)
@@ -164,10 +167,16 @@ final class ProjectTabView: NSView, NSDraggingSource {
         closeButton.contentTintColor = NSColor(hex: palette["muted"])
     }
     @objc private func closeTab() { onClose?() }
+    @objc private func renameTab() { onRename?() }
     @objc private func moveTabLeft() { onMove?(-1) }
     @objc private func moveTabRight() { onMove?(1) }
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = NSMenu()
+        if onRename != nil {
+            let item = menu.addItem(withTitle: "重命名会话…", action: #selector(renameTab), keyEquivalent: "")
+            item.target = self
+            menu.addItem(.separator())
+        }
         for (title, action) in [("向左移动", #selector(moveTabLeft)), ("向右移动", #selector(moveTabRight))] {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: ""); item.target = self; menu.addItem(item)
         }

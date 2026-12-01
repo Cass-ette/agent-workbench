@@ -45,6 +45,30 @@ final class TerminalDropTests: XCTestCase {
     }
 
     @MainActor
+    func testNamingAnUnboundTabKeepsSelectionAndNeverNamesTheForkSource() async throws {
+        let model = ManagerModel()
+        let workspace = NSTemporaryDirectory()
+        let first = TerminalSession(client: .claude, profile: nil, model: "m", workspace: workspace,
+            sessionMode: .new, gateway: "", launchSpec: TerminalLaunchSpec(executable: "/bin/zsh",
+            arguments: [], workspace: workspace, environment: []))
+        let branch = TerminalSession(client: .claude, profile: nil, model: "m", workspace: workspace,
+            sessionMode: .resume, gateway: "", launchSpec: TerminalLaunchSpec(executable: "/bin/zsh",
+            arguments: [], workspace: workspace, environment: []), forkSourceRef: "original")
+        model.terminalSessions = [first, branch]
+        model.selectTerminal(first.id)
+        do {
+            try await model.renameTerminal(branch, title: "分支", reference: "original")
+            XCTFail("A branch must never rename its source")
+        } catch { XCTAssertNil(branch.customTitle) }
+        try await model.renameTerminal(branch, title: "  论文方法  ", reference: nil)
+        XCTAssertEqual(branch.title, "论文方法")
+        XCTAssertNil(first.customTitle)
+        XCTAssertEqual(model.selectedTerminalID, first.id)
+        XCTAssertTrue(branch.isRunning)
+        model.closeSession(branch)
+    }
+
+    @MainActor
     func testScreenshotTIFFIsSavedAsPrivatePNGAndInactiveTabRejectsIt() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

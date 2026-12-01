@@ -18,6 +18,25 @@ BACKEND = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(BACKEND)
 
 
+class TerminalHistoryTests(unittest.TestCase):
+    def test_only_writable_conversation_files_in_the_target_cli_are_candidates(self):
+        process_table = "101 1 /bin/zsh\n102 101 /opt/bin/codex\n103 102 /bin/codex\n104 1 /opt/bin/codex"
+        files = b"p102\0\nf4\0ar\0n/tmp/other.jsonl\0\nf5\0aw\0n/tmp/current.jsonl\0"
+        with patch.object(BACKEND.sys, "platform", "darwin"), patch.object(BACKEND.subprocess, "run", side_effect=[
+            BACKEND.subprocess.CompletedProcess([], 0, process_table),
+            BACKEND.subprocess.CompletedProcess([], 0, files)
+        ]) as run:
+            refs = BACKEND.terminal_history_refs(101, "codex")
+            self.assertEqual(refs, [BACKEND.history_module()._session_ref("codex", Path("/tmp/current.jsonl"))])
+            self.assertIn("102", run.call_args.args[0])
+
+    def test_sibling_clients_are_ambiguous(self):
+        proc = BACKEND.subprocess.CompletedProcess([], 0, "11 10 /bin/agy\n12 10 /opt/agy")
+        with patch.object(BACKEND.sys, "platform", "darwin"), patch.object(BACKEND.subprocess, "run", return_value=proc) as run:
+            self.assertEqual(BACKEND.terminal_history_refs(10, "agy"), [])
+            self.assertEqual(run.call_count, 1)
+
+
 class CodexConfigTests(unittest.TestCase):
     def test_claude_keeps_network_proxy_without_inheriting_other_model_auth(self):
         with patch.dict(BACKEND.os.environ, {

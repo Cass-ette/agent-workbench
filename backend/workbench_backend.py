@@ -859,6 +859,52 @@ def global_history_list(workspace=None, client=None, include_archived=False, agy
     print(json.dumps({"sessions": session_history.public_rows(rows), "warnings": list(dict.fromkeys(warnings))}, ensure_ascii=False))
 
 
+def terminal_history_refs(pid, client):
+    """Return candidate references held open by the outer CLI in this PTY."""
+    if sys.platform != "darwin" or pid <= 1 or client not in ("codex", "claude", "agy"):
+        return []
+    try:
+        table = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,comm="], capture_output=True,
+                               text=True, check=True, timeout=3).stdout
+        children = {}
+        programs = {}
+        installed = (USER_ROOT / ".local/bin" / client).resolve()
+        for line in table.splitlines():
+            fields = line.split(None, 2)
+            if len(fields) == 3:
+                child, parent = map(int, fields[:2])
+                children.setdefault(parent, []).append(child)
+                programs[child] = Path(fields[2])
+        layer = [pid]
+        while layer:
+            matches = [child for child in layer if child in programs and
+                       (programs[child].name == client or programs[child] == installed)]
+            if matches:
+                break
+            layer = [child for parent in layer for child in children.get(parent, [])]
+        if not layer or len(matches) != 1:
+            return []
+        files = subprocess.run(["/usr/sbin/lsof", "-nP", "-p", str(matches[0]), "-Ffan0"],
+                               capture_output=True, timeout=4).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    refs = set()
+    writable = False
+    for field in files.split(b"\0"):
+        field = field.lstrip(b"\n")
+        if field.startswith(b"f"):
+            writable = False
+        elif field.startswith(b"a"):
+            writable = field in (b"aw", b"au")
+        if not writable or not field.startswith(b"n/"):
+            continue
+        path = Path(os.fsdecode(field[1:]))
+        if ((client == "agy" and path.parent.name == "conversations" and path.suffix == ".db")
+                or (client != "agy" and path.suffix == ".jsonl")):
+            refs.add(history_module()._session_ref(client, path))
+    return sorted(refs)
+
+
 def archive_history_from_stdin():
     payload = json.load(sys.stdin)
     if not isinstance(payload, dict) or not isinstance(payload.get("archived"), bool):
@@ -882,6 +928,14 @@ def history_metadata_from_stdin(action: str):
     payload = json.load(sys.stdin)
     if not isinstance(payload, dict):
         raise RuntimeError("历史整理请求格式不正确。")
+    import fcntl
+    TEST_ROOT.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with (TEST_ROOT / ".history-metadata.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        write_history_metadata(action, payload)
+
+
+def write_history_metadata(action, payload):
     session_history = history_module()
     if action == "rename":
         session_history.rename_session(payload.get("history_ref"), payload.get("title"), TEST_ROOT)
@@ -1414,12 +1468,13 @@ def main():
         "menu", "setup", "status", "models", "plan", "chat", "smoke", "usage",
         "profile-account", "profile-billing", "billing-settings", "save-billing-stdin", "remove-billing",
         "profile-pricing", "save-pricing-source-stdin",
-        "gui-state", "history-list", "history-list-global", "history-archive-stdin", "history-rename-stdin", "history-projects", "history-project-archive-stdin", "history-project-create-stdin", "history-project-rename-stdin", "history-project-delete-stdin", "history-project-assign-stdin", "history-launch", "history-import-launch", "history-resume-original",
+        "gui-state", "terminal-history-refs", "history-list", "history-list-global", "history-archive-stdin", "history-rename-stdin", "history-projects", "history-project-archive-stdin", "history-project-create-stdin", "history-project-rename-stdin", "history-project-delete-stdin", "history-project-assign-stdin", "history-launch", "history-import-launch", "history-resume-original",
         "profile-models", "add-profile-stdin", "remove-profile", "set-gateway-stdin",
         "set-profile-gateway-stdin", "launch", "codex-launch", "agy-launch", "agy-history",
         "tools-get", "tools-save", "tools-import",
         "screen-probe",
     ])
+    parser.add_argument("--terminal-pid", type=int, default=0)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--profile-id")
     parser.add_argument("--workspace")
@@ -1476,6 +1531,9 @@ def main():
         billing_actions[arguments.action](arguments.profile_id); return 0
     if arguments.action == "plan": plan(arguments.model); return 0
     if arguments.action == "gui-state": gui_state(); return 0
+    if arguments.action == "terminal-history-refs":
+        print(json.dumps(terminal_history_refs(arguments.terminal_pid, arguments.client)))
+        return 0
     if arguments.action == "history-list": history_list(arguments.workspace, arguments.client, arguments.include_archived); return 0
     if arguments.action == "history-list-global":
         global_history_list(arguments.workspace, arguments.client, arguments.include_archived,

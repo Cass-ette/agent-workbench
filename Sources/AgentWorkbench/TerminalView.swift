@@ -257,6 +257,7 @@ struct TerminalPanel: View {
     let onToggleFullScreen: () -> Void
     let isEmpty: Bool
     let onChooseWorkspace: () -> Void
+    @State private var renameTarget: TerminalSession?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -265,7 +266,14 @@ struct TerminalPanel: View {
                     .fill(model.selectedTerminal?.isRunning == true ? Color.accentColor : Color.secondary)
                     .frame(width: 7, height: 7)
                 Text(model.selectedTerminal?.title ?? "终端工作区")
+                    .lineLimit(1).truncationMode(.tail)
                     .font(.system(size: 13, weight: .semibold))
+                if let session = model.selectedTerminal {
+                    Button { renameTarget = session } label: { Image(systemName: "pencil") }
+                        .buttonStyle(.borderless)
+                        .help("重命名当前会话")
+                        .accessibilityLabel("重命名当前会话")
+                }
                 Spacer()
                 Text(model.selectedTerminal?.workspace ?? "每个标签运行独立进程")
                     .font(.system(size: 10, design: .monospaced))
@@ -312,7 +320,8 @@ struct TerminalPanel: View {
             }, selected: model.selectedTerminalID, palette: palette,
                select: model.selectTerminal,
                close: { id in if let session = model.terminalSessions.first(where: { $0.id == id }) { model.closeSession(session) } },
-               move: model.moveTerminal)
+               move: model.moveTerminal,
+               rename: { id in renameTarget = model.terminalSessions.first { $0.id == id } })
                 .frame(height: model.terminalSessions.isEmpty ? 0 : 48)
                 .background(palette.color("mantle"))
                 .overlay(alignment: .bottom) { Divider() }
@@ -354,6 +363,86 @@ struct TerminalPanel: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: NSColor(hex: style.effectiveSettings(for: palette).background)))
+        .sheet(item: $renameTarget) { session in
+            TerminalRenameSheet(model: model, session: session)
+        }
+    }
+}
+
+private struct TerminalRenameSheet: View {
+    @ObservedObject var model: ManagerModel
+    let session: TerminalSession
+    @Environment(\.dismiss) private var dismiss
+    @State private var title: String
+    @State private var reference: String
+    @State private var rows: [LocalHistoryEntry] = []
+    @State private var busy = false
+    @State private var message = ""
+    @FocusState private var focused: Bool
+
+    init(model: ManagerModel, session: TerminalSession) {
+        self.model = model
+        self.session = session
+        _title = State(initialValue: session.customTitle ?? "")
+        _reference = State(initialValue: session.namedHistoryRef ?? "")
+    }
+
+    private func load() async {
+        guard session.namedHistoryRef == nil else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let result = try await model.terminalRenameChoices(session)
+            rows = result.rows
+            reference = result.matched ?? ""
+            message = ""
+        } catch { message = error.localizedDescription }
+    }
+
+    private func save() {
+        let target = reference.isEmpty ? nil : reference
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                try await model.renameTerminal(session, title: title, reference: target)
+                dismiss()
+            } catch { message = error.localizedDescription }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("重命名会话").font(.headline)
+            Text(session.client.title + " · " + session.workspace).font(.caption).foregroundStyle(.secondary)
+            TextField("会话名称", text: $title).focused($focused)
+            if session.namedHistoryRef == nil {
+                HStack {
+                    Picker("同步到历史", selection: $reference) {
+                        Text("自动关联当前会话").tag("")
+                        ForEach(rows) { row in
+                            Text(row.title + " · " + row.updatedDate.formatted() + " · " + String(row.sessionID.suffix(8))).tag(row.history_ref)
+                        }
+                    }
+                    Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
+                        .help("重新查找当前对话")
+                }
+                if reference.isEmpty {
+                    Text(rows.isEmpty ? "可先保存标签名。保持标签打开，工作台识别到对应的历史记录后会自动同步。" : "选中对应对话可立即同步，也可等待工作台自动识别。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if !message.isEmpty { Text(message).font(.caption).foregroundStyle(.red) }
+            HStack {
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("保存", action: save).keyboardShortcut(.defaultAction)
+                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.unicodeScalars.count > 180)
+            }
+        }
+        .padding(20).frame(width: 460).disabled(busy)
+        .task { focused = true; await load() }
     }
 }
 

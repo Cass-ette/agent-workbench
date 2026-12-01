@@ -342,6 +342,10 @@ final class TerminalSession: ObservableObject, Identifiable {
     let gateway: String
     let isGlobal: Bool
     let sourceHistoryRef: String?
+    private(set) var namedHistoryRef: String?
+    let forkSourceRef: String?
+    let openedAt = Date()
+    private(set) var customTitle: String?
     let permissions: String
     let launchSpec: TerminalLaunchSpec
     let control = EmbeddedTerminalControl()
@@ -350,7 +354,7 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     init(client: ClientKind, profile: KeyProfile?, model: String, workspace: String,
          sessionMode: SessionMode, gateway: String, launchSpec: TerminalLaunchSpec,
-         isGlobal: Bool = false, sourceHistoryRef: String? = nil, permissions: String = "系统 CLI 权限") {
+         isGlobal: Bool = false, sourceHistoryRef: String? = nil, forkSourceRef: String? = nil, customTitle: String? = nil, permissions: String = "系统 CLI 权限") {
         id = launchSpec.id
         self.client = client
         profileID = profile?.id ?? "global"
@@ -361,11 +365,19 @@ final class TerminalSession: ObservableObject, Identifiable {
         self.gateway = gateway
         self.isGlobal = isGlobal
         self.sourceHistoryRef = sourceHistoryRef
+        self.namedHistoryRef = sourceHistoryRef
+        self.forkSourceRef = forkSourceRef
+        self.customTitle = customTitle
         self.permissions = permissions
         self.launchSpec = launchSpec
     }
 
-    var title: String { "\(client.title) · \(isGlobal ? "系统全局" : model)" }
+    func setTitle(_ title: String, reference: String?) {
+        customTitle = title
+        if let reference { namedHistoryRef = reference }
+    }
+
+    var title: String { customTitle ?? "\(client.title) · \(isGlobal ? "系统全局" : model)" }
     var workspaceName: String { URL(fileURLWithPath: workspace).lastPathComponent }
 
     func stop() {
@@ -1584,17 +1596,87 @@ final class ManagerModel: ObservableObject {
         } catch { historyProjects = [] }
     }
 
+    private var pendingTerminalNames: [UUID: Task<Void, Never>] = [:]
+
+    private func openHistoryReferences(_ session: TerminalSession) async throws -> [String] {
+        guard let backend, let pid = session.control.existingView?.process.shellPid, pid > 1 else { return [] }
+        let data = try await backend.run(["terminal-history-refs", "--terminal-pid", String(pid), "--client", session.client.rawValue])
+        return try JSONDecoder().decode([String].self, from: data)
+    }
+
+    private func syncNameWhenHistoryAppears(_ session: TerminalSession, title: String) {
+        pendingTerminalNames[session.id] = Task { [weak self, weak session] in
+            var delay = 3
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled, let self, let session, session.isRunning,
+                      session.customTitle == title, session.namedHistoryRef == nil else { return }
+                delay = min(60, delay * 2)
+                do {
+                    let refs = try await openHistoryReferences(session)
+                    guard !Task.isCancelled, !refs.isEmpty else { continue }
+                    let result = try await terminalRenameChoices(session, openRefs: refs)
+                    guard !Task.isCancelled, let ref = result.matched else { continue }
+                    pendingTerminalNames[session.id] = nil
+                    try await renameTerminal(session, title: title, reference: ref)
+                    return
+                } catch {
+                    if !Task.isCancelled { setError("标签已命名，历史同步失败：\(error.localizedDescription)") }
+                    return
+                }
+            }
+        }
+    }
+
+    func terminalRenameChoices(_ session: TerminalSession, openRefs: [String]? = nil) async throws -> (rows: [LocalHistoryEntry], matched: String?) {
+        let rows = try await readDesktopHistory(["history-list-global", "--workspace", session.workspace, "--include-archived"], client: session.client)
+        let claimed = Set(terminalSessions.filter { $0.id != session.id && $0.isRunning }.compactMap(\.namedHistoryRef))
+        let candidates = rows.filter {
+            $0.isGlobal == session.isGlobal && (session.isGlobal || $0.profile_id == session.profileID)
+                && $0.history_ref != session.forkSourceRef && !claimed.contains($0.history_ref)
+        }
+        let refs: [String]
+        if let openRefs { refs = openRefs } else { refs = try await openHistoryReferences(session) }
+        let matches = candidates.filter { refs.contains($0.history_ref) }
+        let recent = candidates.filter { $0.updated_at >= Int(session.openedAt.timeIntervalSince1970) || refs.contains($0.history_ref) }
+        return (recent, matches.count == 1 ? matches[0].history_ref : nil)
+    }
+
+    private func saveHistoryTitle(reference: String, title: String) async throws {
+        guard let backend else { throw BackendError(message: "本机后端尚未就绪。") }
+        let payload = try JSONSerialization.data(withJSONObject: ["history_ref": reference, "title": title])
+        _ = try await backend.run(["history-rename-stdin"], stdin: payload)
+        historySessions = historySessions.map { row in
+            guard row.history_ref == reference else { return row }
+            var updated = row
+            updated.title = title
+            updated.custom_title = true
+            return updated
+        }
+        for session in terminalSessions where session.namedHistoryRef == reference {
+            session.setTitle(title, reference: reference)
+        }
+    }
+
+    func renameTerminal(_ session: TerminalSession, title: String, reference: String?) async throws {
+        guard terminalSessions.contains(where: { $0.id == session.id }) else { throw BackendError(message: "该标签已关闭。") }
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.unicodeScalars.count <= 180 else { throw BackendError(message: "请填写 1 至 180 个字符。") }
+        pendingTerminalNames.removeValue(forKey: session.id)?.cancel()
+        let target = session.namedHistoryRef ?? reference
+        if let target {
+            guard target != session.forkSourceRef else { throw BackendError(message: "请选择分支自己的对话记录。") }
+            try await saveHistoryTitle(reference: target, title: clean)
+        }
+        session.setTitle(clean, reference: target)
+        if target == nil && session.isRunning { syncNameWhenHistoryAppears(session, title: clean) }
+        statusMessage = target == nil ? "标签已命名，等待关联历史记录。" : "标签和历史会话名称已更新。"
+        isStatusError = false
+    }
+
     func renameHistory(_ entry: LocalHistoryEntry, title: String) async {
         do {
-            let payload = try JSONSerialization.data(withJSONObject: ["history_ref": entry.history_ref, "title": title])
-            _ = try await backend?.run(["history-rename-stdin"], stdin: payload)
-            historySessions = historySessions.map { row in
-                guard row.history_ref == entry.history_ref else { return row }
-                var updated = row
-                updated.title = title
-                updated.custom_title = true
-                return updated
-            }
+            try await saveHistoryTitle(reference: entry.history_ref, title: title.trimmingCharacters(in: .whitespacesAndNewlines))
             statusMessage = "会话名称已保存。"; isStatusError = false
         } catch { setError("保存会话名称失败：\(error.localizedDescription)") }
     }
@@ -1779,6 +1861,7 @@ final class ManagerModel: ObservableObject {
         let session = TerminalSession(client: client, profile: profile, model: model,
                                       workspace: directory, sessionMode: mode, gateway: targetGateway,
                                       launchSpec: launch, sourceHistoryRef: original ? history?.history_ref : nil,
+                                      forkSourceRef: original ? nil : history?.history_ref, customTitle: original ? history?.title : nil,
                                       permissions: permissions.label(for: client))
         terminalSessions.append(session)
         selectTerminal(session.id)
@@ -1822,7 +1905,8 @@ final class ManagerModel: ObservableObject {
                                         environment: environment)
         let session = TerminalSession(client: .agy, profile: profile, model: model, workspace: directory,
                                       sessionMode: entry == nil && sourceEntry == nil ? .new : .resume, gateway: targetGateway, launchSpec: launch,
-                                      sourceHistoryRef: entry?.history_ref, permissions: permissions.label(for: .agy))
+                                      sourceHistoryRef: entry?.history_ref, forkSourceRef: sourceEntry?.history_ref,
+                                      customTitle: entry?.title, permissions: permissions.label(for: .agy))
         terminalSessions.append(session)
         selectTerminal(session.id)
         statusMessage = "正在使用「\(profile.name)」启动 Antigravity。"
@@ -1870,7 +1954,7 @@ final class ManagerModel: ObservableObject {
         )
         let session = TerminalSession(client: client, profile: nil, model: "系统配置",
                                       workspace: directory, sessionMode: history == nil ? .new : .resume,
-                                      gateway: "系统环境", launchSpec: launch, isGlobal: true, sourceHistoryRef: history?.history_ref)
+                                      gateway: "系统环境", launchSpec: launch, isGlobal: true, sourceHistoryRef: history?.history_ref, customTitle: history?.title)
         terminalSessions.append(session)
         selectTerminal(session.id)
         statusMessage = history.map { "正在用系统 CLI 恢复「\($0.title)」。" } ?? "已用系统配置启动 \(client.title)。"
@@ -1879,6 +1963,7 @@ final class ManagerModel: ObservableObject {
 
     func processDidExit(sessionID: UUID, exitCode: Int32?) {
         guard let session = terminalSessions.first(where: { $0.id == sessionID }) else { return }
+        pendingTerminalNames.removeValue(forKey: sessionID)?.cancel()
         session.processDidExit(exitCode)
         Task { await refreshUsage() }
         if let exitCode, exitCode != 0 {
@@ -1890,6 +1975,7 @@ final class ManagerModel: ObservableObject {
     }
 
     func closeSession(_ session: TerminalSession) {
+        pendingTerminalNames.removeValue(forKey: session.id)?.cancel()
         if session.isRunning { session.stop() }
         if selectedTerminalID == session.id {
             selectTerminal(terminalSessions.last(where: { $0.id != session.id })?.id)

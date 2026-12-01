@@ -1,16 +1,16 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.10 测试版（Pre-release）\n\n## macOS · Antigravity 原地恢复\n\n修复了工作台私有目录缺少 agy 默认项目文件时，恢复已有对话会出现「Invalid Project」并要求执行 `/fork` 的问题。工作台会在启动前补齐缺失的默认项目记录，使用原会话 ID 续接。已有项目设置会保留。\n\n\n源码提交：97d0ce1a575d477402088e567774601dbc1a92cf",
+  "notes": "1.2.0-beta.11 测试版（Pre-release）\n\n## macOS · Antigravity 的 Gemini 模型选择\n\n修复了 Gemini 兼容网关返回带 `models/` 前缀的模型名时，agy 无法识别所选模型的问题。新建和恢复对话都会传入 CLI 可识别的模型 ID。已有对话仍可通过原配置原地续接。\n\n\n源码提交：fa558f037d4223614091d8888e7a218cce86ab8e",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46593514930-1/Agent-Workbench-macos-universal-1.2.0-beta.10.zip",
-      "size": 6870857,
-      "sha256": "8cc4a637a6fed86ca0b3d9381072917c63e21c4edda361da58856bf15b5e40a1",
-      "release_version": "1.2.0-beta.10"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46671674149-1/Agent-Workbench-macos-universal-1.2.0-beta.11.zip",
+      "size": 6870861,
+      "sha256": "b8fe12e9f2f4454b8f66fb0976d42967cde705e66115b1c89f099685200fc827",
+      "release_version": "1.2.0-beta.11"
     },
     {
       "platform": "windows",

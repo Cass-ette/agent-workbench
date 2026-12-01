@@ -1,16 +1,16 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.8 测试版（Pre-release）\n\n## macOS · 三个客户端共用权限开关和启动方式\n\n在「Agent 权限设置」打开危险模式并保存后，Codex、Claude 和 Antigravity 都会跳过审批并关闭沙箱。关闭开关可恢复分别保存的常规权限。旧版曾对三个客户端设置不同危险权限的用户，可以在权限页看到迁移提示。\n\n切换客户端会沿用当前选择的「工作台配置」或「系统 CLI」。升级时采用上次选中客户端的启动方式。Antigravity 现在也走共用的新建、恢复和分支入口；删除调用配置时一并清理该配置的模型收藏。\n\n\n源码提交：44c731e69a0638d6c99ae770688b18e2121ec9ff",
+  "notes": "1.2.0-beta.9 测试版（Pre-release）\n\n## macOS · 运行中重命名会话\n\n点击当前会话标题旁的铅笔，或右键任意标签选择「重命名会话」。原地恢复的会话会直接同步到历史。新建会话和分支可以先命名标签，保持标签打开，识别到对应记录后会同步；也可在同一窗口按标题、时间和会话 ID 末尾手动指定记录。关闭尚未关联历史的标签会丢失临时标签名。\n\n\n源码提交：b643c3b51dbd443157260f0951f4a2a49c344c42",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46574310870-1/Agent-Workbench-macos-universal-1.2.0-beta.8.zip",
-      "size": 6800134,
-      "sha256": "1a50eba3dab925403373a59755ef34dd80289d63e6e9555ee10c592ec7292f7d",
-      "release_version": "1.2.0-beta.8"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46590515614-1/Agent-Workbench-macos-universal-1.2.0-beta.9.zip",
+      "size": 6870431,
+      "sha256": "9d12ca70ce029d01a167d08a84923ba44da4a1ce744e6f815831ccdb21ab6659",
+      "release_version": "1.2.0-beta.9"
     },
     {
       "platform": "windows",

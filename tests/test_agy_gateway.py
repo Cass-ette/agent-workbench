@@ -25,6 +25,7 @@ class AntigravityGatewayTests(unittest.TestCase):
 import json, os, sys
 print(json.dumps({"home": os.environ["HOME"], "args": sys.argv[1:], "cwd": os.getcwd(),
                   "url": os.getenv("AGY_LLM_GATEWAY_URL"), "protocol": os.getenv("AGY_LLM_GATEWAY_WIRE_PROTOCOL"),
+                  "models": os.getenv("AGY_LLM_GATEWAY_MODELS"),
                   "key_matches": os.getenv("AGY_LLM_GATEWAY_API_KEY") == "test-only",
                   "global_key": "GEMINI_API_KEY" in os.environ, "xdg": "XDG_CONFIG_HOME" in os.environ}))
 """)
@@ -118,6 +119,17 @@ print(json.dumps({"home": os.environ["HOME"], "args": sys.argv[1:], "cwd": os.ge
         (self.config / "gateway.json").write_text('{"url":"https://example.com/gemini/v1beta"}')
         self.assertEqual(self.invoke("agy-launch", "--agy-protocol", "genai")["url"],
                          "https://example.com/gemini/v1beta")
+
+    def test_genai_resource_name_resumes_in_existing_home_with_cli_model_id(self):
+        catalog_id = "models/gemini-4-hydrogen"
+        session_id = str(uuid.uuid4())
+        args = ["--agy-protocol", "genai", "--model", catalog_id]
+        row = self.invoke("agy-launch", *args, "--session-id", session_id)
+        self.assertEqual(row["args"], ["--model", "gemini-4-hydrogen", "--conversation", session_id])
+        self.assertEqual(row["models"], "gemini-4-hydrogen")
+        self.assertEqual(json.loads((Path(row["home"]) / "workbench-profile.json").read_text())["model"], catalog_id)
+        self.assertEqual(self.invoke("agy-history", *args)["home"], row["home"])
+        self.assertEqual(self.invoke("agy-launch", "--model", catalog_id)["models"], catalog_id)
 
     def test_common_history_uses_original_home_and_directory_for_legacy_and_new_sessions(self):
         import sqlite3

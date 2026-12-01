@@ -1,3 +1,3 @@
-## macOS · Antigravity 原地恢复
+## macOS · Antigravity 的 Gemini 模型选择
 
-修复了工作台私有目录缺少 agy 默认项目文件时，恢复已有对话会出现「Invalid Project」并要求执行 `/fork` 的问题。工作台会在启动前补齐缺失的默认项目记录，使用原会话 ID 续接。已有项目设置会保留。
+修复了 Gemini 兼容网关返回带 `models/` 前缀的模型名时，agy 无法识别所选模型的问题。新建和恢复对话都会传入 CLI 可识别的模型 ID。已有对话仍可通过原配置原地续接。

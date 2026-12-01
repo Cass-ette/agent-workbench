@@ -628,6 +628,9 @@ def run_agy(arguments):
     if arguments.gateway_url and normalize_gateway(arguments.gateway_url) != gateway:
         raise RuntimeError("调用配置地址已变更，请刷新配置后重试。")
     protocol = arguments.agy_protocol
+    # Keep the catalog ID for history lookup, but give agy the GenAI model ID.
+    cli_model = arguments.model.removeprefix("models/") if protocol == "genai" else arguments.model
+    validate_model_id(cli_model)
     import agy_history
     base = agy_base(gateway, protocol)
     home = TEST_ROOT / "agy" / agy_history.scope_id(profile["id"], base, protocol, arguments.model, workspace)
@@ -643,7 +646,7 @@ def run_agy(arguments):
     else:
         agy_history.ensure_default_project(home)
         tool_args(home, "agy")
-        command = ["--model", arguments.model]
+        command = ["--model", cli_model]
         if arguments.agy_permission == "restricted":
             command.append("--sandbox")
         elif arguments.agy_permission == "dangerous":
@@ -652,7 +655,7 @@ def run_agy(arguments):
         if effort:
             command += ["--effort", effort]
         environment.update(AGY_LLM_GATEWAY_URL=base, AGY_LLM_GATEWAY_WIRE_PROTOCOL=protocol,
-                           AGY_LLM_GATEWAY_MODELS=arguments.model, AGY_LLM_GATEWAY_API_KEY=read_profile_key(profile))
+                           AGY_LLM_GATEWAY_MODELS=cli_model, AGY_LLM_GATEWAY_API_KEY=read_profile_key(profile))
         session_id = str(uuid.UUID(arguments.session_id)) if arguments.session_id else None
         if arguments.fork_history:
             source = next((r for r in local_agy_rows(workspace)

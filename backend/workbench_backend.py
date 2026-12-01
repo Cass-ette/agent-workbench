@@ -641,6 +641,7 @@ def run_agy(arguments):
     if arguments.action == "agy-history":
         command = ["conversations", "list", "--sort", "age", "--limit", "0"]
     else:
+        agy_history.ensure_default_project(home)
         tool_args(home, "agy")
         command = ["--model", arguments.model]
         if arguments.agy_permission == "restricted":

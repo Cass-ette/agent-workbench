@@ -17,6 +17,26 @@ def scope_id(profile_id, base, protocol, model, workspace):
     return hashlib.sha256(identity.encode()).hexdigest()
 
 
+def ensure_default_project(home):
+    # agy can restore by conversation ID before its new-chat initialization
+    # creates this registry entry. Use the native empty project definition.
+    folder = home / ".gemini/config/projects"
+    path = folder / "default-cli-project.json"
+    if folder.resolve() != home.resolve() / ".gemini/config/projects" or path.is_symlink():
+        raise ValueError("Antigravity 私有项目路径无效。")
+    if path.is_file():
+        return
+    folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=folder, prefix=".workbench-project-") as staged:
+        staged.write(b'{"id":"default-cli-project","name":"CLI Project","projectResources":{}}\n')
+        staged.flush()
+        try:
+            os.link(staged.name, path)
+        except FileExistsError:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("Antigravity 默认项目路径无效。") from None
+
+
 def original_settings(home, directory, profiles, models, base_for):
     manifest = home / "workbench-profile.json"
     if manifest.is_file() and not manifest.is_symlink():

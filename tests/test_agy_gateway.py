@@ -61,6 +61,21 @@ print(json.dumps({"home": os.environ["HOME"], "args": sys.argv[1:], "cwd": os.ge
         self.assertNotEqual(self.invoke("agy-history", "--workspace", str(self.root))["home"], history["home"])
         self.assertNotEqual(self.invoke("agy-history", "--agy-protocol", "genai")["home"], history["home"])
 
+    def test_resume_recreates_missing_default_project_in_the_original_home(self):
+        session_id = str(uuid.uuid4())
+        home = Path(self.invoke("agy-launch")["home"])
+        project = home / ".gemini/config/projects/default-cli-project.json"
+        project.unlink()
+        original = self.invoke("agy-launch", "--session-id", session_id)
+        self.assertEqual(original["home"], str(home))
+        self.assertEqual(original["args"], ["--model", "custom", "--conversation", session_id])
+        self.assertEqual(json.loads(project.read_text()), {
+            "id": "default-cli-project", "name": "CLI Project", "projectResources": {}})
+        project.write_text('{"id":"default-cli-project","name":"custom","projectResources":{}}')
+        self.invoke("agy-launch", "--session-id", session_id)
+        self.assertEqual(json.loads(project.read_text())["name"], "custom")
+        self.assertFalse((self.root / ".gemini/config/projects").exists())
+
     def test_permission_modes_reach_agy_and_keep_the_same_conversation_home(self):
         session_id = str(uuid.uuid4())
         homes = set()

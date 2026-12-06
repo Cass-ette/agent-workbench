@@ -199,7 +199,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
     var splitOtherSessionId by rememberSaveable { mutableStateOf("") }
     val screen = LocalConfiguration.current
     val tablet = screen.smallestScreenWidthDp >= 600
-    val configHeight = if (sessions.isEmpty()) 370.dp else minOf(370.dp, screen.screenHeightDp.dp / 3)
+    val configHeight = minOf(370.dp, screen.screenHeightDp.dp / 3)
     val taskScroll = rememberScrollState()
     LaunchedEffect(sessions.size) { if (sessions.isNotEmpty()) expanded = false }
     LaunchedEffect(model.terminalRevealVersion) { if (model.terminalRevealVersion > 0) expanded = false }
@@ -293,11 +293,10 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
             }
         }
         if (sessions.isEmpty()) {
-            Column(Modifier.weight(1f).fillMaxWidth().padding(28.dp), verticalArrangement = Arrangement.Center) {
+            Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(if (model.localExecution) "打开本地终端" else "接续电脑会话", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(12.dp))
-                Text(if (model.localExecution) "先连接 Termux，即可在这里打开手机本地 Shell。配置网关和模型后，再启动所选 Agent。" else "连接电脑工作台后可接续运行中的会话，或用电脑的配置新建、恢复对话。电脑须启用手机接续并保持运行。", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.height(22.dp))
+                Text(if (model.localExecution) "连接 Termux 可打开 Shell；选择调用配置和模型可启动 Agent。" else "连接后可接续运行中的会话，或使用电脑配置启动 Agent。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (model.localExecution) {
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (model.connected && model.debianInstalled) {

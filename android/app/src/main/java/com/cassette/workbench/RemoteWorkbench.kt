@@ -9,7 +9,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import org.json.JSONObject
 
 data class RemoteProfile(val id: String, val name: String)
-data class RemoteTask(val id: String, val title: String, val workspace: String, val running: Boolean)
+data class RemoteTask(val id: String, val title: String, val workspace: String, val running: Boolean, val client: String = "")
 data class RemoteWorkbench(
     val platform: String, val profiles: List<RemoteProfile>, val tasks: List<RemoteTask>,
     val workspace: String, val profile: String, val client: String, val model: String,
@@ -28,7 +28,7 @@ data class RemoteWorkbench(
                 val row = profiles.getJSONObject(it); RemoteProfile(row.getString("id"), row.getString("name"))
             }, (0 until sessions.length()).map {
                 val row = sessions.getJSONObject(it)
-                RemoteTask(row.getString("id"), row.getString("title"), row.getString("workspace"), row.optBoolean("running", true))
+                RemoteTask(row.getString("id"), row.getString("title"), row.getString("workspace"), row.optBoolean("running", true), row.optString("client"))
             }, value.optString("workspace"), value.optString("profile_id"), value.optString("client", "codex"), value.optString("model"),
                 value.optJSONObject("permissions")?.optString("codex", "unreviewed") ?: "unreviewed",
                 value.optJSONObject("permissions")?.optString("claude", "unreviewed") ?: "unreviewed",
@@ -57,10 +57,10 @@ data class RemoteWorkbench(
     Text("工具和权限沿用电脑会话；本轮请在电脑端修改工具与权限。系统授权仍在电脑上完成。", style = MaterialTheme.typography.bodySmall)
     ChoiceField("启动方式", if (model.remoteScope == "system") "系统 CLI（电脑）" else "工作台配置（电脑）", Modifier.fillMaxWidth(),
         listOf("workbench" to "工作台配置（电脑）", "system" to "系统 CLI（电脑）"), { model.remoteScope = it })
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        ChoiceField("客户端", clientLabel(model.remoteClient), Modifier.weight(1f), remote.clients.map { it to clientLabel(it) }, { model.remoteClient = it })
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
         if (model.remoteScope == "workbench") ChoiceField("电脑调用配置", remote.profiles.firstOrNull { it.id == model.remoteProfile }?.name ?: "选择电脑配置",
             Modifier.weight(1f), remote.profiles.map { it.id to it.name }, model::selectRemoteProfile)
+        ClientSelector(model.remoteClient, remote.clients) { model.remoteClient = it }
     }
     if (model.remoteScope == "workbench") {
         if(remote.capabilities.contains("reasoning-effort")) ReasoningEffortSlider(model.remoteStartupReasoningEffort, model::setRemoteStartupReasoningEffort, "电脑启动默认思考强度")
@@ -89,6 +89,10 @@ data class RemoteWorkbench(
     Text("电脑运行中的会话", style = MaterialTheme.typography.titleSmall)
     remote.tasks.filter { it.running }.forEach { task ->
         TextButton(onClick = { model.attachRemote(task.id) }, enabled = !model.busy, modifier = Modifier.fillMaxWidth()) {
+            if (task.client in agentClients) {
+                ClientIcon(task.client, Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+            }
             Column(Modifier.weight(1f)) { Text(task.title); Text(task.workspace, style = MaterialTheme.typography.labelSmall) }
             Text("接续并控制")
         }

@@ -83,7 +83,9 @@ class TerminalInputInstrumentation : Instrumentation() {
             store.saveBridgePort(args.getString("bridge_port", "19887").toInt())
             store.saveSecret("bridge", "workbench-ui-fixture-token-only-00000000")
             store.saveSessions(org.json.JSONArray())
-            store.saveOptions(TaskOptions(workspace = args.getString("workspace") ?: error("Missing fixture directory")))
+            // The PTY fixture exercises toolbar input after the first-run settings sheet.
+            store.saveOptions(TaskOptions(workspace = args.getString("workspace") ?: error("Missing fixture directory"),
+                permissionsReviewed = true))
             activity = startActivitySync(Intent(targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             val active = activity as MainActivity
             runOnMainSync { model = ViewModelProvider(active)[WorkbenchModel::class.java] }

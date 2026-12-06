@@ -36,7 +36,7 @@ internal fun WorkbenchPalette.terminalTheme(): JSONObject {
 @Composable internal fun AppearanceMenu(model: WorkbenchModel) {
     var open by remember { mutableStateOf(false) }
     Box {
-        TextButton(onClick = { open = true }) { Text("外观") }
+        ActionIcon(R.drawable.ic_appearance, "外观") { open = true }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             AppearanceMode.entries.forEach { mode -> DropdownMenuItem(text = { Text(mode.title + if (model.appearanceMode == mode) " · 当前" else "") },
                 onClick = { model.setAppearance(mode); open = false }) }

@@ -40,6 +40,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
@@ -138,15 +139,16 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
             modifier = Modifier.fillMaxSize().imePadding(),
             contentWindowInsets = if (fullscreen && page == 0) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
             topBar = { if (!fullscreen && !terminalInput) TopAppBar(title = { Column {
-                Text("Agent 工作台", fontWeight = FontWeight.SemiBold)
+                Text("Agent 工作台", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val connection = if (model.bridgeReconnecting) "正在重连" else if (model.connected) "本地已连接" else "环境未连接"
                 Text(if (BuildConfig.DEBUG) "开发预览 · $connection" else connection,
                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             } }, actions = {
                 AppearanceMenu(model)
-                TextButton(onClick = { model.showAgentPermissions = true }, enabled = model.localExecution) { Text("本地权限") }
-                TextButton(onClick = { model.showTools = true }, enabled = model.localExecution) { Text("本地工具") }
-                TextButton(onClick = updates::open) { Text(updates.nextVersion?.let { "新版 $it" } ?: "检查更新") }
+                ActionIcon(R.drawable.ic_permission, "本地权限", model.localExecution) { model.showAgentPermissions = true }
+                ActionIcon(R.drawable.ic_tools, "本地工具", model.localExecution) { model.showTools = true }
+                ActionIcon(R.drawable.ic_update, updates.nextVersion?.let { "可更新至 $it" } ?: "检查更新",
+                    hasUpdate = updates.nextVersion != null, onClick = updates::open)
             }) },
             bottomBar = { if (!fullscreen && !terminalInput) NavigationBar {
                 listOf("工作区", "调用配置", "运行环境").forEachIndexed { index, label ->
@@ -195,7 +197,9 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
     var newTerminalMenu by rememberSaveable { mutableStateOf(false) }
     var splitEnabled by rememberSaveable { mutableStateOf(false) }
     var splitOtherSessionId by rememberSaveable { mutableStateOf("") }
-    val tablet = LocalConfiguration.current.smallestScreenWidthDp >= 600
+    val screen = LocalConfiguration.current
+    val tablet = screen.smallestScreenWidthDp >= 600
+    val configHeight = if (sessions.isEmpty()) 370.dp else minOf(370.dp, screen.screenHeightDp.dp / 3)
     val taskScroll = rememberScrollState()
     LaunchedEffect(sessions.size) { if (sessions.isNotEmpty()) expanded = false }
     LaunchedEffect(model.terminalRevealVersion) { if (model.terminalRevealVersion > 0) expanded = false }
@@ -211,14 +215,14 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                     Text(model.executionName, fontWeight = FontWeight.Medium)
                     Text(model.sshTarget?.destination ?: model.options.workspace, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                if ((model.localExecution && model.runtimeEnvironment == "debian") || model.remoteWorkbench != null) TextButton(onClick = {
+                if ((model.localExecution && model.runtimeEnvironment == "debian") || model.remoteWorkbench != null) ActionIcon(R.drawable.ic_history, "恢复最近对话", model.connected && !model.busy) {
                     allHistoryProjects = true
                     showHistory = true
                     model.refreshHistory(allProjects = true)
-                }, enabled = model.connected && !model.busy) { Text("恢复最近对话") }
+                }
                 TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起配置" else "配置任务") }
             }
-            if (expanded) Column(Modifier.fillMaxWidth().heightIn(max = 370.dp).verticalScroll(taskScroll).padding(horizontal = 18.dp)) {
+            if (expanded) Column(Modifier.fillMaxWidth().heightIn(max = configHeight).verticalScroll(taskScroll).padding(horizontal = 18.dp)) {
                 ChoiceField("执行位置", model.executionName, Modifier.fillMaxWidth(),
                     (if (model.localAgentSupported) listOf("local-debian" to "手机本地 · Debian") else listOf("local-shell" to "手机本地 · Shell")) +
                         (if (model.vmSupported) listOf("local-vm" to "手机本地 · Linux VM") else emptyList()) +
@@ -231,18 +235,12 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                     }
                 } else {
                 Spacer(Modifier.height(8.dp))
-                if (model.localAgentSupported || model.vmSupported) {
-                    ChoiceField("本地运行环境", if (model.runtimeEnvironment == "vm") "Linux VM · Docker / 系统任务" else "Debian · 轻量 Agent",
-                        Modifier.fillMaxWidth(), (if (model.localAgentSupported) listOf("debian" to "Debian · 轻量 Agent") else emptyList()) +
-                            (if (model.vmSupported) listOf("vm" to "Linux VM · Docker / 系统任务") else emptyList()),
-                        model::selectRuntimeEnvironment)
-                } else Text("本地环境 · Shell（无适配的 Agent CLI）；可配置 SSH 电脑运行 Agent。", style = MaterialTheme.typography.bodySmall)
                 if (!model.localAgentSupported) Text("Termux 架构 ${model.deviceArchitecture} 没有可用的本地 Agent CLI；工作台仍可运行 Shell，并通过 SSH 连接电脑执行 Agent。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     ChoiceField("调用配置", model.profile?.name ?: "添加调用配置", Modifier.weight(1f), model.profiles.map { it.id to it.name }, model::chooseProfile) { changePage(1) }
-                    ChoiceField("客户端", clientLabel(model.options.client), Modifier.weight(0.7f), agentClients.toList(), { model.updateOptions(model.options.copy(client = it)) })
+                    ClientSelector(model.options.client, agentClients.keys) { model.updateOptions(model.options.copy(client = it)) }
                 }
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(onClick = { if (model.profile == null) changePage(1) else selectModel = true }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp)) {
@@ -296,7 +294,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
         }
         if (sessions.isEmpty()) {
             Column(Modifier.weight(1f).fillMaxWidth().padding(28.dp), verticalArrangement = Arrangement.Center) {
-                Text("把工作留在终端里", fontSize = 25.sp, fontWeight = FontWeight.SemiBold)
+                Text(if (model.localExecution) "打开本地终端" else "接续电脑会话", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(12.dp))
                 Text(if (model.localExecution) "先连接 Termux，即可在这里打开手机本地 Shell。配置网关和模型后，再启动所选 Agent。" else "连接电脑工作台后可接续运行中的会话，或用电脑的配置新建、恢复对话。电脑须启用手机接续并保持运行。", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(22.dp))
@@ -353,7 +351,8 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                             }
                             splitEnabled = !splitEnabled
                         }) { Text(if (splitEnabled) "退出分屏" else "分屏") }
-                        TextButton(onClick = toggleFullscreen) { Text(if (fullscreen) "退出全屏" else "全屏") }
+                        ActionIcon(if (fullscreen) R.drawable.ic_collapse else R.drawable.ic_fullscreen,
+                            if (fullscreen) "退出全屏" else "全屏", onClick = toggleFullscreen)
                     }
                     if (splitEnabled && canSplit) {
                         var otherMenu by rememberSaveable { mutableStateOf(false) }
@@ -463,7 +462,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
     }
     fun parts(row: LocalConversation) = row.workspace.replace('\\', '/').split('/').filter(String::isNotBlank)
     val matches = model.history.filter { row ->
-        row.archived == showArchived && listOf(row.displayTitle, row.preview, row.workspace, row.model, row.client, row.projectPath)
+        row.archived == showArchived && listOf(row.displayTitle, row.preview, row.workspace, row.model, row.client, clientLabel(row.client), row.projectPath)
             .any { it.contains(query.trim(), ignoreCase = true) }
     }
     val prefix = directory
@@ -497,8 +496,8 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(if (allProjects) "恢复最近对话" else "从当前项目的历史创建分支", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                 if (model.canManageHistoryProjects) TextButton(onClick = { createProjectParent = null; createProjectName = ""; createProjectOpen = true }) { Text("新建项目") }
-                TextButton(onClick = { model.refreshHistory(allProjects); model.refreshHistoryProjects() }, enabled = !model.historyLoading && model.historyMutating.isEmpty()) { Text("刷新") }
-                TextButton(onClick = onDismiss) { Text("关闭") }
+                ActionIcon(R.drawable.ic_refresh, "刷新", !model.historyLoading && model.historyMutating.isEmpty()) { model.refreshHistory(allProjects); model.refreshHistoryProjects() }
+                ActionIcon(R.drawable.ic_close, "关闭", onClick = onDismiss)
             }
             Text((if (model.localExecution) "手机本地" else "电脑 · ${model.executionName}") + " · " +
                 if (allProjects) "选择对话后用原配置恢复" else "${model.historyWorkspace}\n分支使用当前选择的配置和模型",
@@ -513,7 +512,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                 FilterChip(selected = historyView == "project", onClick = { historyView = "project"; selectedProjectId = null; directory = null }, label = { Text("按项目") })
             }
             OutlinedTextField(query, { query = it; if (historyView == "directory" && prefix != null) directory = emptyList() },
-                label = { Text("搜索标题、内容、模型或项目") }, singleLine = true,
+                label = { Text("搜索对话、客户端或模型") }, singleLine = true,
                 modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) model.terminalFocusChanged("", true) })
             if (historyView == "directory" && prefix != null && prefix.isNotEmpty()) {
                 TextButton(onClick = { directory = prefix.dropLast(1) }) { Text("‹ 上一级") }
@@ -582,32 +581,43 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                     items(rows, key = { it.reference }) { row ->
                         val profile = if (model.localExecution) model.profiles.firstOrNull { it.id == row.profileId }?.name ?: "来源配置未知"
                             else if (row.profileId == "global") "系统 CLI" else model.remoteWorkbench?.profiles?.firstOrNull { it.id == row.profileId }?.name ?: "电脑原配置"
-                        var menuOpen by remember { mutableStateOf(false) }
+                        var actionsOpen by remember { mutableStateOf(false) }
+                        var projectsOpen by remember { mutableStateOf(false) }
                         Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(10.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            TextButton(onClick = { onSelect(row) }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(0.dp)) {
-                                Text(row.displayTitle, modifier = Modifier.fillMaxWidth(), maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(onClick = { onSelect(row) }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(0.dp)) {
+                                    ClientIcon(row.client, Modifier.size(20.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(row.displayTitle, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+                                }
+                                Box {
+                                    IconButton(onClick = { actionsOpen = true }) { Icon(Icons.Outlined.MoreVert, "对话操作") }
+                                    DropdownMenu(expanded = actionsOpen, onDismissRequest = { actionsOpen = false }) {
+                                        DropdownMenuItem(text = { Text("重命名") }, enabled = model.historyMutating.isEmpty(), onClick = {
+                                            actionsOpen = false; renameEntry = row; renameText = row.displayTitle
+                                        })
+                                        if (model.canManageHistoryProjects) DropdownMenuItem(text = { Text("归类") }, enabled = model.historyMutating.isEmpty(), onClick = {
+                                            actionsOpen = false; projectsOpen = true
+                                        })
+                                        if (model.canArchiveHistory) DropdownMenuItem(text = { Text(if (row.archived) "取消归档" else "归档") },
+                                            enabled = model.historyArchiving.isEmpty(), onClick = { actionsOpen = false; model.archiveHistory(row) })
+                                    }
+                                    DropdownMenu(expanded = projectsOpen, onDismissRequest = { projectsOpen = false }) {
+                                        DropdownMenuItem(text = { Text("未分类") }, onClick = { projectsOpen = false; model.assignHistoryProject(row, null) })
+                                        model.historyProjects.filterNot { it.archived }.forEach { project ->
+                                            DropdownMenuItem(text = { Text(project.name) }, onClick = { projectsOpen = false; model.assignHistoryProject(row, project.id) })
+                                        }
+                                    }
+                                }
                             }
                             if (row.preview.isNotBlank() && row.preview != row.displayTitle) Text(row.preview, maxLines = 3, overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text("${clientLabel(row.client)} · ${row.model.ifBlank { "模型未知" }} · $profile",
+                            Text("${row.model.ifBlank { "模型未知" }} · $profile",
                                 style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(row.workspace, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             if (row.projectPath.isNotBlank()) Text("项目：${row.projectPath}", style = MaterialTheme.typography.labelSmall)
                             Text(java.text.DateFormat.getDateTimeInstance().format(java.util.Date(row.updatedAt * 1000)), style = MaterialTheme.typography.labelSmall)
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                TextButton(onClick = { renameEntry = row; renameText = row.displayTitle }, enabled = model.historyMutating.isEmpty()) { Text("重命名") }
-                                if (model.canManageHistoryProjects) Box {
-                                    TextButton(onClick = { menuOpen = true }, enabled = model.historyMutating.isEmpty()) { Text("归类") }
-                                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                                        DropdownMenuItem(text = { Text("未分类") }, onClick = { menuOpen = false; model.assignHistoryProject(row, null) })
-                                        model.historyProjects.filterNot { it.archived }.forEach { project ->
-                                            DropdownMenuItem(text = { Text(project.name) }, onClick = { menuOpen = false; model.assignHistoryProject(row, project.id) })
-                                        }
-                                    }
-                                }
-                                Spacer(Modifier.weight(1f))
-                                if(model.canArchiveHistory) TextButton(onClick = { model.archiveHistory(row) }, enabled = model.historyArchiving.isEmpty()) { Text(if(row.archived) "取消归档" else "归档") }
-                            }
+
                         }
                     }
                 }
@@ -982,16 +992,16 @@ private fun usageCompact(value: UsageSummary): String = if (value.inputTokens ==
             }
         }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            if(session.client in agentClients) TextButton(onClick = { model.selectedSession = session.id; reasoningOpen = true }, enabled = session.canWrite && session.exitCode == null) { Text("思考强度", fontSize = 11.sp) }
-            TextButton(onClick = { copyRequest++ }, contentPadding = PaddingValues(horizontal = 7.dp)) { Text("复制文本", fontSize = 11.sp) }
-            TextButton(onClick = { pasteRequest++ }, enabled = session.canWrite, contentPadding = PaddingValues(horizontal = 7.dp)) { Text("粘贴", fontSize = 11.sp) }
+            if (session.client in agentClients) ActionIcon(R.drawable.ic_tune, "思考强度", session.canWrite && session.exitCode == null) { model.selectedSession = session.id; reasoningOpen = true }
+            ActionIcon(R.drawable.ic_copy, "复制文本") { copyRequest++ }
+            ActionIcon(R.drawable.ic_paste, "粘贴", session.canWrite) { pasteRequest++ }
+            ActionIcon(R.drawable.ic_keyboard, "键盘", session.canWrite) { keyboardRequest++ }
             listOf("回车" to "\r", "↑" to "\u001b[A", "↓" to "\u001b[B", "←" to "\u001b[D", "→" to "\u001b[C", "Esc" to "\u001b", "Tab" to "\t", "Ctrl+C" to "\u0003").forEach { (title, value) ->
                 TextButton(onClick = { model.send(session.id, value) }, enabled = session.canWrite, contentPadding = PaddingValues(horizontal = 7.dp), modifier = Modifier.height(38.dp).widthIn(min = 40.dp)) { Text(title, fontSize = 11.sp) }
             }
             TextButton(onClick = { scrollRequest-- }, contentPadding = PaddingValues(horizontal = 7.dp), modifier = Modifier.height(38.dp).widthIn(min = 40.dp)) { Text("上翻", fontSize = 11.sp) }
             TextButton(onClick = { scrollRequest++ }, contentPadding = PaddingValues(horizontal = 7.dp), modifier = Modifier.height(38.dp).widthIn(min = 40.dp)) { Text("下翻", fontSize = 11.sp) }
             TextButton(onClick = { bottomRequest++ }, contentPadding = PaddingValues(horizontal = 7.dp), modifier = Modifier.height(38.dp).widthIn(min = 48.dp)) { Text("底部", fontSize = 11.sp) }
-            TextButton(onClick = { keyboardRequest++ }, enabled = session.canWrite, contentPadding = PaddingValues(2.dp), modifier = Modifier.widthIn(min = 40.dp)) { Text("键盘", fontSize = 11.sp) }
             Spacer(Modifier.width(8.dp))
             TextButton(onClick = { fontDelta++ }, contentPadding = PaddingValues(3.dp), modifier = Modifier.width(30.dp)) { Text("A+") }
             TextButton(onClick = { fontDelta-- }, contentPadding = PaddingValues(3.dp), modifier = Modifier.width(30.dp)) { Text("A−") }

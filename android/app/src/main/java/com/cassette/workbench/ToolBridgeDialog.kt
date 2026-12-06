@@ -46,7 +46,7 @@ fun ToolBridgeDialog(model: WorkbenchModel) {
     AlertDialog(onDismissRequest = { if (!model.toolsBusy) model.showTools = false }, title = { Text("工具与插件") }, text = {
         Column(Modifier.heightIn(max = 540.dp).verticalScroll(rememberScrollState())) {
             Text("只写工作台私有配置，不改外部客户端。工具运行在所选环境中，程序路径和依赖也必须在该环境可用。")
-            Row { agentClients.keys.forEach { value -> TextButton(onClick = { client = value }, enabled = !model.toolsBusy) { Text((if (client == value) "● " else "○ ") + clientLabel(value)) } } }
+            ClientSelector(client, agentClients.keys, enabled = !model.toolsBusy) { client = it }
             Row { listOf("debian" to "Debian", "vm" to "Linux VM").forEach { (value, label) -> TextButton(onClick = { environment = value }, enabled = !model.toolsBusy) { Text((if (environment == value) "● " else "○ ") + label) } } }
             OutlinedTextField(value = config, onValueChange = { config = it; confirmed = false }, label = { Text("MCP 服务 JSON") }, minLines = 5, maxLines = 10, enabled = !model.toolsBusy)
             Text("支持 mcpServers / mcp_servers；command/args 启动该环境程序，url 连接 HTTP 服务。保存不执行程序，之后启动会话才加载。")

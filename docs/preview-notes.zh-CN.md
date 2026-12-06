@@ -1,5 +1,3 @@
-## Android · Antigravity 本地运行与电脑接续
+## Android 工作区与终端排版
 
-在运行环境勾选 Antigravity 可安装或检查官方 CLI，支持 Debian 与完整 Linux VM。在原有客户端菜单切换 Claude、Codex 和 Antigravity，使用手机的调用配置、项目、工具和历史。连接新版 macOS 工作台后，可使用电脑的 AGY 新建、恢复、分支或接续正在运行的会话，平板无需安装 AGY。
-
-电脑接续按桌面端报告的客户端显示。Windows 工作台目前提供 Codex 和 Claude，旧版 macOS 工作台需更新才能从平板选择 Antigravity。
+本地和 SSH 工作区使用与 Mac 相同的 Codex、Claude、Antigravity 图标，点图标即可切换客户端。历史列表用图标标识对话来源，也可按客户端名称搜索。顶部为连接状态留出空间，终端将复制、粘贴、键盘排在一起；长按操作图标可查看名称。

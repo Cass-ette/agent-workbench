@@ -21,6 +21,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -42,6 +43,7 @@ internal fun TerminalSessionTabs(
     var dragOffset by remember { mutableFloatStateOf(0f) }
     var dragOrigin by remember { mutableFloatStateOf(0f) }
     val haptics = LocalHapticFeedback.current
+    val tabWidth = ((LocalConfiguration.current.screenWidthDp.dp - 8.dp) / 2).coerceIn(120.dp, 240.dp)
 
     LaunchedEffect(sessions.map { it.id }) {
         centers.keys.retainAll(sessions.mapTo(mutableSetOf()) { it.id })
@@ -80,12 +82,12 @@ internal fun TerminalSessionTabs(
                         )
                     }) {
                     Tab(selected = selectedId == session.id, onClick = { onSelect(session.id) },
-                        modifier = Modifier.width(240.dp).graphicsLayer {
+                        modifier = Modifier.width(tabWidth).graphicsLayer {
                             if (draggingId == session.id) { translationX = dragOffset; alpha = 0.72f }
                         }) {
                         // A fixed row width keeps weighted text visible during
                         // TabRow's intrinsic measurement as well as its layout.
-                        Row(Modifier.width(216.dp).height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Row(Modifier.width(tabWidth - 24.dp).height(48.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(session.title, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                             IconButton(onClick = { onClose(session) }, modifier = Modifier.size(40.dp)) {
                                 Icon(Icons.Outlined.Close, contentDescription = "关闭 ${session.title}")

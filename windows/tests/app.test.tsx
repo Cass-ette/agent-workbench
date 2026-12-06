@@ -73,7 +73,7 @@ describe("工作会话配置", () => {
     await openApp();
     fireEvent.click(screen.getByRole("button", { name: "新建会话" }));
     await screen.findByRole("tab");
-    expect(terminalOptions.at(-1)?.minimumContrastRatio).toBe(4.5);
+    await waitFor(() => expect(terminalOptions.at(-1)?.minimumContrastRatio).toBe(4.5));
     const disposed = terminalDispose.mock.calls.length;
     fireEvent.change(screen.getByRole("combobox", { name: "外观" }), { target: { value: "dark" } });
     expect(document.documentElement.dataset.theme).toBe("dark");

@@ -1,50 +1,50 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.13 测试版（Pre-release）\n\n## Android · Antigravity 本地运行与电脑接续\n\n在运行环境勾选 Antigravity 可安装或检查官方 CLI，支持 Debian 与完整 Linux VM。在原有客户端菜单切换 Claude、Codex 和 Antigravity，使用手机的调用配置、项目、工具和历史。连接新版 macOS 工作台后，可使用电脑的 AGY 新建、恢复、分支或接续正在运行的会话，平板无需安装 AGY。\n\n电脑接续按桌面端报告的客户端显示。Windows 工作台目前提供 Codex 和 Claude，旧版 macOS 工作台需更新才能从平板选择 Antigravity。\n\n\n源码提交：3939aaaebe89b7f7f5d2fa83fe017a1133d8cebc",
+  "notes": "1.2.0-beta.16 测试版（Pre-release）\n\n## Android 工作区与终端排版\n\n本地和 SSH 工作区使用与 Mac 相同的 Codex、Claude、Antigravity 图标，点图标即可切换客户端。历史列表用图标标识对话来源，也可按客户端名称搜索。顶部为连接状态留出空间，终端将复制、粘贴、键盘排在一起；长按操作图标可查看名称。\n\n\n源码提交：cae8514ae869f3750d7d5a3d36c6bc7404bb0f15",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47635278774-1/Agent-Workbench-macos-universal-1.2.0-beta.13.zip",
-      "size": 6877827,
-      "sha256": "253c8c9a9eeba37dc8573764b9c775591f7751b9e33de9332fe593967716b12d",
-      "release_version": "1.2.0-beta.13"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47645242220-1/Agent-Workbench-macos-universal-1.2.0-beta.16.zip",
+      "size": 6878021,
+      "sha256": "3369f4c399e4848c3b4ffdf8ce32b178f2d4b4f0ffc3f84b018ae1a20446c0fb",
+      "release_version": "1.2.0-beta.16"
     },
     {
       "platform": "windows",
       "arch": "x64",
       "channel": "preview",
-      "version": "0.1.74",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47635278774-1/Agent-Workbench-windows-x64-1.2.0-beta.13-setup.exe",
-      "size": 2908377,
-      "sha256": "313fd76da64095359404f0d891f6593309a4c3f0cdd19840007185d8fdc4ae29",
-      "release_version": "1.2.0-beta.13"
+      "version": "0.1.77",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47645242220-1/Agent-Workbench-windows-x64-1.2.0-beta.16-setup.exe",
+      "size": 2909134,
+      "sha256": "cc02d17e60bccc8b961c31537c247cf6e361ca6f30a4a16075847822b97a6c51",
+      "release_version": "1.2.0-beta.16"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.121",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47635278774-1/Agent-Workbench-android-universal-1.2.0-beta.13.apk",
-      "size": 9421401,
-      "sha256": "379939793d832b82b2a0a9170d726a255e17adfc2b47989ff711521b455102a9",
-      "build": 123,
+      "version": "0.1.124",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47645242220-1/Agent-Workbench-android-universal-1.2.0-beta.16.apk",
+      "size": 9448558,
+      "sha256": "30a2988fc74e6ed52e44258ec058d4351df3317eb9f1f8502572f746fe1988f1",
+      "build": 126,
       "signing": "development",
-      "release_version": "1.2.0-beta.13"
+      "release_version": "1.2.0-beta.16"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.121",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47635278774-1/Agent-Workbench-android-universal-1.2.0-beta.13.apk",
-      "size": 9421401,
-      "sha256": "379939793d832b82b2a0a9170d726a255e17adfc2b47989ff711521b455102a9",
-      "build": 123,
+      "version": "0.1.124",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47645242220-1/Agent-Workbench-android-universal-1.2.0-beta.16.apk",
+      "size": 9448558,
+      "sha256": "30a2988fc74e6ed52e44258ec058d4351df3317eb9f1f8502572f746fe1988f1",
+      "build": 126,
       "signing": "release",
-      "release_version": "1.2.0-beta.13"
+      "release_version": "1.2.0-beta.16"
     }
   ]
 }

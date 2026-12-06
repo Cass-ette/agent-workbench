@@ -1,37 +1,50 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.11 测试版（Pre-release）\n\n## macOS · Antigravity 的 Gemini 模型选择\n\n修复了 Gemini 兼容网关返回带 `models/` 前缀的模型名时，agy 无法识别所选模型的问题。新建和恢复对话都会传入 CLI 可识别的模型 ID。已有对话仍可通过原配置原地续接。\n\n\n源码提交：fa558f037d4223614091d8888e7a218cce86ab8e",
+  "notes": "1.2.0-beta.12 测试版（Pre-release）\n\n## macOS · Antigravity 的 Gemini 模型选择\n\n修复了 Gemini 兼容网关返回带 `models/` 前缀的模型名时，agy 无法识别所选模型的问题。新建和恢复对话都会传入 CLI 可识别的模型 ID。已有对话仍可通过原配置原地续接。\n\n\n源码提交：7907b67618960523ba1f0880b8576069cebaf715",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46671674149-1/Agent-Workbench-macos-universal-1.2.0-beta.11.zip",
-      "size": 6870861,
-      "sha256": "b8fe12e9f2f4454b8f66fb0976d42967cde705e66115b1c89f099685200fc827",
-      "release_version": "1.2.0-beta.11"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47630475997-1/Agent-Workbench-macos-universal-1.2.0-beta.12.zip",
+      "size": 6870957,
+      "sha256": "de52385c6716dc626b0d65633db7b79d35f8317fb3d1a67f63005e3f60c54c07",
+      "release_version": "1.2.0-beta.12"
     },
     {
       "platform": "windows",
       "arch": "x64",
       "channel": "preview",
-      "version": "0.1.62",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46246192306-1/Agent-Workbench-windows-x64-1.2.0-beta.1-setup.exe",
-      "size": 2907609,
-      "sha256": "6fae8c45d44f61b0e3e3034d037e0009cb84196a78e571259abee97f7d7acdeb",
-      "release_version": "1.2.0-beta.1"
+      "version": "0.1.73",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47630475997-1/Agent-Workbench-windows-x64-1.2.0-beta.12-setup.exe",
+      "size": 2907887,
+      "sha256": "80d0a10402d6c29c043c443c10d13970bd9ae17ba4eb95f9cadc3fc841910ffe",
+      "release_version": "1.2.0-beta.12"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.106",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-46239083756-1/Agent-Workbench-android-universal-0.1.106.apk",
-      "size": 9399261,
-      "sha256": "be96285eb23f2f7833d84b6183ba7c5a99aad04363a8e9bd4dcdbc1c30dcf70d",
-      "build": 108,
-      "signing": "development"
+      "version": "0.1.120",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47630475997-1/Agent-Workbench-android-universal-1.2.0-beta.12.apk",
+      "size": 9408153,
+      "sha256": "6c958d36c64b8a6d79bd41d31c19e88d161a5ce4e593f653b66207d32a422b79",
+      "build": 122,
+      "signing": "development",
+      "release_version": "1.2.0-beta.12"
+    },
+    {
+      "platform": "android",
+      "arch": "universal",
+      "channel": "preview",
+      "version": "0.1.120",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47630475997-1/Agent-Workbench-android-universal-1.2.0-beta.12.apk",
+      "size": 9408153,
+      "sha256": "6c958d36c64b8a6d79bd41d31c19e88d161a5ce4e593f653b66207d32a422b79",
+      "build": 122,
+      "signing": "release",
+      "release_version": "1.2.0-beta.12"
     }
   ]
 }

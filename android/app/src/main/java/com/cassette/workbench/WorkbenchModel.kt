@@ -9,6 +9,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
@@ -198,7 +199,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     if (result != null && (remoteWorkbench == null || remoteTarget != target.id)) {
-                        remoteProfile = result.profile; remoteWorkspace = result.workspace; remoteClient = result.client; remoteModel = result.model
+                        remoteProfile = result.profile; remoteWorkspace = result.workspace; remoteClient = result.client.takeIf { it in result.clients } ?: result.clients.firstOrNull().orEmpty(); remoteModel = result.model
                         remoteModels = emptyList(); selectedHistory = null
                     }
                     remoteTarget = target.id; remoteWorkbench = result
@@ -447,9 +448,16 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         performRequest(true)
     }
 
-    fun saveAgentPermissions(codex: String, claude: String) {
+    private val agyProtocols = mutableStateMapOf<String, String>()
+    val agyProtocol get() = agyProtocols[options.profileId] ?: store.agyProtocol(options.profileId)
+    fun chooseAgyProtocol(value: String) {
+        store.saveAgyProtocol(options.profileId, value)
+        agyProtocols[options.profileId] = value
+    }
+    var installClients by mutableStateOf(setOf("codex", "claude"))
+    fun saveAgentPermissions(codex: String, claude: String, agy: String = options.agyPermission) {
         require(codex in listOf("restricted", "standard", "full", "dangerous") && claude in listOf("standard", "full", "dangerous"))
-        updateOptions(options.copy(codexPermission = codex, claudePermission = claude, permissionsReviewed = true))
+        updateOptions(options.copy(codexPermission = codex, claudePermission = claude, agyPermission = agy, permissionsReviewed = true))
         showAgentPermissions = false
         notice = "已保存权限设置；之后新建、恢复和分支的本地会话使用此设置"
     }
@@ -1110,6 +1118,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     private fun connectInternal(install: Boolean, onFailed: ((String) -> Unit)? = null, onConnected: (() -> Unit)? = null) {
         if (busy) { onFailed?.invoke("正在执行其他连接操作，请完成后重试工具设置"); return }
         val selectedEnvironment = runtimeEnvironment
+        val clients = installClients.toList()
         connectionGeneration++
         busy = true; error = ""; notice = "正在连接 Termux 本地桥接…"
         worker.execute {
@@ -1118,7 +1127,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
             if (compatible) {
                 try {
                     val data = termux.request("/runtime", if (install) "POST" else "GET",
-                        if (install) JSONObject().put("clients", JSONArray(listOf("codex", "claude"))).put("environment", selectedEnvironment) else null, 5000)
+                        if (install) JSONObject().put("clients", JSONArray(clients)).put("environment", selectedEnvironment) else null, 5000)
                     main.post { applyRuntime(data); bridgeRecovered(); busy = false; notice = "本地桥接已连接"; onConnected?.invoke() }
                 } catch (cause: Exception) { main.post { busy = false; error = safeError(cause); onFailed?.invoke(error) } }
                 return@execute
@@ -1139,7 +1148,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                         }
                         val data = if (ready) runCatching {
                             termux.request("/runtime", if (install) "POST" else "GET",
-                                if (install) JSONObject().put("clients", JSONArray(listOf("codex", "claude"))).put("environment", selectedEnvironment) else null, 5000)
+                                if (install) JSONObject().put("clients", JSONArray(clients)).put("environment", selectedEnvironment) else null, 5000)
                         }.getOrNull() else null
                         main.post {
                             busy = false
@@ -1175,7 +1184,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         val remote = sshTarget.takeUnless { vmShell }
         if (!localExecution && !vmShell && remote == null) { error = "请先选择 SSH 电脑"; return }
         if (localExecution && !shell && (selected == null || snapshot.model.isBlank())) { error = "请先选择调用配置和模型"; return }
-        if (localExecution && !shell && !localAgentSupported) { error = "本地 Codex/Claude 需要 64 位 ARM64 或 x86_64；请通过 SSH 电脑运行"; return }
+        if (localExecution && !shell && !localAgentSupported) { error = "本地 Agent 需要 64 位 ARM64 或 x86_64；请通过 SSH 电脑运行"; return }
         if (vmEnvironment && !vmSupported) { error = "此设备的 Termux 架构暂不支持完整 Linux VM；可使用 Debian 或 SSH"; return }
         if (vmEnvironment && !vmInstalled) { error = "请先在运行环境页安装 / 检查完整 Linux 虚拟机"; return }
         if (localExecution && !shell && !vmEnvironment && snapshot.mode == "resume" && source == null) { error = "请先选择要恢复的对话"; return }
@@ -1194,7 +1203,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 val body = JSONObject().put("client", client)
                     .put("mode", if (remote == null) snapshot.mode else "new").put("workspace", snapshot.workspace)
                     .put("codex_compatibility", snapshot.codexCompatibility)
-                    .put("permission_mode", if (client == "codex") snapshot.codexPermission else snapshot.claudePermission)
+                    .put("permission_mode", when (client) { "agy" -> snapshot.agyPermission; "claude" -> snapshot.claudePermission; else -> snapshot.codexPermission })
                     .put("environment", if (remote == null && !shell) selectedEnvironment else "debian")
                 if (source != null) body.put("history_ref", source.reference).put("history_id", source.id)
                     .put("history_action", if (original == null) "fork" else "original")
@@ -1203,14 +1212,16 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                     .put("host_key", remote.hostKey).put("remember", remote.remember))
                 else if (!shell && selected != null) body.put("profile_id", selected.id).put("model", snapshot.model)
                     .put("gateway", selected.gateway).put("key", store.secret(selected.id))
+                    .put("agy_protocol", store.agyProtocol(selected.id))
                     .put("reasoning_effort", reasoningFor(client, selected.id, snapshot.model))
                 val result = termux.request("/sessions", "POST", body, if (source != null) 15000 else 4000)
                 val title = if (remote != null) "SSH · ${remote.name}" else when (client) {
                     "debian-shell" -> "Debian Shell"
                     "vm-shell" -> "Linux VM Shell"
                     "shell" -> "Termux Shell"
-                    else -> "${if (client == "codex") "Codex" else "Claude"} · ${snapshot.model}" +
+                    else -> "${clientLabel(client)} · ${snapshot.model}" +
                         " · " + when {
+                            client == "agy" -> when (snapshot.agyPermission) { "restricted" -> "终端沙箱"; "dangerous" -> "跳过审批 · 无沙箱"; else -> "原生审批" }
                             client == "claude" -> if (snapshot.claudePermission == "full") "跳过工具确认" else "标准审批"
                             vmEnvironment -> "VM 内完整访问"
                             snapshot.codexCompatibility || snapshot.codexPermission == "full" -> "完整访问 · 按需审批"

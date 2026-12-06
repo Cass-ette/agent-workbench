@@ -12,7 +12,7 @@ object ReasoningEffort {
     fun label(value: String) = if(value == "default") "客户端默认" else value
     fun key(client: String, profile: String, model: String) = listOf(client, profile, model).joinToString("|") { "${it.length}:$it" }
     fun command(client: String, value: String): String? {
-        if(value !in levels || client !in listOf("codex", "claude")) return null
+        if(value !in levels || client !in agentClients) return null
         if(value == "default") return if(client == "codex") "/model" else "/effort"
         return if(client == "codex") "/model --reasoning=$value" else "/effort $value"
     }

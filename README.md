@@ -49,7 +49,11 @@ Android 默认没有 root，因此不定义手机系统级“全局部署”或�
 
 ## macOS
 
-macOS 测试版支持使用本机已安装的 Antigravity CLI（实测 agy 1.5.20）。在任务配置栏点彩色 Google G，选择「工作台配置」，再选调用 Key、模型和项目目录。「选择模型」里可按配置选择 OpenAI Chat Completions 或 Gemini GenerateContent；两种网关都需支持 Bearer Key。模型也可手动填写。侧栏「恢复最近对话」跨目录查找，默认显示所选客户端，也可切到「全部客户端」。右侧会话菜单按当前客户端和目录恢复最近或选定的对话，沿用该对话的原配置。要改用其他 Key 或模型，先选择目标配置，在右侧选「从历史创建分支」，选择同目录下已空闲的原对话，确认后启动。agy 分支复制会话记录并获得独立 ID，两条对话共用项目文件。「系统 CLI」沿用终端里的 agy 配置。Windows 和 Android 的适配进度见 [#47](https://github.com/Cass-ette/agent-workbench/issues/47)。
+macOS 测试版支持使用本机已安装的 Antigravity CLI（实测 agy 1.5.20）。在任务配置栏点彩色 Google G，选择「工作台配置」，再选调用 Key、模型和项目目录。「选择模型」里可按配置选择 OpenAI Chat Completions 或 Gemini GenerateContent；两种网关都需支持 Bearer Key。模型也可手动填写。侧栏「恢复最近对话」跨目录查找，默认显示所选客户端，也可切到「全部客户端」。右侧会话菜单按当前客户端和目录恢复最近或选定的对话，沿用该对话的原配置。要改用其他 Key 或模型，先选择目标配置，在右侧选「从历史创建分支」，选择同目录下已空闲的原对话，确认后启动。agy 分支复制会话记录并获得独立 ID，两条对话共用项目文件。「系统 CLI」沿用终端里的 agy 配置。Android 的两种用法见下文，Windows 适配进度见 [#47](https://github.com/Cass-ette/agent-workbench/issues/47)。
+
+**Android 本地运行**　在「运行环境」选择 Debian 或 Linux VM，勾选需要的客户端后点「安装 / 检查」。Antigravity 按需下载 Google 官方 Linux CLI，按设备架构和运行环境校验安装包。回到工作区，在同一个「客户端」菜单选 Antigravity，选择手机上的调用配置、模型、协议与项目目录。Debian 使用工作台的项目历史恢复和分支；VM 使用当前配置的最近对话或终端内选择。密钥保存在手机。
+
+**Android 接续电脑**　在「执行位置」选择已配对的 SSH 电脑，点「连接电脑工作台」。支持 Antigravity 的 macOS 工作台会在同一客户端菜单提供 Antigravity；使用电脑的「工作台配置」或「系统 CLI」，也可从运行列表接回已有终端。客户端、项目、调用密钥及会话记录均在电脑。平板只需已有的 Termux/SSH 桥接，可跳过本地 Debian、VM 和 AGY 安装。已有配对可继续使用；旧桌面版本请先更新。
 
 macOS SwiftUI terminal-first Agent workbench for Claude Code, Codex CLI and Antigravity CLI. It keeps real coding sessions in independent embedded PTY tabs, while gateway and model settings stay in reusable task profiles. A private CCHP deployment is optional; each saved key profile can point at its own local or HTTPS gateway.
 

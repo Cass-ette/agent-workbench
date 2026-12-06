@@ -61,6 +61,8 @@ AGENT_PACKAGES = {
     "claude": "@anthropic-ai/claude-code@2.1.326",
 }
 
+SUPPORTED_CLIENTS = (*AGENT_PACKAGES, "agy")
+
 AGENT_RUNNER = r'''from urllib.parse import urlsplit
 import json
 import os
@@ -76,7 +78,7 @@ finally:
     path.unlink(missing_ok=True)
 
 client = data["client"]
-if client not in ("codex", "claude"):
+if client not in ("codex", "claude", "agy"):
     raise SystemExit("不支持的客户端")
 workspace = Path(data["workspace"]).resolve()
 try:
@@ -93,6 +95,7 @@ home = Path.home()
 env = {key: value for key, value in os.environ.items()
        if key not in ("WORKBENCH_GATEWAY_KEY", "CCH_API_KEY", "OPENAI_API_KEY",
                       "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+                      "AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_WIRE_PROTOCOL", "AGY_LLM_GATEWAY_MODELS", "AGY_LLM_GATEWAY_API_KEY",
                       "CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTHROPIC_MODEL",
                       "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
                       "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "MAX_THINKING_TOKENS", "CLAUDE_CODE_EFFORT_LEVEL")}
@@ -108,7 +111,38 @@ effort = data.get("reasoning_effort") or ""
 if effort not in ("", "default", "low", "medium", "high", "xhigh", "max"):
     raise SystemExit("思考强度无效")
 if effort == "default": effort = ""
-if client == "codex":
+if client == "agy":
+    sys.path.insert(0, "/usr/local/lib")
+    from agy_client import ensure_default_project, launch_options
+    config = home / ".local/share/agent-workbench/agy" / scope
+    config.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ensure_default_project(config)
+    options, gateway_env = launch_options(gateway, data["agy_protocol"], model, key, data["permission_mode"], effort)
+    for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        env.pop(name, None)
+    env.update(gateway_env, HOME=str(config))
+    args = ["agy", *options]
+    if mode == "continue":
+        args.append("--continue")
+    elif mode == "resume":
+        import sqlite3
+        from uuid import UUID
+        from contextlib import closing
+        index = config / ".gemini/antigravity-cli/conversation_summaries.db"
+        if not index.is_file():
+            raise SystemExit("此配置在当前 VM 项目下还没有 Antigravity 对话")
+        with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute("SELECT conversation_id,title FROM conversation_summaries "
+                              "WHERE status LIKE '%_IDLE' AND not_fully_idle=0 ORDER BY last_modified_time DESC").fetchall()
+        if not rows:
+            raise SystemExit("当前 VM 项目没有可恢复的空闲对话")
+        for number, (_, title) in enumerate(rows, 1):
+            print(f"{number}. " + "".join(c for c in (title or "未命名对话") if c.isprintable())[:120])
+        answer = input("输入对话序号，回车取消：").strip()
+        if not answer.isascii() or not answer.isdigit() or not 1 <= int(answer) <= len(rows):
+            raise SystemExit("已取消恢复")
+        args.extend(["--conversation", str(UUID(rows[int(answer) - 1][0]))])
+elif client == "codex":
     config = home / ".local/share/agent-workbench/codex" / scope
     config.mkdir(parents=True, exist_ok=True, mode=0o700)
     config.chmod(0o700)
@@ -413,7 +447,7 @@ class LinuxVM:
 
     def install(self, clients=()):
         self.platform()
-        if not isinstance(clients, (list, tuple)) or any(client not in AGENT_PACKAGES for client in clients):
+        if not isinstance(clients, (list, tuple)) or any(client not in SUPPORTED_CLIENTS for client in clients):
             raise ValueError("Linux VM 客户端选项无效")
         clients = sorted(set(clients))
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -515,11 +549,19 @@ class LinuxVM:
             "set -eu",
             "ip link set lo up; ip link set eth0 up",
             "ip addr show eth0 | grep -q 'inet ' || udhcpc -i eth0 -q",
-            "apk add --no-progress nodejs npm python3 ca-certificates gcompat libstdc++",
-            "node -e 'process.exit(Number(process.versions.node.split(\".\")[0]) >= 22 ? 0 : 1)' || { echo 'Alpine Node.js 版本低于 22' >&2; exit 1; }",
-            "wb_npm_root=$(npm root -g)",
+            "apk add --no-progress python3 ca-certificates gcompat libstdc++",
         ]
+        if any(client != "agy" for client in requested):
+            package_script.extend([
+                "apk add --no-progress nodejs npm",
+                "node -e 'process.exit(Number(process.versions.node.split(\".\")[0]) >= 22 ? 0 : 1)' || { echo 'Alpine Node.js 版本低于 22' >&2; exit 1; }",
+                "wb_npm_root=$(npm root -g)",
+            ])
         for client in requested:
+            if client == "agy":
+                installer = Path(__file__).with_name("install_agy.py").read_text()
+                package_script.append("python3 - musl <<'__WB_AGY__'\n" + installer + "\n__WB_AGY__")
+                continue
             package_name, package_version = AGENT_PACKAGES[client].rsplit("@", 1)
             package_json = "$wb_npm_root/" + package_name + "/package.json"
             version_check = (
@@ -550,8 +592,8 @@ class LinuxVM:
 
     def run_agent(self, payload):
         client = payload.get("client")
-        if client not in AGENT_PACKAGES:
-            raise ValueError("请选择 Codex 或 Claude")
+        if client not in SUPPORTED_CLIENTS:
+            raise ValueError("请选择本地 Agent 客户端")
         if not self.status()["installed"]:
             raise ValueError("请先在运行环境页安装完整 Linux 虚拟机")
         home_projects = (self.home / "projects").resolve()
@@ -575,7 +617,13 @@ class LinuxVM:
             raise ValueError("VM Agent 启动参数无效")
         scope = hashlib.sha256(json.dumps([payload.get("profile_id"), gateway,
                                            str(guest_workspace)], ensure_ascii=False).encode()).hexdigest()[:24]
-        data = {"client": client, "model": model, "key": key, "gateway": gateway,
+        protocol = payload.get("agy_protocol", "openai")
+        if client == "agy":
+            from agy_history import scope_id
+            from agy_client import gateway_base
+            scope = scope_id(payload.get("profile_id"), gateway_base(gateway, protocol), protocol, model,
+                             guest_workspace, hashlib.sha256(key.encode()).hexdigest())[:24]
+        data = {"client": client, "agy_protocol": protocol, "model": model, "key": key, "gateway": gateway,
                 "workspace": str(guest_workspace), "scope": scope, "mode": mode,
                 "codex_compatibility": payload.get("codex_compatibility") is True,
                 "permission_mode": payload.get("permission_mode", "standard"), "reasoning_effort": effort}
@@ -610,13 +658,15 @@ class LinuxVM:
         import tool_bridge
         module = Path(tool_bridge.__file__).read_bytes()
         script = "umask 077; mkdir -p /usr/local/lib /usr/local/bin\n"
-        for path, content in (("/usr/local/lib/wb_tool_bridge.py", module),
+        import agy_client
+        for path, content in (("/usr/local/lib/agy_client.py", Path(agy_client.__file__).read_bytes()),
+                              ("/usr/local/lib/wb_tool_bridge.py", module),
                               ("/usr/local/bin/wb-agent-runner.py", AGENT_RUNNER.encode())):
             script += "printf '%s' " + shlex.quote(base64.b64encode(content).decode()) + " | base64 -d > " + path + "\n"
         self.ssh(script, stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=True)
 
     def manage_tools(self, action, client, payload):
-        if client not in AGENT_PACKAGES or action not in ("get", "save", "import"):
+        if client not in SUPPORTED_CLIENTS or action not in ("get", "save", "import"):
             raise ValueError("工具操作参数无效")
         if not self.status()["installed"]:
             raise ValueError("请先安装完整 Linux 虚拟机")
@@ -626,7 +676,7 @@ class LinuxVM:
         code = "import sys,json; from pathlib import Path; sys.path.insert(0,'/usr/local/lib'); import wb_tool_bridge as t; "
         code += "p=json.load(sys.stdin); r=Path.home()/'.local/share/agent-workbench/tools'/" + repr(client) + "; "
         expression = {"get": "t.public_settings(r)", "save": "t.save_settings(r,p," + repr(client) + ")",
-                      "import": "t.import_directory(r,p['path'],p['kind'])"}[action]
+                      "import": "t.import_directory(r,p['path'],p['kind']," + repr(client) + ")"}[action]
         code += "print(json.dumps(" + expression + ",ensure_ascii=False))"
         result = self.ssh("python3 -c " + shlex.quote(code), input=json.dumps(payload).encode(), capture_output=True, timeout=60)
         if result.returncode:
@@ -688,7 +738,7 @@ def main():
     parser = argparse.ArgumentParser()
     actions = parser.add_subparsers(dest="action", required=True)
     install = actions.add_parser("install")
-    install.add_argument("--clients", nargs="*", choices=sorted(AGENT_PACKAGES), default=[])
+    install.add_argument("--clients", nargs="*", choices=sorted(SUPPORTED_CLIENTS), default=[])
     for action in ("start", "stop", "status", "shell"):
         actions.add_parser(action)
     docker = actions.add_parser("docker")

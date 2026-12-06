@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 source = Path(__file__).resolve().parents[1] / "app/src/main/assets/workbench_runtime.py"
 sys.path.insert(0, str(source.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend"))
 spec = importlib.util.spec_from_file_location("runtime", source)
 R = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(R)

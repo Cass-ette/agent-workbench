@@ -13,6 +13,9 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+val agentClients = linkedMapOf("codex" to "Codex", "claude" to "Claude", "agy" to "Antigravity")
+fun clientLabel(id: String) = agentClients[id] ?: id
+
 data class KeyProfile(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -35,6 +38,7 @@ data class TaskOptions(
     val codexPermission: String = "restricted",
     val claudePermission: String = "standard",
     val permissionsReviewed: Boolean = false,
+    val agyPermission: String = "standard",
 )
 
 class ProfileStore(context: Context) {
@@ -104,7 +108,8 @@ class ProfileStore(context: Context) {
             data.optBoolean("codex_compatibility", false),
             data.optString("codex_permission", "restricted").takeIf { it in listOf("restricted", "standard", "full", "dangerous") } ?: "restricted",
             data.optString("claude_permission", "standard").takeIf { it in listOf("standard", "full", "dangerous") } ?: "standard",
-            data.optBoolean("permissions_reviewed", false))
+            data.optBoolean("permissions_reviewed", false),
+            data.optString("agy_permission", "standard").takeIf { it in listOf("standard", "restricted", "dangerous") } ?: "standard")
     }
 
     fun saveOptions(options: TaskOptions) {
@@ -112,7 +117,7 @@ class ProfileStore(context: Context) {
             .put("model", options.model).put("workspace", options.workspace).put("mode", options.mode)
             .put("execution", options.executionId).put("codex_compatibility", options.codexCompatibility)
             .put("codex_permission", options.codexPermission).put("claude_permission", options.claudePermission)
-            .put("permissions_reviewed", options.permissionsReviewed).toString()).apply()
+            .put("agy_permission", options.agyPermission).put("permissions_reviewed", options.permissionsReviewed).toString()).apply()
     }
 
     fun sshTargets(): List<SshTarget> = try {
@@ -134,6 +139,11 @@ class ProfileStore(context: Context) {
     fun removeSecret(id: String) { secrets.edit().remove(id).apply() }
     fun runtimeEnvironment() = prefs.getString("runtime_environment", "debian").orEmpty().takeIf { it in listOf("debian", "vm") } ?: "debian"
     fun saveRuntimeEnvironment(value: String) { prefs.edit().putString("runtime_environment", value).apply() }
+    fun agyProtocol(profile: String) = prefs.getString("agy.protocol.$profile", "openai") ?: "openai"
+    fun saveAgyProtocol(profile: String, protocol: String) {
+        require(protocol in listOf("openai", "genai"))
+        prefs.edit().putString("agy.protocol.$profile", protocol).apply()
+    }
     fun bridgePort() = prefs.getInt("bridge_port", 0)
     fun saveBridgePort(port: Int) { prefs.edit().putInt("bridge_port", port).apply() }
     fun bootstrapOperation() = prefs.getString("bootstrap_operation", "").orEmpty()

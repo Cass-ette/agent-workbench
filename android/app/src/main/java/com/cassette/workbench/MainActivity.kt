@@ -236,18 +236,23 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                         Modifier.fillMaxWidth(), (if (model.localAgentSupported) listOf("debian" to "Debian · 轻量 Agent") else emptyList()) +
                             (if (model.vmSupported) listOf("vm" to "Linux VM · Docker / 系统任务") else emptyList()),
                         model::selectRuntimeEnvironment)
-                } else Text("本地环境 · Shell（无适配的 Codex/Claude CLI）；可配置 SSH 电脑运行 Agent。", style = MaterialTheme.typography.bodySmall)
-                if (!model.localAgentSupported) Text("Termux 架构 ${model.deviceArchitecture} 没有可用的本地 Codex/Claude CLI；工作台仍可运行 Shell，并通过 SSH 连接电脑执行 Agent。",
+                } else Text("本地环境 · Shell（无适配的 Agent CLI）；可配置 SSH 电脑运行 Agent。", style = MaterialTheme.typography.bodySmall)
+                if (!model.localAgentSupported) Text("Termux 架构 ${model.deviceArchitecture} 没有可用的本地 Agent CLI；工作台仍可运行 Shell，并通过 SSH 连接电脑执行 Agent。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ChoiceField("调用配置", model.profile?.name ?: "添加调用配置", Modifier.weight(1f), model.profiles.map { it.id to it.name }, model::chooseProfile) { changePage(1) }
-                    ChoiceField("客户端", if (model.options.client == "codex") "Codex" else "Claude", Modifier.weight(0.7f), listOf("codex" to "Codex", "claude" to "Claude"), { model.updateOptions(model.options.copy(client = it)) })
+                    ChoiceField("客户端", clientLabel(model.options.client), Modifier.weight(0.7f), agentClients.toList(), { model.updateOptions(model.options.copy(client = it)) })
                 }
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(onClick = { if (model.profile == null) changePage(1) else selectModel = true }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp)) {
                     Text(model.options.model.ifBlank { "选择模型或手动填写 ID" }, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                     Text("⌄")
+                }
+                if (model.options.client == "agy" && model.profile != null) {
+                    val protocols = listOf("openai" to "OpenAI Chat Completions", "genai" to "Gemini GenerateContent")
+                    ChoiceField("网关协议", protocols.first { it.first == model.agyProtocol }.second,
+                        Modifier.fillMaxWidth(), protocols, model::chooseAgyProtocol)
                 }
                 OutlinedTextField(value = model.options.workspace, onValueChange = { model.updateOptions(model.options.copy(workspace = it)) }, label = { Text("手机项目目录") }, singleLine = true,
                     modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) model.terminalFocusChanged("", true) })
@@ -293,7 +298,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
             Column(Modifier.weight(1f).fillMaxWidth().padding(28.dp), verticalArrangement = Arrangement.Center) {
                 Text("把工作留在终端里", fontSize = 25.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(12.dp))
-                Text(if (model.localExecution) "先连接 Termux，即可在这里打开手机本地 Shell。配置网关和模型后，再启动 Claude 或 Codex。" else "连接电脑工作台后可接续运行中的会话，或用电脑的配置新建、恢复对话。电脑须启用手机接续并保持运行。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(if (model.localExecution) "先连接 Termux，即可在这里打开手机本地 Shell。配置网关和模型后，再启动所选 Agent。" else "连接电脑工作台后可接续运行中的会话，或用电脑的配置新建、恢复对话。电脑须启用手机接续并保持运行。", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(22.dp))
                 if (model.localExecution) {
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -584,7 +589,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                             }
                             if (row.preview.isNotBlank() && row.preview != row.displayTitle) Text(row.preview, maxLines = 3, overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text("${if (row.client == "codex") "Codex" else "Claude"} · ${row.model.ifBlank { "模型未知" }} · $profile",
+                            Text("${clientLabel(row.client)} · ${row.model.ifBlank { "模型未知" }} · $profile",
                                 style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(row.workspace, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             if (row.projectPath.isNotBlank()) Text("项目：${row.projectPath}", style = MaterialTheme.typography.labelSmall)
@@ -739,7 +744,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
             Text("127.0.0.1 指这部手机。电脑上的本机网关需要另外提供可访问地址或安全隧道。", style = MaterialTheme.typography.labelSmall)
             Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(validate, { validate = it }); Text("保存时读取模型列表", style = MaterialTheme.typography.bodySmall) }
             Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(allowInsecureLan, { allowInsecureLan = it }); Text("允许可信局域网 HTTP（Key 会在局域网明文传输）", style = MaterialTheme.typography.bodySmall) }
-            Text("可填写 /proxy/v1 等 API 前缀。Claude 需 Messages 接口，Codex 需 Responses 接口；仅支持 Chat Completions 的网关不能直接供 Codex 使用。读取列表只发送 GET，不调用模型。", style = MaterialTheme.typography.labelSmall)
+            Text("可填写 /proxy/v1 等 API 前缀。Antigravity 支持 Chat Completions 或 Gemini GenerateContent，Claude 需 Messages 接口，Codex 需 Responses 接口；仅支持 Chat Completions 的网关不能直接供 Codex 使用。读取列表只发送 GET，不调用模型。", style = MaterialTheme.typography.labelSmall)
             if (model.error.isNotBlank()) Text(model.error, color = MaterialTheme.colorScheme.error)
         }
     }, confirmButton = { TextButton(onClick = {
@@ -769,7 +774,7 @@ termux-reload-settings
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Text("手机本地运行", style = MaterialTheme.typography.headlineSmall)
-        Text("可分别保留 Debian 与完整 Linux VM，并在工作区为新 Agent 选择执行位置。Debian 开销较低；VM 可运行 Codex、Claude、Docker 和 Linux 系统任务。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("可分别保留 Debian 与完整 Linux VM，并在工作区为新 Agent 选择执行位置。Debian 开销较低；VM 可运行所选 Agent、Docker 和 Linux 系统任务。", color = MaterialTheme.colorScheme.onSurfaceVariant)
         OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("1 · 安装并打开 Termux", fontWeight = FontWeight.SemiBold)
             Text(if (version == null) "尚未检测到 Termux" else "已安装：$version", style = MaterialTheme.typography.bodyMedium)
@@ -794,8 +799,8 @@ termux-reload-settings
                 RadioButton(selected = model.runtimeEnvironment == "debian", onClick = { model.selectRuntimeEnvironment("debian") })
                 Column(Modifier.weight(1f).clickable { model.selectRuntimeEnvironment("debian") }.padding(top = 10.dp)) {
                     Text("Debian 轻量环境 · ${if (model.debianInstalled) "已安装" else "可选安装"}", fontWeight = FontWeight.Medium)
-                    Text(if (model.localAgentSupported) "用于 Codex、Claude、Git、编译和普通测试。共享 Android 内核，开销较低；不能在其中启动 Docker，也不具备系统级 root 权限。"
-                        else "Termux 架构 ${model.deviceArchitecture} 没有匹配的官方本地 Codex/Claude CLI；仍可打开 Shell，或通过 SSH 电脑运行 Agent。",
+                    Text(if (model.localAgentSupported) "用于所选 Agent、Git、编译和普通测试。共享 Android 内核，开销较低；不能在其中启动 Docker，也不具备系统级 root 权限。"
+                        else "Termux 架构 ${model.deviceArchitecture} 没有匹配的官方本地 Agent CLI；仍可打开 Shell，或通过 SSH 电脑运行 Agent。",
                         style = MaterialTheme.typography.bodySmall)
                 }
             }
@@ -804,17 +809,27 @@ termux-reload-settings
                 RadioButton(selected = model.runtimeEnvironment == "vm", onClick = { model.selectRuntimeEnvironment("vm") }, enabled = model.vmSupported)
                 Column(Modifier.weight(1f).then(if (model.vmSupported) Modifier.clickable { model.selectRuntimeEnvironment("vm") } else Modifier).padding(top = 10.dp)) {
                     Text("完整 Linux 虚拟机 · ${if (model.vmInstalled) "已安装" else "可选安装"}", fontWeight = FontWeight.Medium)
-                    Text("Alpine + Docker + Codex + Claude，独立 Linux 内核与虚拟机内 root。VM 中 Codex 可在虚拟机内安装依赖、管理 Docker 和系统文件；这不会获得 Android root。适合容器、数据库和系统测试；可用时启用 KVM，否则软件模拟较慢。运行时分配 1.5 GB 内存，12 GB 磁盘按实际写入占用。", style = MaterialTheme.typography.bodySmall)
+                    Text("Alpine + Docker，可选装 Agent，独立 Linux 内核与虚拟机内 root。VM 中 Codex 可在虚拟机内安装依赖、管理 Docker 和系统文件；这不会获得 Android root。适合容器、数据库和系统测试；可用时启用 KVM，否则软件模拟较慢。运行时分配 1.5 GB 内存，12 GB 磁盘按实际写入占用。", style = MaterialTheme.typography.bodySmall)
                     Text(if (model.vmSupported) "支持 64 位 ARM64 与 x86_64。安装和拉取容器镜像需联网，已下载的镜像可离线运行。虚拟机按需启动。"
                         else "当前 Termux ABI (${model.vmArchitecture}) 不支持完整 Linux VM。可继续使用 Termux Shell，或通过 SSH 连接电脑运行完整环境。",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            Text("要安装或检查的客户端", style = MaterialTheme.typography.titleSmall)
+            Column {
+                agentClients.forEach { (id, label) ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = id in model.installClients, enabled = !model.runtimeInstalling && !model.busy,
+                            onCheckedChange = { checked -> model.installClients = if (checked) model.installClients + id else model.installClients - id })
+                        Text(label)
+                    }
                 }
             }
             Text(if (model.termux.permitted()) "Termux 执行权限已授予" else "需要授予工作台 Termux 执行权限", style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = requestPermission, enabled = version != null && !model.termux.permitted()) { Text("授权") }
                 Button(onClick = model::installRuntime, enabled = version != null && model.termux.permitted() && !model.busy && !model.runtimeInstalling &&
-                    (if (model.runtimeEnvironment == "vm") model.vmSupported else model.localAgentSupported)) {
+                    (if (model.runtimeEnvironment == "vm") model.vmSupported else model.localAgentSupported && model.installClients.isNotEmpty())) {
                     Text(if (model.busy || model.runtimeInstalling) "准备中…" else if (model.runtimeEnvironment == "vm") "安装 / 检查 Linux VM" else "安装 / 检查 Debian")
                 }
             }
@@ -826,12 +841,12 @@ termux-reload-settings
                 if (showLog) Text(model.runtimeLog.takeLast(7000), fontFamily = FontFamily.Monospace, fontSize = 11.sp,
                     modifier = Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()))
             }
-            Text("仅处理所选环境，不删除另一套环境或现有项目，不调用模型。VM 安装可补齐 Codex、Claude；工作区可选择 Agent 在 Debian 或 Linux VM 中启动。已有终端保持原环境。", style = MaterialTheme.typography.bodySmall)
+            Text("仅处理所选环境，不删除另一套环境或现有项目，不调用模型。可按需安装 Codex、Claude 和 Antigravity；工作区可选择 Agent 在 Debian 或 Linux VM 中启动。已有终端保持原环境。", style = MaterialTheme.typography.bodySmall)
             TextButton(onClick = model::connect, enabled = !model.busy) { Text("仅连接终端桥接") }
         } }
         if (model.vmInstalled) OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Linux 虚拟机 · ${when (model.vmState) { "running" -> "进程运行中"; "installing" -> "正在安装"; else -> "已停止" }}", fontWeight = FontWeight.SemiBold)
-            Text(if (model.vmSupported) "Linux VM 可运行 Codex、Claude、Docker 和完整系统任务；${if (model.vmAcceleration == "kvm") "KVM 硬件加速可用" else "当前使用 QEMU 软件模拟"}。停止虚拟机会结束其中的 Agent、终端与容器进程，请先保存。"
+            Text(if (model.vmSupported) "Linux VM 可运行所选 Agent、Docker 和完整系统任务；${if (model.vmAcceleration == "kvm") "KVM 硬件加速可用" else "当前使用 QEMU 软件模拟"}。停止虚拟机会结束其中的 Agent、终端与容器进程，请先保存。"
                 else "此 VM 磁盘与当前 Termux 架构不匹配；可继续保留，停止操作仍可用。", style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (model.vmSupported) Button(onClick = { model.launch(shell = true, shellKind = "vm") { changeToWorkspace() } }, enabled = model.connected && !model.busy && !model.vmBusy && !model.runtimeInstalling) { Text("打开 Linux VM Shell") }
@@ -967,7 +982,7 @@ private fun usageCompact(value: UsageSummary): String = if (value.inputTokens ==
             }
         }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            if(session.client in listOf("codex", "claude")) TextButton(onClick = { model.selectedSession = session.id; reasoningOpen = true }, enabled = session.canWrite && session.exitCode == null) { Text("思考强度", fontSize = 11.sp) }
+            if(session.client in agentClients) TextButton(onClick = { model.selectedSession = session.id; reasoningOpen = true }, enabled = session.canWrite && session.exitCode == null) { Text("思考强度", fontSize = 11.sp) }
             TextButton(onClick = { copyRequest++ }, contentPadding = PaddingValues(horizontal = 7.dp)) { Text("复制文本", fontSize = 11.sp) }
             TextButton(onClick = { pasteRequest++ }, enabled = session.canWrite, contentPadding = PaddingValues(horizontal = 7.dp)) { Text("粘贴", fontSize = 11.sp) }
             listOf("回车" to "\r", "↑" to "\u001b[A", "↓" to "\u001b[B", "←" to "\u001b[D", "→" to "\u001b[C", "Esc" to "\u001b", "Tab" to "\t", "Ctrl+C" to "\u0003").forEach { (title, value) ->

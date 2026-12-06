@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.dp
 fun AgentPermissionsDialog(model: WorkbenchModel) {
     var codex by remember { mutableStateOf(if (model.options.permissionsReviewed && model.options.codexPermission != "dangerous") model.options.codexPermission else "standard") }
     var claude by remember { mutableStateOf(if (model.options.claudePermission != "dangerous") model.options.claudePermission else "standard") }
+    var agy by remember { mutableStateOf(model.options.agyPermission.takeUnless { it == "dangerous" } ?: "standard") }
     var dangerous by remember { mutableStateOf(model.options.codexPermission == "dangerous" && model.options.claudePermission == "dangerous") }
     var confirmed by remember { mutableStateOf(false) }
     var helpError by remember { mutableStateOf(false) }
@@ -46,6 +47,10 @@ fun AgentPermissionsDialog(model: WorkbenchModel) {
                     TextButton(enabled = !dangerous, onClick = { claude = value; confirmed = false }) { Text((if (claude == value) "● " else "○ ") + label) }
                 }
                 Text("标准模式按 Claude 自己的规则确认命令、联网与文件操作，不等同于 Codex 的文件沙箱。跳过确认会让工具直接执行，仍受运行环境限制。")
+                Text("Antigravity · Debian / Linux VM", style = MaterialTheme.typography.titleSmall)
+                listOf("standard" to "原生审批", "restricted" to "启用终端沙箱").forEach { (value, label) ->
+                    TextButton(enabled = !dangerous, onClick = { agy = value }) { Text((if (agy == value) "● " else "○ ") + label) }
+                }
                 if (needsConfirmation && !dangerous) {
                     Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
                     Text("我确认启用高权限，理解它可操作运行环境内、当前账号可读写的项目外文件。")
@@ -60,7 +65,7 @@ fun AgentPermissionsDialog(model: WorkbenchModel) {
             }
         },
         confirmButton = { TextButton(enabled = dangerous || !needsConfirmation || confirmed,
-            onClick = { model.saveAgentPermissions(if (dangerous) "dangerous" else codex, if (dangerous) "dangerous" else claude) }) { Text("保存权限设置") } },
+            onClick = { model.saveAgentPermissions(if (dangerous) "dangerous" else codex, if (dangerous) "dangerous" else claude, if (dangerous) "dangerous" else agy) }) { Text("保存权限设置") } },
         dismissButton = { TextButton(onClick = { model.showAgentPermissions = false }) { Text("取消") } },
     )
 }

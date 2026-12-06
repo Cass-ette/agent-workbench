@@ -9,32 +9,16 @@ import sqlite3
 from urllib.parse import unquote, urlsplit
 from uuid import UUID, uuid4
 
+from agy_client import ensure_default_project, publish_new_file
 from session_history import _session_ref, _same_workspace, MAX_SESSION_ROWS
 
 
-def scope_id(profile_id, base, protocol, model, workspace):
-    identity = json.dumps([profile_id, base, protocol, model, str(workspace)])
+def scope_id(profile_id, base, protocol, model, workspace, fingerprint=None):
+    parts = [profile_id, base, protocol, model, str(workspace)]
+    if fingerprint:
+        parts.append(fingerprint)
+    identity = json.dumps(parts)
     return hashlib.sha256(identity.encode()).hexdigest()
-
-
-def ensure_default_project(home):
-    # agy can restore by conversation ID before its new-chat initialization
-    # creates this registry entry. Use the native empty project definition.
-    folder = home / ".gemini/config/projects"
-    path = folder / "default-cli-project.json"
-    if folder.resolve() != home.resolve() / ".gemini/config/projects" or path.is_symlink():
-        raise ValueError("Antigravity 私有项目路径无效。")
-    if path.is_file():
-        return
-    folder.mkdir(parents=True, mode=0o700, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=folder, prefix=".workbench-project-") as staged:
-        staged.write(b'{"id":"default-cli-project","name":"CLI Project","projectResources":{}}\n')
-        staged.flush()
-        try:
-            os.link(staged.name, path)
-        except FileExistsError:
-            if path.is_symlink() or not path.is_file():
-                raise ValueError("Antigravity 默认项目路径无效。") from None
 
 
 def original_settings(home, directory, profiles, models, base_for):
@@ -43,7 +27,7 @@ def original_settings(home, directory, profiles, models, base_for):
         try:
             entry = json.loads(manifest.read_text())
             if scope_id(entry["profile_id"], base_for(entry["gateway"], entry["protocol"]), entry["protocol"],
-                        entry["model"], entry["workspace"]) == home.name:
+                        entry["model"], entry["workspace"], entry.get("key_fingerprint")) == home.name:
                 return entry
         except (ValueError, TypeError, KeyError, OSError):
             ...
@@ -58,7 +42,7 @@ def original_settings(home, directory, profiles, models, base_for):
 
 
 def rows(root, system_home, profiles, models, base_for, workspace=None, warnings=None):
-    homes = [(system_home, True)]
+    homes = [(system_home, True)] if system_home is not None else []
     if root.is_dir() and not root.is_symlink():
         homes.extend((h, False) for h in root.iterdir() if h.is_dir() and not h.is_symlink() and len(h.name) == 64)
     labels = {p["id"]: p["name"] for p in profiles}
@@ -97,6 +81,7 @@ def rows(root, system_home, profiles, models, base_for, workspace=None, warnings
                 continue
             profile_id = settings.get("profile_id", "global" if system else "")
             result.append(dict(id=sid, client="agy", history_ref=_session_ref("agy", path), _path=str(path),
+                               _home=str(home), _key_fingerprint=settings.get("key_fingerprint", ""),
                                title=title, preview=preview, workspace=directory, updated_at=modified or 0,
                                profile_id=profile_id, profile_name="系统 CLI" if system else labels.get(profile_id, ""),
                                gateway=settings.get("gateway", ""), model=settings.get("model", ""),
@@ -134,5 +119,5 @@ def fork_conversation(source, target_home):
         except sqlite3.Error as exc:
             raise ValueError("无法复制 Antigravity 会话数据库，未创建分支。") from exc
         snapshot.chmod(0o600)
-        os.link(snapshot, folder / (fork_id + ".db"))
+        publish_new_file(snapshot, folder / (fork_id + ".db"))
     return fork_id

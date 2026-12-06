@@ -28,8 +28,8 @@ if ! proot-distro login debian -- /bin/true; then
   fi
   proot-distro install debian
 fi
-stage '准备 Debian 工具、Node.js 和 Agent'
-proot-distro login debian -- /bin/bash -s -- "$@" <<'DEBIAN_SETUP'
+stage '准备 Debian 工具和所选 Agent'
+proot-distro login debian --bind "$(dirname "$0")/install_agy.py:/tmp/workbench-install-agy.py" -- /bin/bash -s -- "$@" <<'DEBIAN_SETUP'
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export DEBIAN_FRONTEND=noninteractive
@@ -43,19 +43,21 @@ if (( ${#missing[@]} )); then
   apt-get update
   apt-get install -y --no-install-recommends "${missing[@]}"
 fi
-stage '检查 Node.js 22 或更新版本'
-if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' 2>/dev/null || ! command -v npm >/dev/null; then
-  case "$(dpkg --print-architecture)" in
-    arm64) wb_arch=arm64; wb_sha=2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09 ;;
-    amd64) wb_arch=x64; wb_sha=cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8 ;;
-    *) echo '暂不支持此 Debian 架构' >&2; exit 1 ;;
-  esac
-  wb_tmp=$(mktemp -d)
-  trap 'rm -rf -- "$wb_tmp"' EXIT
-  wb_file="node-v22.23.5-linux-$wb_arch.tar.xz"
-  curl -fL --retry 3 --connect-timeout 20 -o "$wb_tmp/$wb_file" "https://nodejs.org/dist/v22.23.5/$wb_file"
-  printf '%s  %s\n' "$wb_sha" "$wb_tmp/$wb_file" | sha256sum -c -
-  tar -xJf "$wb_tmp/$wb_file" -C /usr/local --strip-components=1
+if [[ " $* " == *" codex "* || " $* " == *" claude "* ]]; then
+  stage '检查 Node.js 22 或更新版本'
+  if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' 2>/dev/null || ! command -v npm >/dev/null; then
+    case "$(dpkg --print-architecture)" in
+      arm64) wb_arch=arm64; wb_sha=2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09 ;;
+      amd64) wb_arch=x64; wb_sha=cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8 ;;
+      *) echo '暂不支持此 Debian 架构' >&2; exit 1 ;;
+    esac
+    wb_tmp=$(mktemp -d)
+    trap 'rm -rf -- "$wb_tmp"' EXIT
+    wb_file="node-v22.23.5-linux-$wb_arch.tar.xz"
+    curl -fL --retry 3 --connect-timeout 20 -o "$wb_tmp/$wb_file" "https://nodejs.org/dist/v22.23.5/$wb_file"
+    printf '%s  %s\n' "$wb_sha" "$wb_tmp/$wb_file" | sha256sum -c -
+    tar -xJf "$wb_tmp/$wb_file" -C /usr/local --strip-components=1
+  fi
 fi
 stage '准备工作台普通用户'
 if ! id workbench >/dev/null 2>&1; then
@@ -63,6 +65,7 @@ if ! id workbench >/dev/null 2>&1; then
 fi
 for cli in "$@"; do
   case "$cli" in
+    agy) stage "检查并安装 Antigravity"; python3 /tmp/workbench-install-agy.py glibc; continue ;;
     codex) wb_package='@openai/codex@0.169.0' ;;
     claude) wb_package='@anthropic-ai/claude-code@2.1.326' ;;
     *) echo '安装选项无效' >&2; exit 1 ;;
@@ -78,7 +81,7 @@ proot-distro login debian --user workbench -- /bin/bash -s -- "$@" <<'VERIFY'
 set -euo pipefail
 export PATH=/usr/local/bin:/usr/bin:/bin
 [[ "$(id -u)" != 0 ]]
-node --version
+if [[ " $* " == *" codex "* || " $* " == *" claude "* ]]; then node --version; fi
 for cli in "$@"; do
   "$cli" --version
 done

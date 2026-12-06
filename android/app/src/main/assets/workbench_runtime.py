@@ -10,7 +10,9 @@ import time
 from linux_vm import LinuxVM
 
 ROOT = Path.home() / ".local/share/agent-workbench/runtime"
-SENSITIVE = ("WORKBENCH_GATEWAY_KEY", "CCH_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+from agy_client import GATEWAY_ENV
+
+SENSITIVE = GATEWAY_ENV + ("WORKBENCH_GATEWAY_KEY", "CCH_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
              "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CODEX_HOME", "CLAUDE_CONFIG_DIR")
 
 class RuntimeInstaller:
@@ -56,13 +58,13 @@ class RuntimeInstaller:
             raise ValueError("请选择 Debian 轻量环境或完整 Linux 虚拟机")
         if clients is None and environment == "vm":
             clients = []
-        if not isinstance(clients, list) or any(c not in ("codex", "claude") for c in clients):
-            raise ValueError("请选择 Codex 或 Claude")
+        if not isinstance(clients, list) or any(c not in ("codex", "claude", "agy") for c in clients):
+            raise ValueError("请至少选择一个客户端")
         clients = sorted(set(clients))
         if environment == "debian" and not clients:
-            raise ValueError("请选择 Codex 或 Claude")
+            raise ValueError("请至少选择一个客户端")
         if clients and LinuxVM.host_architecture() not in LinuxVM.PLATFORMS:
-            raise ValueError("本地 Codex/Claude 需要 64 位 ARM64 或 x86_64；此设备仍可使用 Shell 或 SSH 电脑")
+            raise ValueError("本地 Agent 需要 64 位 ARM64 或 x86_64；此设备仍可使用 Shell 或 SSH 电脑")
         with self.guard:
             self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
             lock = (self.root / "install.lock").open("a")

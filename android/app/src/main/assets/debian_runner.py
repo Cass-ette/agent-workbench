@@ -5,7 +5,9 @@ from pathlib import Path
 import shlex
 import sys
 
-SENSITIVE = ("WORKBENCH_GATEWAY_KEY", "CCH_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+from agy_client import GATEWAY_ENV
+
+SENSITIVE = GATEWAY_ENV + ("WORKBENCH_GATEWAY_KEY", "CCH_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
              "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
              "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
              "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
@@ -21,6 +23,9 @@ def main():
         path.unlink(missing_ok=True)
     env = {k: v for k, v in os.environ.items() if k not in SENSITIVE}
     env.update(data["environment"])
+    if data["client"] == "agy":
+        for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+            env.pop(name, None)
     env.update(TERM="xterm-256color", COLORTERM="truecolor")
     env["PATH"] = "/usr/local/bin:/usr/bin:/bin:" + env.get("PATH", "")
     os.chdir(data["workspace"])
@@ -29,8 +34,10 @@ def main():
     if tool_root and (Path(tool_root) / "tools.json").exists():
         import tool_bridge
         client = data["client"]
-        home = env["CODEX_HOME" if client == "codex" else "CLAUDE_CONFIG_DIR"]
+        home = data["agent_home"]
         command = shlex.join(data["args"] + tool_bridge.apply_tools(tool_root, home, client))
+    if data["client"] == "agy":
+        command = "HOME=" + shlex.quote(data["agent_home"]) + " " + command
     seed = data.get("history_seed")
     cleanup = "; rm -f -- " + shlex.quote(seed) if seed else ""
     script = command + "; result=$?" + cleanup + "; printf '\\r\\n[Agent 已退出：%s；保留 Debian 终端]\\r\\n' \"$result\"; unset " + " ".join(SENSITIVE) + "; exec /bin/bash -l"

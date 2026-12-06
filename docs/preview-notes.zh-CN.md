@@ -1,3 +1,5 @@
-## macOS · Antigravity 的 Gemini 模型选择
+## Android · Antigravity 本地运行与电脑接续
 
-修复了 Gemini 兼容网关返回带 `models/` 前缀的模型名时，agy 无法识别所选模型的问题。新建和恢复对话都会传入 CLI 可识别的模型 ID。已有对话仍可通过原配置原地续接。
+在运行环境勾选 Antigravity 可安装或检查官方 CLI，支持 Debian 与完整 Linux VM。在原有客户端菜单切换 Claude、Codex 和 Antigravity，使用手机的调用配置、项目、工具和历史。连接新版 macOS 工作台后，可使用电脑的 AGY 新建、恢复、分支或接续正在运行的会话，平板无需安装 AGY。
+
+电脑接续按桌面端报告的客户端显示。Windows 工作台目前提供 Codex 和 Claude，旧版 macOS 工作台需更新才能从平板选择 Antigravity。

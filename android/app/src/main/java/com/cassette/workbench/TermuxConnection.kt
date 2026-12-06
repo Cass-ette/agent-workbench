@@ -43,7 +43,7 @@ class TermuxConnection(private val context: Context, private val store: ProfileS
     fun supportsRuntime() = try {
         val health = request("/health")
         health.optString("version") == BuildConfig.VERSION_NAME && health.optInt("build") == BuildConfig.VERSION_CODE &&
-            health.optJSONArray("capabilities").strings().containsAll(listOf("debian-runtime", "debian-shell", "linux-vm", "vm-agent", "versioned-runtime", "history", "history-actions", "history-project-archive", "ssh-pairing", "ssh-address-verification", "tool-bridge", "remote-workbench", "remote-connection-state"))
+            health.optJSONArray("capabilities").strings().containsAll(listOf("debian-runtime", "debian-shell", "linux-vm", "vm-agent", "agy-client", "versioned-runtime", "history", "history-actions", "history-project-archive", "ssh-pairing", "ssh-address-verification", "tool-bridge", "remote-workbench", "remote-connection-state"))
     } catch (_: Exception) { false }
 
     fun startHost(upgrade: Boolean = false) {
@@ -60,7 +60,7 @@ class TermuxConnection(private val context: Context, private val store: ProfileS
             store.saveSecret("bridge:$port", token)
             store.saveBridgePort(port)
         }
-        val files = listOf("termux_bridge.py", "remote_workbench.py", "debian_runner.py", "runtime_setup.sh", "workbench_runtime.py", "linux_vm.py", "session_history.py", "agent_reasoning.py", "tool_bridge.py", "usage_records.py", "model_pricing.py", "gateway_billing.py", "pricing_reference.json")
+        val files = listOf("termux_bridge.py", "remote_workbench.py", "debian_runner.py", "runtime_setup.sh", "workbench_runtime.py", "linux_vm.py", "session_history.py", "agy_history.py", "agy_client.py", "install_agy.py", "agent_reasoning.py", "tool_bridge.py", "usage_records.py", "model_pricing.py", "gateway_billing.py", "pricing_reference.json")
         val assets = files.associateWith { name -> context.assets.open(name).use { it.readBytes() } }
         val digest = MessageDigest.getInstance("SHA-256")
         assets.forEach { (name, bytes) -> digest.update(name.toByteArray(Charsets.UTF_8)); digest.update(bytes) }

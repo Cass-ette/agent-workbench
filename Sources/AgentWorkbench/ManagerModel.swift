@@ -814,7 +814,7 @@ final class ManagerModel: ObservableObject {
         if op == "ping" { return ["schema": 1] }
         guard let backend else { throw RemoteWorkbenchError.invalid("电脑工作台正在读取配置") }
         if op == "state" {
-            return ["schema": 1, "platform": "macos", "capabilities": ["sessions", "launch", "system-cli", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
+            return ["schema": 1, "platform": "macos", "clients": ClientKind.allCases.map(\.rawValue), "capabilities": ["sessions", "launch", "system-cli", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
                     "profiles": profiles.map { ["id": $0.id, "name": $0.name, "gateway": $0.gateway ?? defaultGateway, "model_catalog_url": $0.model_catalog_url ?? ""] },
                     "workspace": workspace, "workspaces": workspaces, "client": activeClient.rawValue,
                     "profile_id": selectedProfileID, "model": selectedModel,
@@ -830,7 +830,11 @@ final class ManagerModel: ObservableObject {
             var args = ["history-list-global"]
             if request["include_archived"] as? Bool == true { args += ["--include-archived"] }
             if !text("workspace").isEmpty { args += ["--workspace", text("workspace")] }
-            if ["codex", "claude"].contains(text("client")) { args += ["--client", text("client")] }
+            let client = ClientKind(rawValue: text("client"))
+            if let client { args += ["--client", client.rawValue] }
+            if client == nil || client == .agy {
+                return try JSONSerialization.jsonObject(with: await backend.run(args + ["--include-agy"], stdin: agyHistoryCatalog()))
+            }
             return try JSONSerialization.jsonObject(with: await backend.run(args))
         }
         if op == "history-archive" {
@@ -859,7 +863,7 @@ final class ManagerModel: ObservableObject {
             if request["reasoning_effort"] != nil && (requestedEffort == nil || !ReasoningEffort.levels.contains(requestedEffort!)) {
                 throw RemoteWorkbenchError.invalid("思考强度无效")
             }
-            guard !installingApplicationUpdate, let client = ClientKind(rawValue: text("client")), client != .agy else { throw RemoteWorkbenchError.invalid("电脑正在更新或客户端无效") }
+            guard !installingApplicationUpdate, let client = ClientKind(rawValue: text("client")) else { throw RemoteWorkbenchError.invalid("电脑正在更新或客户端无效") }
             if text("scope") != "system" {
                 if !permissionsPreflightComplete { await prepareSystemPermissions() }
                 guard canLaunchWithConfiguredScreenTool(for: client) else {
@@ -869,13 +873,14 @@ final class ManagerModel: ObservableObject {
             let directory = text("workspace")
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory), isDirectory.boolValue else { throw RemoteWorkbenchError.invalid("电脑项目目录不存在") }
-            let previous = Set(terminalSessions.map(\.id))
             let action = text("history_action")
+            var previous = Set(terminalSessions.map(\.id))
+            var originalReference: String?
             if !action.isEmpty {
-                var historyArgs = ["history-list-global", "--workspace", directory, "--client", client.rawValue]
+                var historyArgs = ["history-list-global", "--workspace", directory]
                 if action != "recent" { historyArgs += ["--include-archived"] }
-                let data = try await backend.run(historyArgs)
-                let rows = try JSONDecoder().decode(HistoryListResponse.self, from: data).sessions
+                let rows = try await readDesktopHistory(historyArgs, client: client)
+                previous = Set(terminalSessions.map(\.id))
                 let entry = action == "recent" ? rows.first : rows.first(where: { $0.history_ref == text("history_ref") })
                 guard let entry else { throw RemoteWorkbenchError.invalid("电脑当前项目找不到这条对话") }
                 if action == "original" || action == "recent" {
@@ -883,6 +888,8 @@ final class ManagerModel: ObservableObject {
                     if !running.contains(where: { $0.sourceHistoryRef == entry.history_ref }), running.contains(where: { $0.sourceHistoryRef == nil }) {
                         throw RemoteWorkbenchError.invalid("此项目有正在运行的会话，请从电脑运行列表接续；要恢复其他历史，请先确认原会话已结束")
                     }
+                    originalReference = entry.history_ref
+                    if let existing = running.first(where: { $0.sourceHistoryRef == entry.history_ref }) { return remoteSessionRow(existing) }
                     restoreOriginal(entry, reasoningEffort: requestedEffort)
                 }
                 else if action == "fork" {
@@ -894,7 +901,10 @@ final class ManagerModel: ObservableObject {
                 guard ensureAgentPermissions(), let profile = profiles.first(where: { $0.id == text("profile_id") }), !text("model").isEmpty else { throw RemoteWorkbenchError.invalid("请先在电脑确认权限并选择调用配置、模型") }
                 launchWorkbench(client: client, profile: profile, model: text("model"), directory: directory, targetGateway: profile.gateway ?? defaultGateway, mode: .new, history: nil, effort: requestedEffort)
             }
-            guard !isStatusError, let session = terminalSessions.first(where: { !previous.contains($0.id) }) ?? selectedTerminal else { throw RemoteWorkbenchError.invalid(statusMessage) }
+            guard let session = terminalSessions.first(where: {
+                !previous.contains($0.id) && $0.client == client && $0.workspace == directory &&
+                    (originalReference == nil || $0.sourceHistoryRef == originalReference)
+            }) else { throw RemoteWorkbenchError.invalid(isStatusError ? statusMessage : "电脑未能启动所选会话，请检查电脑工作台提示") }
             return remoteSessionRow(session)
         }
         guard let id = UUID(uuidString: text("session_id")), let session = terminalSessions.first(where: { $0.id == id }) else { throw RemoteWorkbenchError.invalid("电脑会话已结束或不存在，请刷新") }
@@ -1536,18 +1546,22 @@ final class ManagerModel: ObservableObject {
         }
     }
 
+    private func agyHistoryCatalog() throws -> Data {
+        let candidates = Dictionary(uniqueKeysWithValues: profiles.map { profile in
+            let entry = modelCatalog.entry(profile: profile.id, gateway: profile.gateway ?? defaultGateway,
+                                           catalogURL: profile.model_catalog_url ?? "")
+            return (profile.id, Array(Set(entry.models + [entry.selected]).subtracting([""])))
+        })
+        return try JSONEncoder().encode(candidates)
+    }
+
     private func readDesktopHistory(_ args: [String], client: ClientKind? = nil) async throws -> [LocalHistoryEntry] {
         guard let backend else { throw BackendError(message: "本机后端尚未就绪。") }
         var options = args
         if let client { options += ["--client", client.rawValue] }
         var input: Data?
         if client == nil || client == .agy {
-            let candidates = Dictionary(uniqueKeysWithValues: profiles.map { profile in
-                let entry = modelCatalog.entry(profile: profile.id, gateway: profile.gateway ?? defaultGateway,
-                                               catalogURL: profile.model_catalog_url ?? "")
-                return (profile.id, Array(Set(entry.models + [entry.selected]).subtracting([""])))
-            })
-            input = try JSONEncoder().encode(candidates)
+            input = try agyHistoryCatalog()
             options.append("--include-agy")
         }
         let result = try JSONDecoder().decode(HistoryListResponse.self, from: await backend.run(options, stdin: input))
@@ -1777,7 +1791,7 @@ final class ManagerModel: ObservableObject {
             if entry.isGlobal {
                 launchGlobal(client: .agy, history: entry)
             } else {
-                launchPrivateAgy(entry)
+                launchPrivateAgy(entry, requestedEffort: reasoningEffort)
             }
             return
         }
@@ -1802,15 +1816,9 @@ final class ManagerModel: ObservableObject {
         let mode = pendingSessionMode
         let history = mode == .resume ? selectedHistory : nil
         guard mode != .resume || history != nil else { return }
-        if activeClient == .agy {
-            guard !usesSystemCLI, history == nil || history?.clientKind == .agy else { return }
-            launchPrivateAgy(forkFrom: history)
-        } else {
-            guard ensureAgentPermissions() else { return }
-            launchWorkbench(client: history?.clientKind ?? activeClient, profile: selectedProfile,
-                            model: selectedModel, directory: workspace, targetGateway: gateway,
-                            mode: mode, history: history)
-        }
+        guard ensureAgentPermissions(), history == nil || history?.clientKind == activeClient else { return }
+        launchWorkbench(client: activeClient, profile: selectedProfile, model: selectedModel, directory: workspace,
+                        targetGateway: gateway, mode: mode, history: history)
         pendingSessionMode = .new
         selectedHistory = nil
         sessionMode = .new
@@ -1819,6 +1827,11 @@ final class ManagerModel: ObservableObject {
     private func launchWorkbench(client: ClientKind, profile: KeyProfile, model: String, directory: String,
                                  targetGateway: String, mode: SessionMode, history: LocalHistoryEntry?,
                                  original: Bool = false, effort: String? = nil) {
+        if client == .agy {
+            launchPrivateAgy(original ? history : nil, forkFrom: original ? nil : history, targetProfile: profile,
+                             targetModel: model, targetDirectory: directory, requestedEffort: effort)
+            return
+        }
         guard let backend, let agentPermissions else { return }
         let action: String
         if original { action = "history-resume-original" }
@@ -1873,20 +1886,22 @@ final class ManagerModel: ObservableObject {
         isStatusError = false
     }
 
-    private func launchPrivateAgy(_ entry: LocalHistoryEntry? = nil, forkFrom sourceEntry: LocalHistoryEntry? = nil) {
+    private func launchPrivateAgy(_ entry: LocalHistoryEntry? = nil, forkFrom sourceEntry: LocalHistoryEntry? = nil,
+                                  targetProfile: KeyProfile? = nil, targetModel: String? = nil,
+                                  targetDirectory: String? = nil, requestedEffort: String? = nil) {
         guard !installingApplicationUpdate else { return }
         guard screenToolReady(for: .agy) else { return }
         guard ensureAgentPermissions(), let permissions = agentPermissions?.mode(for: .agy) else { return }
-        let profile = entry.map { row in profiles.first { $0.id == row.profile_id } } ?? selectedProfile
-        let model = entry?.model ?? selectedModel
-        let directory = entry?.workspace ?? workspace
-        let targetGateway = entry?.gateway ?? gateway
+        let profile = entry.map { row in profiles.first { $0.id == row.profile_id } } ?? targetProfile ?? selectedProfile
+        let model = entry?.model ?? targetModel ?? selectedModel
+        let directory = entry?.workspace ?? targetDirectory ?? workspace
+        let targetGateway = entry?.gateway ?? targetProfile?.gateway ?? defaultGateway
         guard let backend, let profile, !model.isEmpty, !directory.isEmpty else {
             setError(entry == nil ? "请选择调用 Key、模型和工作目录。" : "无法确认这条历史的原调用配置。请选回原配置、模型和目录后启动一次，再恢复。")
             return
         }
         guard AntigravityCLI.executable != nil else { setError("找不到 agy，请先安装 Antigravity CLI。"); return }
-        let protocolName = entry?.agy_protocol ?? agyProtocol
+        let protocolName = entry?.agy_protocol ?? agyProtocols[profile.id] ?? "openai"
         guard ["openai", "genai"].contains(protocolName) else { setError("无法确认原网关协议。"); return }
         var args = [backend.scriptURL.path, "agy-launch", "--profile-id", profile.id, "--model", model,
                     "--workspace", directory, "--agy-protocol", protocolName, "--gateway-url", targetGateway,
@@ -1895,7 +1910,7 @@ final class ManagerModel: ObservableObject {
         if let sourceEntry {
             args += ["--fork-history", "--history-ref", sourceEntry.history_ref, "--session-id", sourceEntry.sessionID]
         }
-        let effort = reasoningEffort(client: .agy, profile: profile.id, model: model)
+        let effort = requestedEffort ?? reasoningEffort(client: .agy, profile: profile.id, model: model)
         if effort != "default" { args += ["--reasoning-effort", effort] }
         let source = ProcessInfo.processInfo.environment
         let environment = ["HOME=\(NSHomeDirectory())", "PATH=\(source["PATH"] ?? "/usr/bin:/bin")",

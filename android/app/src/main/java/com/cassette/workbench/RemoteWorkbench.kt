@@ -16,6 +16,8 @@ data class RemoteWorkbench(
     val codexPermission: String, val claudePermission: String,
     val workspaces: List<String> = emptyList(),
     val capabilities: List<String> = emptyList(),
+    val clients: List<String> = listOf("codex", "claude"),
+    val agyPermission: String = "unreviewed",
 ) {
     companion object {
         fun parse(value: JSONObject): RemoteWorkbench {
@@ -30,14 +32,16 @@ data class RemoteWorkbench(
             }, value.optString("workspace"), value.optString("profile_id"), value.optString("client", "codex"), value.optString("model"),
                 value.optJSONObject("permissions")?.optString("codex", "unreviewed") ?: "unreviewed",
                 value.optJSONObject("permissions")?.optString("claude", "unreviewed") ?: "unreviewed",
-                value.optJSONArray("workspaces").strings(), value.optJSONArray("capabilities").strings())
+                value.optJSONArray("workspaces").strings(), value.optJSONArray("capabilities").strings(),
+                value.optJSONArray("clients")?.strings()?.filter { it in agentClients } ?: listOf("codex", "claude"),
+                value.optJSONObject("permissions")?.optString("agy", "unreviewed") ?: "unreviewed")
         }
     }
 }
 
 @Composable internal fun RemoteWorkbenchPanel(model: WorkbenchModel, history: (Boolean) -> Unit) {
     val remote = model.remoteWorkbench
-    Text("项目、配置、历史和 Agent 均在这台电脑。断开手机不结束电脑任务。", style = MaterialTheme.typography.bodySmall)
+    Text("使用电脑上的客户端、Key、项目和对话历史，手机无需安装对应 Agent。断开手机不结束电脑任务。", style = MaterialTheme.typography.bodySmall)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Button(onClick = model::connectRemote, enabled = !model.busy) {
             Text(if (model.remoteConnecting) "打开电脑登录终端" else if (remote == null) "连接电脑工作台" else "重新连接")
@@ -54,7 +58,7 @@ data class RemoteWorkbench(
     ChoiceField("启动方式", if (model.remoteScope == "system") "系统 CLI（电脑）" else "工作台配置（电脑）", Modifier.fillMaxWidth(),
         listOf("workbench" to "工作台配置（电脑）", "system" to "系统 CLI（电脑）"), { model.remoteScope = it })
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        ChoiceField("客户端", model.remoteClient, Modifier.weight(1f), listOf("codex" to "Codex", "claude" to "Claude"), { model.remoteClient = it })
+        ChoiceField("客户端", clientLabel(model.remoteClient), Modifier.weight(1f), remote.clients.map { it to clientLabel(it) }, { model.remoteClient = it })
         if (model.remoteScope == "workbench") ChoiceField("电脑调用配置", remote.profiles.firstOrNull { it.id == model.remoteProfile }?.name ?: "选择电脑配置",
             Modifier.weight(1f), remote.profiles.map { it.id to it.name }, model::selectRemoteProfile)
     }
@@ -66,7 +70,7 @@ data class RemoteWorkbench(
             TextButton(onClick = model::loadRemoteModels, enabled = !model.busy) { Text("读取电脑模型") }
             if (model.remoteModels.isNotEmpty()) ChoiceField("模型", model.remoteModel, Modifier.weight(1f), model.remoteModels.map { it to it }, { model.remoteModel = it })
         }
-        Text("权限沿用电脑已确认设置：" + if (model.remoteClient == "codex") remote.codexPermission else remote.claudePermission, style = MaterialTheme.typography.labelSmall)
+        Text("权限沿用电脑已确认设置：" + when (model.remoteClient) { "agy" -> remote.agyPermission; "claude" -> remote.claudePermission; else -> remote.codexPermission }, style = MaterialTheme.typography.labelSmall)
     }
     OutlinedTextField(value = model.remoteWorkspace, onValueChange = { model.remoteWorkspace = it }, label = { Text("电脑项目目录") },
         modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) model.terminalFocusChanged("", true) }, singleLine = true)

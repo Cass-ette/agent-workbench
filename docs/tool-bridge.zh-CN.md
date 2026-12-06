@@ -1,6 +1,6 @@
 # 工具与插件接入
 
-macOS、Windows 侧栏的「工具与插件」和 Android 顶部「工具」用于配置工作台自己的工具。macOS 可选择 Claude、Codex 或 Antigravity。Windows 和 Android 可选择 Codex 或 Claude，Android 再选择 Debian 或 Linux VM。系统 CLI 与 SSH 继续使用外部或远端自己的工具配置。
+macOS、Windows 侧栏的「工具与插件」和 Android 顶部「工具」用于配置工作台自己的工具。macOS 和 Android 可选择 Claude、Codex 或 Antigravity，Android 再选择 Debian 或 Linux VM。Windows 可选择 Codex 或 Claude。系统 CLI 与 SSH 继续使用外部或远端自己的工具配置。
 
 ## MCP
 

@@ -597,9 +597,8 @@ def set_profile_gateway_from_stdin(profile_id):
 
 
 def agy_base(gateway, protocol):
-    if protocol == "openai":
-        return gateway_api_base(gateway)
-    return gateway if urlparse(gateway).path else gateway + "/v1beta"
+    from agy_client import gateway_base
+    return gateway_base(gateway, protocol)
 
 
 def local_agy_rows(workspace=None, models=None, warnings=None):
@@ -646,16 +645,10 @@ def run_agy(arguments):
     else:
         agy_history.ensure_default_project(home)
         tool_args(home, "agy")
-        command = ["--model", cli_model]
-        if arguments.agy_permission == "restricted":
-            command.append("--sandbox")
-        elif arguments.agy_permission == "dangerous":
-            command += ["--dangerously-skip-permissions", "--sandbox=false"]
-        effort = agent_reasoning.normalize(arguments.reasoning_effort)
-        if effort:
-            command += ["--effort", effort]
-        environment.update(AGY_LLM_GATEWAY_URL=base, AGY_LLM_GATEWAY_WIRE_PROTOCOL=protocol,
-                           AGY_LLM_GATEWAY_MODELS=cli_model, AGY_LLM_GATEWAY_API_KEY=read_profile_key(profile))
+        from agy_client import launch_options
+        command, gateway_env = launch_options(gateway, protocol, arguments.model, read_profile_key(profile),
+                                                   arguments.agy_permission, agent_reasoning.normalize(arguments.reasoning_effort))
+        environment.update(gateway_env)
         session_id = str(uuid.UUID(arguments.session_id)) if arguments.session_id else None
         if arguments.fork_history:
             source = next((r for r in local_agy_rows(workspace)

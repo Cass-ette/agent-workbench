@@ -27,7 +27,9 @@ MAX_OUTPUT = 1024 * 1024
 MAX_REQUEST = 64 * 1024
 NETWORK_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
                "NO_PROXY", "no_proxy")
-SENSITIVE_ENV = ("MAX_THINKING_TOKENS", "CLAUDE_CODE_EFFORT_LEVEL", "WORKBENCH_GATEWAY_KEY", "CCH_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+from agy_client import GATEWAY_ENV
+
+SENSITIVE_ENV = GATEWAY_ENV + ("MAX_THINKING_TOKENS", "CLAUDE_CODE_EFFORT_LEVEL", "WORKBENCH_GATEWAY_KEY", "CCH_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
                  "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
                  "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
                  "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
@@ -71,6 +73,22 @@ def history_context(home):
                 if path.is_dir() and not path.is_symlink()]
 
     return session_history, homes("codex"), homes("claude")
+
+
+def agy_rows(home, workspace=None):
+    from agy_history import rows
+    from agy_client import gateway_base
+    return rows(home / ".local/share/agent-workbench/agy", None, [], {}, gateway_base, workspace)
+
+
+def resolve_local_history(home, payload):
+    if payload.get("client") == "agy":
+        for row in agy_rows(home):
+            if row["history_ref"] == payload.get("history_ref") and row["id"] == payload.get("history_id"):
+                return row
+        raise ValueError("找不到这条 Antigravity 会话")
+    history, codex, claude = history_context(home)
+    return history.resolve_history(payload.get("history_ref"), payload.get("history_id"), payload.get("client"), codex, claude)
 
 
 def paired_ssh_arguments(executable, home, env, target, host, user, port, remote_command=None):
@@ -178,7 +196,7 @@ def launch_spec(payload, home=None, bundle=None):
     effort = agent_reasoning.normalize(payload.get("reasoning_effort"))
     home = Path(home or Path.home())
     client = payload.get("client", "shell")
-    if client not in ("shell", "debian-shell", "vm-shell", "claude", "codex", "ssh"):
+    if client not in ("shell", "debian-shell", "vm-shell", "claude", "codex", "agy", "ssh"):
         raise ValueError("不支持的客户端")
     mode = payload.get("mode", "new")
     if mode not in ("new", "continue", "resume"):
@@ -189,14 +207,15 @@ def launch_spec(payload, home=None, bundle=None):
             or payload.get("environment", "debian") != "debian"):
         raise ValueError("历史操作只适用于 Debian 中选定的历史会话")
     if "history_ref" in payload or "history_id" in payload:
-        if mode != "resume" or client not in ("codex", "claude"):
+        if mode != "resume" or client not in ("codex", "claude", "agy"):
             raise ValueError("历史会话标识无效")
-        history, codex_homes, claude_homes = history_context(home)
+        import session_history as history
         try:
-            source = history.resolve_history(payload.get("history_ref"), payload.get("history_id"),
-                                             client, codex_homes, claude_homes)
+            source = resolve_local_history(home, payload)
         except ValueError:
             raise HistoryUnavailable() from None
+        if client == "agy" and not source["agy_idle"]:
+            raise HistoryUnavailable("这条 Antigravity 对话仍在运行，请接续原终端")
     workspace = str(home) if client in ("ssh", "vm-shell") else str(payload.get("workspace") or "~/projects")
     if "\0" in workspace or "\n" in workspace:
         raise ValueError("项目路径无效")
@@ -277,6 +296,11 @@ def launch_spec(payload, home=None, bundle=None):
         raise ValueError("请选择 Debian 轻量环境或完整 Linux 虚拟机")
     fingerprint = hashlib.sha256(key.encode()).hexdigest()
     scope = hashlib.sha256(json.dumps([payload.get("profile_id"), gateway, model, str(workspace), fingerprint], ensure_ascii=False).encode()).hexdigest()[:24]
+    protocol = source["agy_protocol"] if client == "agy" and history_action == "original" else payload.get("agy_protocol", "openai")
+    if client == "agy":
+        from agy_client import gateway_base
+        from agy_history import scope_id
+        scope = scope_id(payload.get("profile_id"), gateway_base(gateway, protocol), protocol, model, workspace.resolve(), fingerprint)
     if environment == "vm":
         from linux_vm import LinuxVM
         vm = LinuxVM(home)
@@ -290,7 +314,7 @@ def launch_spec(payload, home=None, bundle=None):
         launch_file = home / ".local/share/agent-workbench" / ("vm-launch-" + uuid.uuid4().hex + ".json")
         private_write(launch_file, json.dumps({
             "client": client, "mode": mode, "profile_id": payload.get("profile_id"),
-            "model": model, "gateway": gateway, "key": key,
+            "model": model, "gateway": gateway, "key": key, "agy_protocol": protocol,
             "workspace": str(workspace.resolve()), "codex_compatibility": payload.get("codex_compatibility") is True,
             "permission_mode": payload.get("permission_mode", "standard"),
             "reasoning_effort": effort,
@@ -307,12 +331,14 @@ def launch_spec(payload, home=None, bundle=None):
         raise ValueError("未找到 " + client + "；请在 Debian 或 Termux 完成安装")
     parent = home / ".local/share/agent-workbench" / client
     seed = None
-    matches_original = bool(source and history.can_resume_in_place(
+    matches_original = bool(source and (client != "agy" or source["agy_protocol"] == protocol) and history.can_resume_in_place(
         source, str(payload.get("profile_id") or ""), model, gateway, fingerprint))
     if history_action == "original" and not matches_original:
         raise HistoryUnavailable("无法确认原 Key 或网关仍可用，可从当前项目的历史创建分支")
     same_config = matches_original and history_action != "fork"
-    if source and not same_config:
+    if client == "agy":
+        config = parent / scope
+    elif source and not same_config:
         try:
             config, seed = history.stage_branch(source, parent, payload.get("profile_id"), "", model, gateway, fingerprint)
         except ValueError as exc:
@@ -325,15 +351,29 @@ def launch_spec(payload, home=None, bundle=None):
         config = parent / scope
     config.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(config, 0o700)
-    if not source:
+    if not source or (client == "agy" and not same_config):
         private_write(config / "workbench-profile.json", json.dumps({
             "profile_id": payload.get("profile_id"), "gateway": gateway, "model": model,
             "key_fingerprint": fingerprint,
+            **({"workspace": str(workspace.resolve()), "protocol": protocol} if client == "agy" else {}),
         }))
     command = [executable] if executable else [client]
     bypass = local_network_bypass(env)
     env.update(NO_PROXY=bypass, no_proxy=bypass)
-    if client == "codex":
+    if client == "agy":
+        from agy_client import ensure_default_project, launch_options
+        from agy_history import fork_conversation
+        ensure_default_project(config)
+        options, gateway_env = launch_options(gateway, protocol, model, key, payload.get("permission_mode", "standard"), effort)
+        env.update(gateway_env)
+        args = command + options
+        if source:
+            args += ["--conversation", source["id"] if same_config else fork_conversation(source, config)]
+        elif mode == "continue":
+            args.append("--continue")
+        elif mode == "resume":
+            raise ValueError("请先选择要恢复的 Antigravity 对话")
+    elif client == "codex":
         if not same_config or not (config / "config.toml").is_file():
             previous = (config / "config.toml").read_text() if (config / "config.toml").is_file() else ""
             private_write(config / "config.toml", "model = " + json.dumps(model) + '\nmodel_provider = "workbench_gateway"\n' + agent_reasoning.config_line(effort, previous) + 'sandbox_mode = "workspace-write"\n\n[model_providers.workbench_gateway]\nname = "Workbench gateway"\nwire_api = "responses"\nenv_key = "WORKBENCH_GATEWAY_KEY"\nbase_url = ' + json.dumps(gateway if uri.path else gateway + "/v1") + "\n")
@@ -387,7 +427,7 @@ def launch_spec(payload, home=None, bundle=None):
         launch_file = config / ("launch-" + uuid.uuid4().hex + ".json")
         private_write(launch_file, json.dumps({"args": args, "workspace": str(workspace),
             "history_seed": str(seed) if seed else None,
-            "tools_root": str(tool_root), "client": client,
+            "tools_root": str(tool_root), "client": client, "agent_home": str(config),
             "environment": {k: v for k, v in env.items() if k in SENSITIVE_ENV or k in NETWORK_ENV}}, ensure_ascii=False))
         env = {k: v for k, v in env.items() if k not in SENSITIVE_ENV}
         args = [proot, "login", "debian", "--user", "workbench", "--bind", str(home) + ":" + str(home),
@@ -401,7 +441,8 @@ def launch_spec(payload, home=None, bundle=None):
         cleanup += "; rm -f -- " + shlex.quote(str(seed))
     # The command line and config files contain no credential. After the agent exits,
     # clear its environment and return to an ordinary shell in the same terminal.
-    script = shlex.join(args) + "; result=$?" + cleanup + "; printf '\\r\\n[Agent 已退出：%s；保留终端]\\r\\n' \"$result\"; unset " + " ".join(SENSITIVE_ENV) + "; exec " + shlex.quote(bash) + " -l"
+    agent_prefix = ("HOME=" + shlex.quote(str(config)) + " ") if client == "agy" and not in_debian else ""
+    script = agent_prefix + shlex.join(args) + "; result=$?" + cleanup + "; printf '\\r\\n[Agent 已退出：%s；保留终端]\\r\\n' \"$result\"; unset " + " ".join(SENSITIVE_ENV) + "; exec " + shlex.quote(bash) + " -l"
     return [bash, "--noprofile", "--norc", "-c", script], env, str(workspace)
 
 
@@ -521,14 +562,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.command == "GET" and uri.path == "/health":
                 return self.reply(200, {"service": "agent-workbench-termux", "version": self.server.version,
-                                        "build": self.server.build, "capabilities": ["pty", "ssh", "ssh-pairing", "ssh-address-verification", "remote-workbench", "remote-connection-state", "debian-runtime", "debian-shell", "linux-vm", "vm-agent", "versioned-runtime", "usage", "history", "history-actions", "history-archive", "history-projects", "history-project-archive", "tool-bridge"]})
+                                        "build": self.server.build, "capabilities": ["pty", "ssh", "ssh-pairing", "ssh-address-verification", "remote-workbench", "remote-connection-state", "debian-runtime", "debian-shell", "linux-vm", "vm-agent", "versioned-runtime", "agy-client", "usage", "history", "history-actions", "history-archive", "history-projects", "history-project-archive", "tool-bridge"]})
             if self.command == "GET" and uri.path == "/usage":
                 return self.reply(200, usage_snapshot())
             if self.command == "GET" and uri.path == "/tools":
                 query = parse_qs(uri.query)
                 client = query.get("client", [""])[0]
                 environment = query.get("environment", ["debian"])[0]
-                if client not in ("codex", "claude") or environment not in ("debian", "vm"):
+                if client not in ("codex", "claude", "agy") or environment not in ("debian", "vm"):
                     raise ValueError("请选择本地运行环境与客户端")
                 if environment == "vm":
                     from linux_vm import LinuxVM
@@ -542,6 +583,8 @@ class Handler(BaseHTTPRequestHandler):
                 selected_client = query.get("client", [None])[0]
                 rows = history.scan_history(codex_homes, claude_homes, limit=500,
                                             workspace=selected_workspace, client=selected_client)
+                if selected_client in (None, "agy"):
+                    rows = sorted(rows + agy_rows(Path.home(), selected_workspace), key=lambda row: row["updated_at"], reverse=True)[:500]
                 rows = history.archive_rows(rows, Path.home() / ".local/share/agent-workbench/history-archive",
                                             include_archived=query.get("archive") == ["all"])
                 return self.reply(200, {"sessions": history.public_rows(
@@ -554,9 +597,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.loads(self.rfile.read(length) or b"{}")
                 if not isinstance(payload, dict): raise ValueError("请求格式错误")
             if self.command == "POST" and uri.path == "/history/archive":
-                history, codex_homes, claude_homes = history_context(Path.home())
-                row = history.resolve_history(payload.get("history_ref"), payload.get("history_id"), payload.get("client"),
-                                              codex_homes, claude_homes)
+                import session_history as history
+                row = resolve_local_history(Path.home(), payload)
                 history.set_archived(row, Path.home() / ".local/share/agent-workbench/history-archive", payload.get("archived"))
                 return self.reply(200, {"archived": payload["archived"]})
             if self.command == "GET" and uri.path == "/history/projects":
@@ -647,16 +689,16 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "POST" and uri.path == "/tools":
                 client, environment = payload.get("client"), payload.get("environment", "debian")
                 action = payload.get("action")
-                if client not in ("codex", "claude") or environment not in ("debian", "vm") or action not in ("save", "import"):
+                if client not in ("codex", "claude", "agy") or environment not in ("debian", "vm") or action not in ("save", "import"):
                     raise ValueError("工具操作参数无效")
-                if action == "import" and payload.get("kind") == "plugin" and client != "claude":
-                    raise ValueError("完整插件只支持 Claude，Codex 可接入 MCP 与 Skills")
+                if action == "import" and payload.get("kind") == "plugin" and client not in ("claude", "agy"):
+                    raise ValueError("Codex 支持 MCP 与 Skills；Claude 和 Antigravity 还可导入各自格式的插件")
                 if environment == "vm":
                     from linux_vm import LinuxVM
                     return self.reply(200, LinuxVM().manage_tools(action, client, payload))
                 import tool_bridge
                 root = Path.home() / ".local/share/agent-workbench/tools/debian" / client
-                value = tool_bridge.save_settings(root, payload, client) if action == "save" else tool_bridge.import_directory(root, payload.get("path", ""), payload.get("kind"))
+                value = tool_bridge.save_settings(root, payload, client) if action == "save" else tool_bridge.import_directory(root, payload.get("path", ""), payload.get("kind"), client)
                 return self.reply(200, value)
             if uri.path == "/runtime" and self.server.runtime:
                 if self.command == "GET": return self.reply(200, self.server.runtime.status())

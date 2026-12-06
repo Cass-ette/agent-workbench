@@ -20,6 +20,7 @@ def main():
     root.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(Path(__file__).with_name("terminal_scroll_tui.py"), root / "scroll_tui.py")
     source = Path(__file__).resolve().parents[1] / "app/src/main/assets/termux_bridge.py"
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend"))
     spec = importlib.util.spec_from_file_location("bridge", source)
     bridge = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bridge)

@@ -24,6 +24,59 @@ spec.loader.exec_module(B)
 
 
 class BridgeTests(unittest.TestCase):
+    def test_agy_debian_original_and_fork_use_the_correct_private_home(self):
+        from contextlib import closing
+        import sqlite3
+        import uuid
+        with tempfile.TemporaryDirectory() as temporary, patch.object(B.shutil, "which", side_effect=lambda name, **kw: "/bin/" + name):
+            root = Path(temporary).resolve()
+            project = root / "projects/a"
+            runtime = root / ".local/share/agent-workbench/runtime"
+            runtime.mkdir(parents=True)
+            (runtime / "debian_runner.py").touch()
+            payload = dict(client="agy", model="models/test", key="unit-test-key", gateway="https://gateway.test",
+                           profile_id="p", workspace=str(project), agy_protocol="genai", reasoning_effort="high")
+
+            def launch(**overrides):
+                args, env, _ = B.launch_spec({**payload, **overrides}, root)
+                self.assertNotIn(payload["key"], repr((args, env)))
+                (one_use,) = list((runtime.parent / "agy").glob("*/launch-*.json"))
+                self.assertEqual(one_use.stat().st_mode & 0o777, 0o600)
+                config = json.loads(one_use.read_text())
+                one_use.unlink()
+                return config
+
+            first = launch()
+            self.assertEqual(first["args"], ["agy", "--model", "test", "--effort", "high"])
+            self.assertEqual(first["environment"]["AGY_LLM_GATEWAY_URL"], "https://gateway.test/v1beta")
+            self.assertEqual(first["environment"]["AGY_LLM_GATEWAY_API_KEY"], payload["key"])
+            data = Path(first["agent_home"]) / ".gemini/antigravity-cli"
+            (data / "conversations").mkdir(parents=True)
+            sid = str(uuid.uuid4())
+            with closing(sqlite3.connect(data / "conversations" / (sid + ".db"))) as db, db:
+                db.execute("CREATE TABLE trajectory_meta(cascade_id)")
+                db.execute("INSERT INTO trajectory_meta VALUES (?)", (sid,))
+            with closing(sqlite3.connect(data / "conversation_summaries.db")) as db, db:
+                db.execute("CREATE TABLE conversation_summaries(conversation_id,title,preview,workspace_uris,last_modified_time,status,not_fully_idle)")
+                db.execute("INSERT INTO conversation_summaries VALUES(?,?,?,?,?,?,?)",
+                           (sid, "original", "", json.dumps([project.as_uri()]), "2026-01-01", "CASCADE_RUN_STATUS_IDLE", 0))
+            (row,) = B.agy_rows(root, str(project))
+            self.assertEqual(B.agy_rows(root, str(root / "other")), [])
+            selected = dict(mode="resume", history_id=sid, history_ref=row["history_ref"])
+            original = launch(**selected, history_action="original", agy_protocol="openai")
+            self.assertEqual(original["agent_home"], first["agent_home"])
+            self.assertEqual(original["args"][-2:], ["--conversation", sid])
+            self.assertEqual(original["environment"]["AGY_LLM_GATEWAY_WIRE_PROTOCOL"], "genai")
+            with self.assertRaises(B.HistoryUnavailable):
+                launch(**selected, history_action="original", key="another-key")
+            fork = launch(**selected, history_action="fork", agy_protocol="openai")
+            branch_id = fork["args"][-1]
+            self.assertNotEqual(branch_id, sid)
+            self.assertNotEqual(fork["agent_home"], first["agent_home"])
+            branch = Path(fork["agent_home"]) / ".gemini/antigravity-cli/conversations" / (branch_id + ".db")
+            with closing(sqlite3.connect(branch)) as db:
+                self.assertEqual(db.execute("SELECT cascade_id FROM trajectory_meta").fetchone(), (branch_id,))
+
     def test_effort_override_preserves_home_and_model_and_drops_forced_thinking_env(self):
         for client in ("codex", "claude"):
             with self.subTest(client=client), tempfile.TemporaryDirectory() as home, \

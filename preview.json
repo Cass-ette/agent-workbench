@@ -1,16 +1,16 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.16 测试版（Pre-release）\n\n## Android 工作区与终端排版\n\n本地和 SSH 工作区使用与 Mac 相同的 Codex、Claude、Antigravity 图标，点图标即可切换客户端。历史列表用图标标识对话来源，也可按客户端名称搜索。顶部为连接状态留出空间，终端将复制、粘贴、键盘排在一起；长按操作图标可查看名称。\n\n\n源码提交：cae8514ae869f3750d7d5a3d36c6bc7404bb0f15",
+  "notes": "1.2.0-beta.17 测试版（Pre-release）\n\n## macOS 应用图标\n\nDock、访达和应用切换器使用新的工作台图标。字母 o 中嵌入终端提示符 `>_`。\n\n\n源码提交：b33618bc3999178a46ea9444b299fcc2773dd224",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47645242220-1/Agent-Workbench-macos-universal-1.2.0-beta.16.zip",
-      "size": 6878021,
-      "sha256": "3369f4c399e4848c3b4ffdf8ce32b178f2d4b4f0ffc3f84b018ae1a20446c0fb",
-      "release_version": "1.2.0-beta.16"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47646716396-1/Agent-Workbench-macos-universal-1.2.0-beta.17.zip",
+      "size": 6072672,
+      "sha256": "f4e112a2a5f315b63b7eda81d4b86f49df831be3e7db2c934b21d956fc401ce4",
+      "release_version": "1.2.0-beta.17"
     },
     {
       "platform": "windows",

@@ -39,6 +39,8 @@ def main():
     class TestHandler(bridge.Handler):
         def handle_request(self):
             path = urlsplit(self.path).path
+            if path == "/test/gateway/models":
+                return self.reply(404, {"error": "Use the v1 model catalog"})
             if path == "/test/gateway/v1/models":
                 if (self.headers.get("x-api-key") != "metadata-test-key" or
                     self.headers.get("Authorization") != "Bearer metadata-test-key" or

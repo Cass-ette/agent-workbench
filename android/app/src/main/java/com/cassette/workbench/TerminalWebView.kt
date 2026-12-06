@@ -1,5 +1,6 @@
 package com.cassette.workbench
 
+import android.content.ClipboardManager
 import android.content.Context
 import android.text.InputType
 import android.view.InputDevice
@@ -11,14 +12,16 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
+import android.widget.Toast
 import org.json.JSONObject
-import org.json.JSONTokener
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 
 /** Keep terminal rendering in xterm; Android IMEs submit text through a native connection. */
 class TerminalWebView(context: Context, private val sendInput: (String) -> Unit) : WebView(context) {
     var terminalReady = false
     var inputEnabled = true
-    var onCopyText: ((String) -> Unit)? = null
+    var onCopyText: ((TextFieldValue) -> Unit)? = null
     private val keyboard get() = context.getSystemService(InputMethodManager::class.java)
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var downY = 0f
@@ -32,7 +35,7 @@ class TerminalWebView(context: Context, private val sendInput: (String) -> Unit)
             val cancel = MotionEvent.obtain(0, 0, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
             super.onTouchEvent(cancel)
             cancel.recycle()
-            requestCopyText()
+            requestCopyText(downX / width.coerceAtLeast(1), downY / height.coerceAtLeast(1))
         }
     }
 
@@ -48,12 +51,14 @@ class TerminalWebView(context: Context, private val sendInput: (String) -> Unit)
         post { keyboard.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT) }
     }
 
-    fun requestCopyText() {
+    fun requestCopyText(xFraction: Float? = null, yFraction: Float? = null) {
         if (!terminalReady) return
-        keyboard.hideSoftInputFromWindow(windowToken, 0)
-        evaluateJavascript("window.terminalCopyText()") { encoded ->
-            val text = runCatching { JSONTokener(encoded).nextValue() as? String }.getOrNull()
-            if (text != null) onCopyText?.invoke(text)
+        evaluateJavascript("window.terminalCopySnapshot($xFraction, $yFraction)") { encoded ->
+            val snapshot = runCatching { JSONObject(encoded) }.getOrNull() ?: return@evaluateJavascript
+            val text = snapshot.getString("text")
+            val selection = TextRange(snapshot.getInt("start"), snapshot.getInt("end"))
+            keyboard.hideSoftInputFromWindow(windowToken, 0)
+            onCopyText?.invoke(TextFieldValue(text, selection))
         }
     }
 
@@ -61,6 +66,30 @@ class TerminalWebView(context: Context, private val sendInput: (String) -> Unit)
         if (terminalReady && inputEnabled) {
             evaluateJavascript("window.pasteTerminalText(${JSONObject.quote(text)})", null)
         }
+    }
+
+    fun pasteClipboard() {
+        if (!inputEnabled || !terminalReady) return
+        val clip = context.getSystemService(ClipboardManager::class.java).primaryClip
+        val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text
+        if (text.isNullOrEmpty()) {
+            Toast.makeText(context, "剪贴板中没有可粘贴的文本", Toast.LENGTH_SHORT).show()
+            return
+        }
+        pasteText(text.toString())
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val pasteKey = when (event.keyCode) {
+            KeyEvent.KEYCODE_PASTE -> true
+            KeyEvent.KEYCODE_V -> event.hasModifiers(KeyEvent.META_CTRL_ON) ||
+                event.hasModifiers(KeyEvent.META_CTRL_ON or KeyEvent.META_SHIFT_ON)
+            KeyEvent.KEYCODE_INSERT -> event.hasModifiers(KeyEvent.META_SHIFT_ON)
+            else -> false
+        }
+        if (!pasteKey) return super.dispatchKeyEvent(event)
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) pasteClipboard()
+        return true
     }
 
     override fun onDetachedFromWindow() {
@@ -151,6 +180,17 @@ class TerminalWebView(context: Context, private val sendInput: (String) -> Unit)
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
                 super.commitText(text, newCursorPosition)
                 flushCommittedText()
+                return true
+            }
+
+            override fun performContextMenuAction(id: Int): Boolean {
+                if (id != android.R.id.paste && id != android.R.id.pasteAsPlainText) {
+                    return super.performContextMenuAction(id)
+                }
+                if (inputEnabled) {
+                    finishComposingText()
+                    pasteClipboard()
+                }
                 return true
             }
 

@@ -32,7 +32,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountCircle
@@ -935,7 +937,7 @@ private fun usageCompact(value: UsageSummary): String = if (value.inputTokens ==
     var bottomRequest by remember { mutableIntStateOf(0) }
     var copyRequest by remember { mutableIntStateOf(0) }
     var pasteRequest by remember { mutableIntStateOf(0) }
-    var copyText by remember { mutableStateOf<String?>(null) }
+    var copyText by remember { mutableStateOf<TextFieldValue?>(null) }
     val clipboard = LocalClipboardManager.current
     if(reasoningOpen) AlertDialog(onDismissRequest = { reasoningOpen = false }, title = { Text("当前会话思考强度") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -986,22 +988,38 @@ private fun usageCompact(value: UsageSummary): String = if (value.inputTokens ==
         }
         if (session.exitCode != null) Text("终端已退出：${session.exitCode}", style = MaterialTheme.typography.labelSmall)
     }
-    copyText?.let { snapshot ->
+    copyText?.let { initial ->
+        var snapshot by remember(initial) { mutableStateOf(initial) }
+        val focus = remember { FocusRequester() }
         AlertDialog(onDismissRequest = { copyText = null }, title = { Text("复制终端文本") },
             text = {
                 Column {
-                    Text("长按文字可选择并复制。这里只显示此终端已加载的内容，复制不会向电脑发送命令。", style = MaterialTheme.typography.bodySmall)
+                    Text("长按选字，拖动两端可跨行选择。", style = MaterialTheme.typography.bodySmall)
                     Spacer(Modifier.height(8.dp))
-                    SelectionContainer {
-                        Text(snapshot.ifEmpty { "暂无可复制文本" }, fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState()))
-                    }
+                    OutlinedTextField(
+                        value = snapshot, onValueChange = { snapshot = it }, readOnly = true,
+                        modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                        placeholder = { Text("暂无可复制文本") }, minLines = 2, maxLines = 12,
+                    )
+                    LaunchedEffect(Unit) { focus.requestFocus() }
                 }
             },
-            confirmButton = { TextButton(enabled = snapshot.isNotEmpty(), onClick = {
-                clipboard.setText(AnnotatedString(snapshot)); model.message("已复制此终端文本"); copyText = null
-            }) { Text("复制全部") } },
-            dismissButton = { TextButton(onClick = { copyText = null }) { Text("关闭") } })
+            confirmButton = { TextButton(enabled = !snapshot.selection.collapsed, onClick = {
+                val selected = snapshot.text.substring(snapshot.selection.min, snapshot.selection.max)
+                clipboard.setText(AnnotatedString(selected))
+                model.message("已复制所选文本")
+                copyText = null
+            }) { Text("复制所选") } },
+            dismissButton = { Row {
+                TextButton(enabled = snapshot.text.isNotEmpty(), onClick = {
+                    clipboard.setText(AnnotatedString(snapshot.text))
+                    model.message("已复制此终端文本")
+                    copyText = null
+                }) { Text("复制全部") }
+                if (session.canWrite) TextButton(onClick = { copyText = null; pasteRequest++ }) { Text("粘贴") }
+                TextButton(onClick = { copyText = null }) { Text("关闭") }
+            } })
     }
     if (closing) AlertDialog(onDismissRequest = { closing = false }, title = { Text(if (session.remoteTarget.isEmpty()) "关闭此终端？" else "断开此会话？") },
         text = { Text(if (session.remoteTarget.isEmpty()) "该标签中的 Agent 与 Shell 将停止。关闭电脑登录标签只会断开 SSH，电脑任务继续。" else "移除手机标签，电脑上的任务继续运行，可以再次接续。") },
@@ -1016,14 +1034,13 @@ private class TerminalCursor(var serial: Long = 0, var fontDelta: Int = 0, var s
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable private fun TerminalSurface(model: WorkbenchModel, session: TerminalSession, fontDelta: Int, keyboardRequest: Int, scrollRequest: Int, bottomRequest: Int,
-    copyRequest: Int, pasteRequest: Int, onCopyText: (String) -> Unit, modifier: Modifier) {
+    copyRequest: Int, pasteRequest: Int, onCopyText: (TextFieldValue) -> Unit, modifier: Modifier) {
     val context = LocalContext.current
     val palette = LocalWorkbenchPalette.current
     var ready by remember { mutableStateOf(false) }
     val cursor = remember { TerminalCursor() }
     val replayThrough = remember { session.after }
     val handler = remember { Handler(Looper.getMainLooper()) }
-    val clipboard = LocalClipboardManager.current
     val browser = remember {
         TerminalWebView(context) { model.send(session.id, it) }.apply {
             setOnFocusChangeListener { _, focused -> model.terminalFocusChanged(session.id, focused) }
@@ -1073,7 +1090,7 @@ private class TerminalCursor(var serial: Long = 0, var fontDelta: Int = 0, var s
         if (copyRequest > 0) browser.requestCopyText()
     }
     LaunchedEffect(pasteRequest) {
-        if (pasteRequest > 0 && session.canWrite) clipboard.getText()?.text?.let { browser.pasteText(it) }
+        if (pasteRequest > 0 && session.canWrite) browser.pasteClipboard()
     }
     Box(modifier) {
         AndroidView(factory = { browser }, modifier = Modifier.fillMaxSize(), update = { view ->

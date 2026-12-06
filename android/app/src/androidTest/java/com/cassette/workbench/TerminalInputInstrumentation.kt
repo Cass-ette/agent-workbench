@@ -197,15 +197,79 @@ class TerminalInputInstrumentation : Instrumentation() {
         } }
         editor.commit()
     }
+    private fun verifyPartialCopy(view: WebView) {
+        val clipboard = targetContext.getSystemService(android.content.ClipboardManager::class.java)
+        eval(view, "terminal.write('\\r\\nAA选这几个字ZZ\\r\\nBB跨行CC\\r\\n');true")
+        until("sample text rendered") { hasLine(view, "BB跨行CC") }
+        // Touch the trailing cell of 选. Check the actual clipboard after the dialog opens.
+        val point = org.json.JSONArray(eval(view, """
+            (() => {
+                const buffer = terminal.buffer.active;
+                const row = Array.from({length: terminal.rows}, (_, i) => i).find(i =>
+                    buffer.getLine(buffer.viewportY + i)?.translateToString(true) === 'AA选这几个字ZZ');
+                const rect = terminal.element.querySelector('.xterm-screen').getBoundingClientRect();
+                return [(rect.left + rect.width * 3.5 / terminal.cols) / innerWidth,
+                        (rect.top + rect.height * (row + 0.5) / terminal.rows) / innerHeight];
+            })()
+        """.trimIndent()))
+        val location = IntArray(2)
+        runOnMainSync { view.getLocationOnScreen(location) }
+        val x = location[0] + (view.width * point.getDouble(0)).toFloat()
+        val y = location[1] + (view.height * point.getDouble(1)).toFloat()
+        val down = android.os.SystemClock.uptimeMillis()
+        sendPointerSync(MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x, y, 0))
+        Thread.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 100)
+        sendPointerSync(MotionEvent.obtain(down, android.os.SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y, 0))
+        until("long press selects the touched character") { runCatching { tabBounds("复制所选") }.isSuccess }
+        val selected = tabBounds("复制所选")
+        tapAt(selected.exactCenterX(), selected.exactCenterY())
+        until("copied wide character") {
+            var actual: CharSequence? = null
+            runOnMainSync { actual = clipboard.primaryClip?.getItemAt(0)?.text }
+            actual?.toString() == "选"
+        }
+        for (expected in listOf("这几个字", "字ZZ\nBB跨")) {
+            until("terminal toolbar ready") { runCatching { tabBounds("复制文本") }.isSuccess }
+            val copy = tabBounds("复制文本")
+            tapAt(copy.exactCenterX(), copy.exactCenterY())
+            until("selectable copy field") {
+                fun findField(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+                    if (node.text?.contains(expected) == true &&
+                        node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_SELECTION }) return node
+                    for (index in 0 until node.childCount) {
+                        node.getChild(index)?.let { child -> findField(child)?.let { return it } }
+                    }
+                    return null
+                }
+                val field = uiAutomation.rootInActiveWindow?.let(::findField) ?: return@until false
+                val start = field.text.indexOf(expected)
+                check(start >= 0)
+                field.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, start)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, start + expected.length)
+                })
+            }
+            val confirm = tabBounds("复制所选")
+            tapAt(confirm.exactCenterX(), confirm.exactCenterY())
+            until("clipboard contains only the selected range") {
+                var actual: CharSequence? = null
+                runOnMainSync { actual = clipboard.primaryClip?.getItemAt(0)?.text }
+                actual?.toString() == expected
+            }
+        }
+    }
+
     private fun verifyCopyAndPaste(model: WorkbenchModel, view: WebView, id: String) {
         val terminalView = view as TerminalWebView
         val wrapped = "COPY_中文_" + "x".repeat(eval(view, "terminal.cols").toInt() - 9) + " wrapped_tail"
         eval(view, "terminal.write(${org.json.JSONObject.quote("\r\n$wrapped\r\n")});true")
         until("copy joins soft wraps and preserves Chinese") {
-            eval(view, "window.terminalCopyText().includes(${org.json.JSONObject.quote(wrapped)})") == "true"
+            eval(view, "window.terminalCopySnapshot().text.includes(${org.json.JSONObject.quote(wrapped)})") == "true"
         }
         val inputs = model.termux.request("/test/state").getInt("inputs")
         until("copy button visible") { runCatching { tabBounds("复制文本") }.isSuccess }
+        verifyPartialCopy(view)
+        until("terminal toolbar ready") { runCatching { tabBounds("复制文本") }.isSuccess }
         val copy = tabBounds("复制文本")
         tapAt(copy.exactCenterX(), copy.exactCenterY())
         until("copy dialog opens") { runCatching { tabBounds("复制终端文本") }.isSuccess }
@@ -234,7 +298,13 @@ class TerminalInputInstrumentation : Instrumentation() {
         runOnMainSync { terminalView.inputEnabled = true }
         eval(view, "window.setInputEnabled(true);true")
         val command = "printf '\\103\\117\\120\\131\\137\\120\\101\\123\\124\\105\\137\\117\\113\\n'"
-        runOnMainSync { terminalView.pasteText(command) }
+        runOnMainSync {
+            view.requestFocus()
+            targetContext.getSystemService(android.content.ClipboardManager::class.java)
+                .setPrimaryClip(android.content.ClipData.newPlainText("test", command))
+            val connection = terminalView.onCreateInputConnection(EditorInfo())!!
+            check(connection.performContextMenuAction(android.R.id.paste))
+        }
         until("paste reaches PTY") { model.termux.request("/test/state").getInt("inputs") > inputs }
         check(!hasLine(view, "COPY_PASTE_OK")) { "Paste unexpectedly submitted a command" }
         runOnMainSync { model.send(id, "\r") }

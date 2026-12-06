@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" role="img" aria-label="work 终端图标">
+<rect x="4" y="4" width="112" height="112" rx="26" fill="#252824"/>
+<g transform="translate(23.2 26.4) scale(1.6)"><g id="terminal-o">
+    <path fill="#f1eee2" fill-rule="evenodd" d="M23 0C38 0 46 7 46 21S38 42 23 42S0 35 0 21S8 0 23 0ZM23 7C12.5 7 7.5 11.5 7.5 21S12.5 35 23 35S38.5 30.5 38.5 21S33.5 7 23 7Z"/>
+    <path fill="#f1eee2" d="M12.8 17.1L15.2 14.6L22.8 21.3L15.2 28L12.8 25.4L17.7 21.3Z"/>
+    <path fill="#c8b38e" d="M23.6 25H32.8V28.3H23.6Z"/>
+  </g></g>
+</svg>

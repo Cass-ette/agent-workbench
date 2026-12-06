@@ -1,50 +1,50 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.17 测试版（Pre-release）\n\n## macOS 应用图标\n\nDock、访达和应用切换器使用新的工作台图标。字母 o 中嵌入终端提示符 `>_`。\n\n\n源码提交：b33618bc3999178a46ea9444b299fcc2773dd224",
+  "notes": "1.2.0-beta.18 测试版（Pre-release）\n\n## 三端应用图标\n\nAndroid 和 Windows 换上与 Mac 相同的工作台图标，字母 o 中嵌入终端提示符 `>_`。Android 图标随启动器适配圆形和圆角外框；在支持主题图标的 Android 13 及以上启动器中也能跟随系统配色。\n\n\n源码提交：c6300fd2329e8e1820004d24f9f780187aa1f256",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47646716396-1/Agent-Workbench-macos-universal-1.2.0-beta.17.zip",
-      "size": 6072672,
-      "sha256": "f4e112a2a5f315b63b7eda81d4b86f49df831be3e7db2c934b21d956fc401ce4",
-      "release_version": "1.2.0-beta.17"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47649812159-1/Agent-Workbench-macos-universal-1.2.0-beta.18.zip",
+      "size": 6072670,
+      "sha256": "f9dc00d7fd1ee756acad110a5498926762e74ca745bd6e387310980548e8346e",
+      "release_version": "1.2.0-beta.18"
     },
     {
       "platform": "windows",
       "arch": "x64",
       "channel": "preview",
-      "version": "0.1.77",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47645242220-1/Agent-Workbench-windows-x64-1.2.0-beta.16-setup.exe",
-      "size": 2909134,
-      "sha256": "cc02d17e60bccc8b961c31537c247cf6e361ca6f30a4a16075847822b97a6c51",
-      "release_version": "1.2.0-beta.16"
+      "version": "0.1.79",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47649812159-1/Agent-Workbench-windows-x64-1.2.0-beta.18-setup.exe",
+      "size": 2881634,
+      "sha256": "23c655cfbc24d5fc6552f89722a2877d45efe4489ffa696fe610439b55b1f3f7",
+      "release_version": "1.2.0-beta.18"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.124",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47645242220-1/Agent-Workbench-android-universal-1.2.0-beta.16.apk",
-      "size": 9448558,
-      "sha256": "30a2988fc74e6ed52e44258ec058d4351df3317eb9f1f8502572f746fe1988f1",
-      "build": 126,
+      "version": "0.1.126",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47649812159-1/Agent-Workbench-android-universal-1.2.0-beta.18.apk",
+      "size": 9450021,
+      "sha256": "69767956b5fb4bb3c8033eeaec7c13468d75d4043ecb485ee0f4dbacb11b5ef8",
+      "build": 128,
       "signing": "development",
-      "release_version": "1.2.0-beta.16"
+      "release_version": "1.2.0-beta.18"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.124",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47645242220-1/Agent-Workbench-android-universal-1.2.0-beta.16.apk",
-      "size": 9448558,
-      "sha256": "30a2988fc74e6ed52e44258ec058d4351df3317eb9f1f8502572f746fe1988f1",
-      "build": 126,
+      "version": "0.1.126",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-47649812159-1/Agent-Workbench-android-universal-1.2.0-beta.18.apk",
+      "size": 9450021,
+      "sha256": "69767956b5fb4bb3c8033eeaec7c13468d75d4043ecb485ee0f4dbacb11b5ef8",
+      "build": 128,
       "signing": "release",
-      "release_version": "1.2.0-beta.16"
+      "release_version": "1.2.0-beta.18"
     }
   ]
 }

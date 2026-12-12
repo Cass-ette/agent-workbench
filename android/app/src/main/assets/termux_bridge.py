@@ -562,7 +562,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.command == "GET" and uri.path == "/health":
                 return self.reply(200, {"service": "agent-workbench-termux", "version": self.server.version,
-                                        "build": self.server.build, "capabilities": ["pty", "ssh", "ssh-pairing", "ssh-address-verification", "remote-workbench", "remote-connection-state", "debian-runtime", "debian-shell", "linux-vm", "vm-agent", "versioned-runtime", "agy-client", "usage", "history", "history-actions", "history-archive", "history-projects", "history-project-archive", "tool-bridge"]})
+                                        "build": self.server.build, "capabilities": ["pty", "ssh", "ssh-pairing", "ssh-address-verification", "remote-workbench", "remote-connection-state", "remote-observe", "debian-runtime", "debian-shell", "linux-vm", "vm-agent", "versioned-runtime", "agy-client", "usage", "history", "history-actions", "history-archive", "history-projects", "history-project-archive", "tool-bridge"]})
             if self.command == "GET" and uri.path == "/usage":
                 return self.reply(200, usage_snapshot())
             if self.command == "GET" and uri.path == "/tools":
@@ -663,7 +663,7 @@ class Handler(BaseHTTPRequestHandler):
                             session.connection = connection
                     self.server.sessions[connection.id] = connection
                 return self.reply(201, {"id": connection.id})
-            remote_match = re.fullmatch(r"/remote/([0-9a-f-]{36})(/rpc|/attach)?", uri.path)
+            remote_match = re.fullmatch(r"/remote/([0-9a-f-]{36})(/rpc|/attach|/observe)?", uri.path)
             if remote_match:
                 from remote_workbench import RemoteSession
                 target_id = str(uuid.UUID(remote_match.group(1)))
@@ -678,14 +678,26 @@ class Handler(BaseHTTPRequestHandler):
                 if connection is None: raise HistoryUnavailable("请先连接电脑工作台")
                 if self.command == "POST" and remote_match.group(2) == "/rpc":
                     return self.reply(200, connection.call(payload))
-                if self.command == "POST" and remote_match.group(2) == "/attach":
-                    value = connection.call({"op": "attach", "session_id": payload.get("session_id"), "take_control": True})
+                if self.command == "POST" and remote_match.group(2) in ("/observe", "/attach"):
+                    # Old bridges unconditionally claim control on /attach. Keep
+                    # viewing on a distinct route that cannot fall back to it.
+                    observe = remote_match.group(2) == "/observe"
+                    request = {"op": "observe" if observe else "attach", "session_id": payload.get("session_id")}
+                    if not observe:
+                        request["take_control"] = True
+                    value = connection.call(request)
+                    if value["id"] != request["session_id"]:
+                        raise ValueError("电脑返回的会话不匹配，请刷新后重试")
+                    read_only = observe or value.get("can_write") is False
                     with self.server.guard:
+                        if self.server.remotes.get(target_id) is not connection:
+                            raise ValueError("电脑连接已切换，请刷新后重试")
                         existing = next((s for s in self.server.sessions.values() if isinstance(s, RemoteSession)
                                          and s.connection is connection and s.remote_id == value["id"]), None)
-                        proxy = existing or RemoteSession(connection, value)
+                        proxy = existing or RemoteSession(connection, value, read_only=read_only)
+                        proxy.read_only = read_only
                         self.server.sessions[proxy.id] = proxy
-                    return self.reply(200, {**value, "id": proxy.id, "remote_id": value["id"]})
+                    return self.reply(200, {**value, "id": proxy.id, "remote_id": value["id"], "can_write": not read_only})
             if self.command == "POST" and uri.path == "/tools":
                 client, environment = payload.get("client"), payload.get("environment", "debian")
                 action = payload.get("action")

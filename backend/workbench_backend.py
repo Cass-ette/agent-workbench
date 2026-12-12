@@ -856,10 +856,10 @@ def global_history_list(workspace=None, client=None, include_archived=False, agy
     print(json.dumps({"sessions": session_history.public_rows(rows), "warnings": list(dict.fromkeys(warnings))}, ensure_ascii=False))
 
 
-def terminal_history_refs(pid, client):
-    """Return candidate references held open by the outer CLI in this PTY."""
-    if sys.platform != "darwin" or pid <= 1 or client not in ("codex", "claude", "agy"):
-        return []
+def terminal_history_files(pids, client):
+    """One process snapshot and one lsof for all PTYs, keyed by the launching PID."""
+    if sys.platform != "darwin" or not pids or client not in ("codex", "claude", "agy"):
+        return {}
     try:
         table = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,comm="], capture_output=True,
                                text=True, check=True, timeout=3).stdout
@@ -872,34 +872,100 @@ def terminal_history_refs(pid, client):
                 child, parent = map(int, fields[:2])
                 children.setdefault(parent, []).append(child)
                 programs[child] = Path(fields[2])
-        layer = [pid]
-        while layer:
-            matches = [child for child in layer if child in programs and
-                       (programs[child].name == client or programs[child] == installed)]
-            if matches:
-                break
-            layer = [child for parent in layer for child in children.get(parent, [])]
-        if not layer or len(matches) != 1:
-            return []
-        files = subprocess.run(["/usr/sbin/lsof", "-nP", "-p", str(matches[0]), "-Ffan0"],
+        owners = {}
+        for pid in pids:
+            if not isinstance(pid, int) or pid <= 1:
+                continue
+            layer = [pid]
+            visited = set()
+            while layer:
+                matches = [child for child in layer if child in programs and
+                           (programs[child].name == client or programs[child] == installed)]
+                if matches:
+                    if len(matches) == 1:
+                        owners.setdefault(matches[0], set()).add(pid)
+                    break
+                visited.update(layer)
+                layer = [child for parent in layer for child in children.get(parent, []) if child not in visited]
+        if not owners:
+            return {}
+        files = subprocess.run(["/usr/sbin/lsof", "-nP", "-p", ",".join(map(str, owners)), "-Ffan0"],
                                capture_output=True, timeout=4).stdout
     except (OSError, ValueError, subprocess.SubprocessError):
-        return []
-    refs = set()
+        return {}
+    result = {}
+    pid = None
     writable = False
     for field in files.split(b"\0"):
         field = field.lstrip(b"\n")
-        if field.startswith(b"f"):
+        if field.startswith(b"p"):
+            writable = False
+            roots = owners.get(int(field[1:])) if field[1:].isdigit() else None
+            pid = next(iter(roots)) if roots and len(roots) == 1 else None
+        elif field.startswith(b"f"):
             writable = False
         elif field.startswith(b"a"):
             writable = field in (b"aw", b"au")
-        if not writable or not field.startswith(b"n/"):
+        if not pid or not writable or not field.startswith(b"n/"):
             continue
         path = Path(os.fsdecode(field[1:]))
         if ((client == "agy" and path.parent.name == "conversations" and path.suffix == ".db")
                 or (client != "agy" and path.suffix == ".jsonl")):
-            refs.add(history_module()._session_ref(client, path))
-    return sorted(refs)
+            result.setdefault(pid, set()).add(path)
+    return result
+
+
+def terminal_history_refs(pid, client):
+    paths = terminal_history_files([pid], client).get(pid, ())
+    return sorted({history_module()._session_ref(client, path) for path in paths})
+
+
+def codex_transcript_target(row, path):
+    history = history_module()
+    session_id = path.stem[-36:]
+    if not history._valid_id(session_id) or not path.name.startswith("rollout-") or path.suffix != ".jsonl":
+        return None
+    if row.get("global") is True:
+        home = USER_ROOT / ".codex"
+    else:
+        profile = row.get("profile")
+        if not profile or profile in (".", "..") or Path(profile).name != profile:
+            return None
+        home = CODEX_HOME_ROOT / profile
+        parts = path.relative_to(home).parts
+        if len(parts) > 1 and (parts[0].startswith("branch-") or
+                               (len(parts[0]) == 16 and all(c in "0123456789abcdef" for c in parts[0]))):
+            home = home / parts[0]
+    if not path.is_relative_to(home / "sessions") or path.resolve(strict=True) != path or not path.is_file():
+        return None
+    if history.branch_usage_context(home, path)[0]:
+        return None
+    ref = history._session_ref("codex", path)
+    if (row.get("source") and row["source"] != ref) or row.get("fork") == ref:
+        return None
+    with path.open("rb") as stream:
+        header = json.loads(stream.readline(1024 * 1024))
+    meta = header.get("payload") if isinstance(header, dict) and header.get("type") == "session_meta" else None
+    if (not isinstance(meta, dict) or meta.get("id") != session_id
+            or not history._same_workspace(meta.get("cwd"), row.get("workspace", ""))):
+        return None
+    return {"path": str(path), "id": session_id}
+
+
+def codex_transcript_targets(rows):
+    files = terminal_history_files([row["pid"] for row in rows], "codex")
+    result = {}
+    for row in rows:
+        paths = [p for p in files.get(row["pid"], ()) if p.name.startswith("rollout-")]
+        if len(paths) != 1:
+            continue
+        try:
+            target = codex_transcript_target(row, paths[0])
+        except (OSError, RuntimeError, ValueError, TypeError):
+            continue
+        if target:
+            result[row["instance"]] = target
+    return result
 
 
 def archive_history_from_stdin():
@@ -1469,7 +1535,7 @@ def main():
         "profile-models", "add-profile-stdin", "remove-profile", "set-gateway-stdin",
         "set-profile-gateway-stdin", "launch", "codex-launch", "agy-launch", "agy-history",
         "tools-get", "tools-save", "tools-import",
-        "screen-probe",
+        "screen-probe", "codex-transcripts-stdin",
     ])
     parser.add_argument("--terminal-pid", type=int, default=0)
     parser.add_argument("--model", default=DEFAULT_MODEL)
@@ -1489,6 +1555,9 @@ def main():
     parser.add_argument("--agy-permission", choices=["standard", "restricted", "dangerous"], default="standard")
     parser.add_argument("--agy-protocol", choices=["openai", "genai"], default="openai")
     arguments = parser.parse_args()
+    if arguments.action == "codex-transcripts-stdin":
+        print(json.dumps(codex_transcript_targets(json.load(sys.stdin))))
+        return 0
     migrate_legacy_layout()
     if arguments.action.startswith("tools-"):
         if arguments.client not in ("codex", "claude", "agy"):

@@ -4,6 +4,40 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TerminalInputStateTest {
+    @Test fun disconnectedViewerKeepsOnlyTheLastSuccessfulSync() {
+        val view = TerminalInputState(observing = true).snapshot(false, "other_device", syncedAt = 5000L)
+        val lost = view.copy(control = RemoteControlState.Unavailable)
+        assertTrue(lost.statusLabel.contains("上次同步"))
+        assertEquals(lost, lost.snapshot(true, "controlled", -1, 9000L))
+        val restored = lost.snapshot(false, "read_only", syncedAt = 10000L)
+        assertEquals(10000L, restored.lastSync)
+        assertFalse(restored.statusLabel.contains("上次同步"))
+        assertFalse(restored.canWrite)
+        assertEquals("", RemoteTask("1", "a", "/p", true).status())
+        val running = RemoteTask("1", "a", "/p", true, remoteControl = false, phase = "working")
+        assertEquals("处理中 · 电脑控制", running.status())
+    }
+    @Test fun runningTaskUsesOnlyTheAdvertisedActionAndExistingTabWins() {
+        assertEquals(RemoteTaskAction.LegacyAttach, RemoteTaskAction.forTask(false, listOf("sessions")))
+        assertEquals(RemoteTaskAction.Observe, RemoteTaskAction.forTask(false, listOf("observe")))
+        assertEquals(RemoteTaskAction.ShowTab, RemoteTaskAction.forTask(true, listOf("observe")))
+        assertEquals(RemoteTaskAction.ShowTab, RemoteTaskAction.forTask(true, emptyList()))
+    }
+
+    @Test fun observerStaysReadOnlyUntilExplicitClaimEvenAfterReconnecting() {
+        val viewer = TerminalInputState(RemoteControlState.ReadOnly, observing = true)
+        val reconnected = viewer.copy(control = RemoteControlState.Checking).snapshot(true, "controlled")
+        assertFalse(reconnected.canWrite)
+        assertEquals(RemoteControlState.ReadOnly, reconnected.control)
+        val other = reconnected.snapshot(false, "other_device")
+        assertEquals(RemoteControlState.OtherDevice, other.control)
+        val writer = other.claimed()
+        assertTrue(writer.canWrite)
+        assertFalse(writer.observing)
+        assertEquals(writer, writer.snapshot(false, "other_device", other.epoch))
+        assertEquals(RemoteControlState.Desktop, writer.snapshot(false, "desktop").control)
+    }
+
     @Test fun oldComputerCannotBeMistakenForDesktopTakeover() {
         val state = TerminalInputState().snapshot(false, "")
         assertEquals(RemoteControlState.ReadOnly, state.control)

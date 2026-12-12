@@ -32,6 +32,12 @@ struct ManagerView: View {
             isTerminalFullScreen = false
             columnVisibility = .all
         }
+        .task {
+            while !Task.isCancelled {
+                await model.refreshActivities()
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            }
+        }
         .onChange(of: model.terminalSessions.count) { oldValue, newValue in
             if newValue > oldValue {
                 isTaskSetupVisible = false
@@ -150,6 +156,14 @@ struct ManagerView: View {
             .buttonStyle(.borderless)
             .padding(.horizontal, 16)
             .padding(.bottom, 14)
+
+            if !model.terminalSessions.isEmpty {
+                RunningSessionsList(model: model) { id in
+                    isTaskSetupVisible = false
+                    model.selectTerminal(id)
+                }
+                Divider().padding(.vertical, 10)
+            }
 
             HStack {
                 Text("调用配置")
@@ -826,6 +840,97 @@ private struct UsageDetailsView: View {
             if page == 0 { ScrollView { UsageAnalyticsView(model: model) }.frame(maxHeight: 640) }
             else { GatewayBillingPanel(model: model) }
         }.padding(18).frame(width: 620)
+    }
+}
+
+private struct RunningSessionsList: View {
+    @ObservedObject var model: ManagerModel
+    let select: (UUID) -> Void
+    @Environment(\.workbenchPalette) private var palette
+    @State private var onlyAttention = false
+    @State private var expanded = true
+
+    var body: some View {
+        let pending = model.terminalSessions.filter {
+            let item = model.activity($0)
+            return $0.isRunning ? item.needsAttention : item.unread
+        }
+        let rows = onlyAttention ? pending : model.terminalSessions
+        VStack(spacing: 6) {
+            HStack {
+                Button { expanded.toggle() } label: {
+                    Label("本机会话", systemImage: expanded ? "chevron.down" : "chevron.right")
+                }.buttonStyle(.plain)
+                Spacer(minLength: 4)
+                Button {
+                    onlyAttention.toggle()
+                    expanded = true
+                } label: {
+                    Label("需我处理 \(pending.count)", systemImage: onlyAttention ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(onlyAttention ? palette.color("accent") : palette.color("muted"))
+                .help(onlyAttention ? "显示全部本机会话" : "只看有新回复的会话")
+            }
+            .font(.system(size: 11, weight: .medium))
+            .padding(.horizontal, 12)
+            if expanded {
+                if rows.isEmpty {
+                    Text("暂无待处理会话").font(.caption).foregroundStyle(.secondary).padding(.vertical, 6)
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(spacing: 2) {
+                                ForEach(rows) { session in
+                                    row(session).id(session.id)
+                                }
+                            }
+                        }
+                        .frame(height: CGFloat(min(3, rows.count) * 58))
+                        .onChange(of: model.selectedTerminalID, initial: true) { _, id in
+                            if let id { proxy.scrollTo(id) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func row(_ session: TerminalSession) -> some View {
+        let item = model.activity(session)
+        let selected = model.selectedTerminalID == session.id
+        return Button { select(session.id) } label: {
+            HStack(spacing: 7) {
+                HarnessIcon(client: session.client).accessibilityLabel(session.client.title)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(session.customTitle ?? session.workspaceName).font(.system(size: 12, weight: .medium))
+                        Spacer(minLength: 0)
+                        if item.unread {
+                            Image(systemName: "circle.fill").font(.system(size: 7))
+                                .foregroundStyle(palette.color("accent")).accessibilityLabel("新回复")
+                        }
+                        Text(item.lastActivity ?? session.openedAt, style: .time).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    Text(session.customTitle == nil ? session.title : session.workspaceName + " · " + session.profileName)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 5) {
+                        Text(item.label(running: session.isRunning))
+                            .foregroundStyle(item.needsAttention ? palette.color("accent") : palette.color("muted"))
+                        if session.isRunning {
+                            Text(item.remote ? "移动端控制" : "本机控制").foregroundStyle(.secondary)
+                        }
+                    }
+                }.font(.system(size: 10)).lineLimit(1)
+            }
+            .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 56)
+            .background(selected ? palette.color("accent").opacity(0.13) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 6)
+        .help("\(session.title)\n\(session.workspace)\n\(session.profileName)")
     }
 }
 

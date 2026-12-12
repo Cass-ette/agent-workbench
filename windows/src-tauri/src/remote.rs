@@ -127,6 +127,7 @@ impl Uploads {
 #[derive(Default)]
 pub struct Replay {
     bytes: VecDeque<u8>,
+    last_activity: f64,
     base: u64,
     owner: String,
     expires: Option<Instant>,
@@ -137,7 +138,16 @@ pub struct Replay {
     pending_exit: Option<u32>,
 }
 impl Replay {
+    pub fn opened() -> Self {
+        let mut replay = Self::default();
+        replay.note_activity();
+        replay
+    }
+    pub fn note_activity(&mut self) {
+        self.last_activity = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    }
     pub fn process_exited(&mut self, code: u32) {
+        self.note_activity();
         self.pending_exit = Some(code);
         if self.reader_done {
             self.exit_code = Some(code);
@@ -151,6 +161,7 @@ impl Replay {
         !self.owner.is_empty() && self.expires.is_some_and(|t| t > Instant::now())
     }
     pub fn append(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() { self.note_activity(); }
         self.bytes.extend(bytes);
         while self.bytes.len() > 1_048_576 {
             self.bytes.pop_front();
@@ -171,6 +182,15 @@ impl Replay {
         self.owner = client.into();
         self.expires = Some(Instant::now() + Duration::from_secs(30));
         self.release_reason = "";
+    }
+    fn open_session(&mut self, op: &str, client: &str, session: &Value) -> Result<Value, String> {
+        if session["running"] != true {
+            return Err("电脑会话已结束或不存在，请刷新".into());
+        }
+        if op == "attach" {
+            self.claim(client);
+        }
+        Ok(session.clone())
     }
     fn require_control(&mut self, client: &str, input: Option<&str>) -> Result<bool, String> {
         if client.is_empty()
@@ -193,6 +213,11 @@ impl Replay {
             }
         }
         Ok(true)
+    }
+    fn poll_output(&mut self, request: &Value, client: &str) -> Value {
+        // A viewer can share a connection with a controller. Never renew its lease.
+        let viewer = if request["read_only"] == true { "" } else { client };
+        self.snapshot(request["after"].as_u64().unwrap_or(0), viewer)
     }
     fn snapshot(&mut self, after: u64, client: &str) -> Value {
         let control = !client.is_empty()
@@ -366,6 +391,33 @@ fn serve(mut stream: TcpStream, token: &str, app: tauri::AppHandle, running: Arc
     );
 }
 
+// Drop the registry locks before inspecting individual terminals. A remote
+// attach already holds the replay lock when it checks the session metadata.
+fn session_rows(state: &AppState) -> Result<Vec<Value>, String> {
+    let mut rows: Vec<_> = state.remote_sessions.lock().map_err(|_| "会话不可用")?
+        .values().cloned().collect();
+    let outputs = state.remote_output.lock().map_err(|_| "终端输出不可用")?.clone();
+    for row in &mut rows {
+        row["phase"] = json!("unknown");
+        if let Some(output) = row["id"].as_str().and_then(|id| outputs.get(id)) {
+            if let Ok(replay) = output.try_lock() {
+                row["last_activity"] = json!(replay.last_activity);
+                row["remote_control"] = json!(row["running"] == true && replay.has_remote_control());
+            }
+        }
+    }
+    Ok(rows)
+}
+
+#[tauri::command]
+pub fn terminal_activity(state: tauri::State<'_, AppState>) -> Result<Vec<Value>, String> {
+    session_rows(&state)
+}
+
+fn is_running_history(row: &Value, reference: &str) -> bool {
+    row["running"] == true && row["history_ref"].as_str() == Some(reference)
+}
+
 fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
     let text = |key: &str| request.get(key).and_then(Value::as_str).unwrap_or("");
     let op = text("op");
@@ -377,15 +429,9 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
     let state = app.state::<AppState>();
     if op == "state" {
         let config = state.config.lock().map_err(|_| "配置不可用")?.clone();
-        let sessions: Vec<_> = state
-            .remote_sessions
-            .lock()
-            .map_err(|_| "会话不可用")?
-            .values()
-            .cloned()
-            .collect();
+        let sessions = session_rows(&state)?;
         return Ok(
-            json!({"schema":1,"platform":"windows","capabilities":["sessions","launch","system-cli","history","history-archive","history-projects","history-project-archive","reasoning-effort","models","attachments"],
+            json!({"schema":1,"platform":"windows","capabilities":["sessions","observe","launch","system-cli","history","history-archive","history-projects","history-project-archive","reasoning-effort","models","attachments"],
             "profiles":config.profiles,"workspace":config.workspace,"workspaces":[],"profile_id":config.selected_profile_id,
             "client":config.client,"model":config.model,"permissions":config.remote_permissions,"sessions":sessions}),
         );
@@ -475,9 +521,7 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
                         .lock()
                         .map_err(|_| "会话不可用")?
                         .values()
-                        .find(|r| {
-                            r.get("history_ref").and_then(Value::as_str) == Some(&row.history_ref)
-                        })
+                        .find(|r| is_running_history(r, &row.history_ref))
                         .cloned();
                     if let Some(existing) = existing {
                         return Ok(existing);
@@ -538,15 +582,6 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
                 app.clone(),
                 state,
             )?;
-            if matches!(action, "original" | "recent") {
-                if let Some(source) = source {
-                    if let Ok(mut rows) = app.state::<AppState>().remote_sessions.lock() {
-                        if let Some(row) = rows.get_mut(&info.id) {
-                            row["history_ref"] = json!(source.history_ref);
-                        }
-                    }
-                }
-            }
             info
         };
         let _ = app.emit("remote-terminal-created", &info);
@@ -564,7 +599,7 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
         let value = output
             .lock()
             .map_err(|_| "终端输出不可用")?
-            .snapshot(request["after"].as_u64().unwrap_or(0), client_id);
+            .poll_output(&request, client_id);
         return Ok(value);
     }
     let handle = state
@@ -608,20 +643,14 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
                     .ok_or("终端已退出")?
                     .write_all(bytes.as_bytes())
                     .map_err(|e| e.to_string())?;
+                replay.note_activity();
             }
             Ok(json!({"attached":true}))
         }
-        "attach" => {
-            replay.claim(client_id);
-            Ok(state
-                .remote_sessions
-                .lock()
-                .map_err(|_| "会话不可用")?
-                .get(id)
-                .cloned()
-                .ok_or("会话不存在")?)
+        "attach" | "observe" => {
+            let sessions = state.remote_sessions.lock().map_err(|_| "会话不可用")?;
+            replay.open_session(op, client_id, sessions.get(id).ok_or("会话不存在")?)
         }
-        "output" => Ok(replay.snapshot(request["after"].as_u64().unwrap_or(0), client_id)),
         "detach" => {
             replay.detach(client_id);
             Ok(json!({"detached":true}))
@@ -642,6 +671,7 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
                 .ok_or("终端已退出")?
                 .write_all(&bytes)
                 .map_err(|e| e.to_string())?;
+            if !bytes.is_empty() { replay.note_activity(); }
             Ok(json!({"accepted":true}))
         }
         "resize" => {
@@ -721,6 +751,100 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), vec![1, 2, 3, 4]);
         assert!(uploads.path(&id, "other", "phone").is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn session_list_shares_activity_and_control_without_reading_or_extending_the_lease() {
+        let state = AppState::new(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        let mut replay = Replay::opened();
+        replay.append(b"terminal output");
+        replay.claim("tablet");
+        let expiry = replay.expires;
+        let expected_activity = replay.last_activity;
+        let replay = Arc::new(Mutex::new(replay));
+        state.remote_output.lock().unwrap().insert("tab".into(), replay.clone());
+        state.remote_sessions.lock().unwrap().insert("tab".into(), json!({"id":"tab","running":true}));
+        let rows = session_rows(&state).unwrap();
+        assert_eq!(rows[0]["remote_control"], true);
+        assert_eq!(rows[0]["last_activity"], expected_activity);
+        assert_eq!(rows[0]["phase"], "unknown");
+        assert!(rows[0].get("data").is_none());
+        assert_eq!(replay.lock().unwrap().expires, expiry);
+        replay.lock().unwrap().release();
+        assert_eq!(session_rows(&state).unwrap()[0]["remote_control"], false);
+        replay.lock().unwrap().claim("phone");
+        state.remote_sessions.lock().unwrap().get_mut("tab").unwrap()["running"] = json!(false);
+        assert_eq!(session_rows(&state).unwrap()[0]["remote_control"], false);
+    }
+    #[test]
+    fn terminal_activity_tracks_pty_events_without_renewing_control() {
+        let mut replay = Replay::opened();
+        assert!(replay.last_activity > 0.0);
+        replay.last_activity = 1.0;
+        replay.claim("tablet");
+        let expiry = replay.expires;
+        replay.poll_output(&json!({"read_only":true}), "tablet");
+        assert_eq!(replay.last_activity, 1.0);
+        assert_eq!(replay.expires, expiry);
+        replay.append(b"working");
+        assert!(replay.last_activity > 1.0);
+        replay.last_activity = 1.0;
+        replay.process_exited(0);
+        assert!(replay.last_activity > 1.0);
+    }
+    #[test]
+    fn restore_only_reuses_a_running_terminal_with_the_exact_reference() {
+        let mut row = json!({"id":"terminal","history_ref":"original","running":true});
+        assert!(is_running_history(&row, "original"));
+        assert!(!is_running_history(&row, "terminal"));
+        row["running"] = json!(false);
+        assert!(!is_running_history(&row, "original"));
+    }
+    #[test]
+    fn observe_preserves_the_writer_until_explicit_takeover() {
+        let mut replay = Replay::default();
+        let session = json!({"id":"running-id","running":true,"history_ref":"history-id"});
+        replay.append(b"first");
+        assert_eq!(replay.open_session("observe", "tablet", &session).unwrap(), session);
+        assert!(!replay.has_remote_control());
+        assert!(replay.require_control("tablet", None).is_err());
+        replay.open_session("attach", "phone", &session).unwrap();
+        let expiry = replay.expires;
+        replay.open_session("observe", "tablet", &session).unwrap();
+        let first = replay.poll_output(&json!({"read_only":true}), "tablet");
+        assert_eq!(first["data"], STANDARD.encode(b"first"));
+        assert_eq!(first["can_write"], false);
+        assert_eq!(first["control_state"], "other_device");
+        assert_eq!(replay.owner, "phone");
+        assert_eq!(replay.expires, expiry);
+        assert!(replay.require_control("tablet", None).is_err());
+        replay.append(b"second");
+        let next = replay.poll_output(&json!({"read_only":true,"after":first["after"]}), "tablet");
+        assert_eq!(next["data"], STANDARD.encode(b"second"));
+        replay.open_session("attach", "tablet", &session).unwrap();
+        assert!(replay.require_control("phone", None).is_err());
+        assert!(replay.require_control("tablet", None).unwrap());
+        replay.release();
+        assert_eq!(replay.poll_output(&json!({}), "tablet")["control_state"], "desktop");
+    }
+    #[test]
+    fn read_only_poll_cannot_renew_a_shared_client_lease() {
+        let mut replay = Replay::default();
+        replay.claim("tablet");
+        let expiry = Some(Instant::now() + Duration::from_secs(5));
+        replay.expires = expiry;
+        replay.open_session("observe", "tablet", &json!({"running":true})).unwrap();
+        assert_eq!(replay.poll_output(&json!({"read_only":true}), "tablet")["can_write"], false);
+        assert_eq!(replay.expires, expiry);
+        assert_eq!(replay.poll_output(&json!({}), "tablet")["can_write"], true);
+        assert!(replay.expires > expiry);
+        replay.expires = Some(Instant::now() - Duration::from_secs(1));
+        let expired = replay.poll_output(&json!({"read_only":true}), "tablet");
+        assert_eq!(expired["control_state"], "read_only");
+        assert!(!replay.has_remote_control());
+        for op in ["observe", "attach"] {
+            assert!(replay.open_session(op, "phone", &json!({"running":false})).is_err());
+            assert!(!replay.has_remote_control());
+        }
     }
     #[test]
     fn control_state_distinguishes_expiry_takeover_and_detach() {

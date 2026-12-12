@@ -9,7 +9,22 @@ import androidx.compose.ui.focus.onFocusChanged
 import org.json.JSONObject
 
 data class RemoteProfile(val id: String, val name: String)
-data class RemoteTask(val id: String, val title: String, val workspace: String, val running: Boolean, val client: String = "")
+data class RemoteTask(
+    val id: String, val title: String, val workspace: String, val running: Boolean, val client: String = "",
+    val remoteControl: Boolean? = null, val lastActivity: Long? = null, val phase: String = "",
+) {
+    fun status(): String = listOfNotNull(
+        when (phase) {
+            "working" -> "处理中"
+            "completed" -> "本轮结束"
+            "interrupted" -> "已中断"
+            "failed" -> "本轮失败"
+            else -> null
+        },
+        remoteControl?.let { if (it) "移动端控制" else "电脑控制" },
+        lastActivity?.let { "最近活动 " + remoteTime(it) },
+    ).joinToString(" · ")
+}
 data class RemoteWorkbench(
     val platform: String, val profiles: List<RemoteProfile>, val tasks: List<RemoteTask>,
     val workspace: String, val profile: String, val client: String, val model: String,
@@ -28,7 +43,10 @@ data class RemoteWorkbench(
                 val row = profiles.getJSONObject(it); RemoteProfile(row.getString("id"), row.getString("name"))
             }, (0 until sessions.length()).map {
                 val row = sessions.getJSONObject(it)
-                RemoteTask(row.getString("id"), row.getString("title"), row.getString("workspace"), row.optBoolean("running", true), row.optString("client"))
+                RemoteTask(row.getString("id"), row.getString("title"), row.getString("workspace"), row.optBoolean("running", true), row.optString("client"),
+                    row.opt("remote_control") as? Boolean,
+                    row.optDouble("last_activity").takeIf { it.isFinite() && it > 0 }?.let { (it * 1000).toLong() },
+                    row.optString("phase"))
             }, value.optString("workspace"), value.optString("profile_id"), value.optString("client", "codex"), value.optString("model"),
                 value.optJSONObject("permissions")?.optString("codex", "unreviewed") ?: "unreviewed",
                 value.optJSONObject("permissions")?.optString("claude", "unreviewed") ?: "unreviewed",
@@ -88,13 +106,27 @@ data class RemoteWorkbench(
     TextButton(onClick = { history(true) }, enabled = !model.busy) { Text("电脑全部项目历史") }
     Text("电脑运行中的会话", style = MaterialTheme.typography.titleSmall)
     remote.tasks.filter { it.running }.forEach { task ->
-        TextButton(onClick = { model.attachRemote(task.id) }, enabled = !model.busy, modifier = Modifier.fillMaxWidth()) {
+        val tab = model.sessions.firstOrNull { it.remoteTarget == model.sshTarget?.id && it.remoteId == task.id }
+        val action = RemoteTaskAction.forTask(tab != null, remote.capabilities)
+        TextButton(onClick = {
+            when (action) {
+                RemoteTaskAction.ShowTab -> tab?.let { model.showRemoteTab(it.id) }
+                RemoteTaskAction.Observe -> model.attachRemote(task.id, observe = true)
+                RemoteTaskAction.LegacyAttach -> model.attachRemote(task.id)
+            }
+        }, enabled = !model.busy, modifier = Modifier.fillMaxWidth()) {
             if (task.client in agentClients) {
                 ClientIcon(task.client, Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
             }
-            Column(Modifier.weight(1f)) { Text(task.title); Text(task.workspace, style = MaterialTheme.typography.labelSmall) }
-            Text("接续并控制")
+            Column(Modifier.weight(1f)) {
+                Text(task.title)
+                Text(task.workspace, style = MaterialTheme.typography.labelSmall)
+                val status = task.status()
+                if (status.isNotBlank()) Text(status, style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Text(action.label)
         }
     }
 }

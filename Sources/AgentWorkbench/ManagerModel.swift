@@ -727,6 +727,10 @@ final class ManagerModel: ObservableObject {
     @Published var isStatusError = false
     @Published var terminalSessions: [TerminalSession] = []
     @Published private(set) var selectedTerminalID: UUID?
+    @Published private(set) var conversationTabs: Set<UUID> = []
+    @Published private(set) var activities: [UUID: SessionActivity] = [:]
+    private let transcriptMonitor = TranscriptMonitor()
+    private var refreshingActivities = false
     @Published var usage = UsageSnapshot.empty
     @Published var isLoadingUsage = false
     @Published var usageError = ""
@@ -792,7 +796,9 @@ final class ManagerModel: ObservableObject {
         ["id": session.id.uuidString, "title": session.title, "client": session.client.rawValue,
          "workspace": session.workspace, "profile_id": session.profileID, "model": session.model,
          "scope": session.isGlobal ? "system" : "workbench", "permissions": session.permissions,
-         "running": session.isRunning]
+         "running": session.isRunning, "remote_control": session.control.replay.hasRemoteControl,
+         "phase": session.isRunning ? activity(session).phase.rawValue : "unknown",
+         "last_activity": (activity(session).lastActivity ?? session.openedAt).timeIntervalSince1970]
     }
 
     private func handleRemoteRequest(_ data: Data) async -> Data {
@@ -814,7 +820,7 @@ final class ManagerModel: ObservableObject {
         if op == "ping" { return ["schema": 1] }
         guard let backend else { throw RemoteWorkbenchError.invalid("电脑工作台正在读取配置") }
         if op == "state" {
-            return ["schema": 1, "platform": "macos", "clients": ClientKind.allCases.map(\.rawValue), "capabilities": ["sessions", "launch", "system-cli", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
+            return ["schema": 1, "platform": "macos", "clients": ClientKind.allCases.map(\.rawValue), "capabilities": ["sessions", "observe", "launch", "system-cli", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
                     "profiles": profiles.map { ["id": $0.id, "name": $0.name, "gateway": $0.gateway ?? defaultGateway, "model_catalog_url": $0.model_catalog_url ?? ""] },
                     "workspace": workspace, "workspaces": workspaces, "client": activeClient.rawValue,
                     "profile_id": selectedProfileID, "model": selectedModel,
@@ -921,12 +927,13 @@ final class ManagerModel: ObservableObject {
             let input = "\u{1b}[200~" + shellQuote(path) + " " + "\u{1b}[201~"
             try session.control.remoteInput(Data(input.utf8), client: clientID, inputID: text("upload_id"))
             return ["attached": true]
-        case "attach":
+        case "observe", "attach":
             guard session.isRunning else { throw RemoteWorkbenchError.invalid("电脑进程已退出；请使用恢复历史") }
-            session.control.replay.claim(clientID)
+            if op == "attach" { session.control.replay.claim(clientID) }
             return remoteSessionRow(session)
         case "output":
-            var value = session.control.replay.snapshot(after: request["after"] as? Int ?? 0, client: clientID)
+            var value = session.control.replay.snapshot(after: request["after"] as? Int ?? 0, client: clientID,
+                                                        readOnly: request["read_only"] as? Bool == true)
             value["exit_code"] = session.isRunning ? NSNull() : (session.exitCode ?? 0) as Any
             return value
         case "input":
@@ -974,10 +981,54 @@ final class ManagerModel: ObservableObject {
     }
 
     func selectTerminal(_ id: UUID?) {
+        if let id { markViewed(id) }
         guard selectedTerminalID != id else { return }
         selectedTerminal?.control.setSelected(false)
         selectedTerminalID = id
-        selectedTerminal?.control.setSelected(true)
+        if let id { selectedTerminal?.control.setSelected(!conversationTabs.contains(id)) }
+    }
+
+    func showConversation(_ visible: Bool, for session: TerminalSession) {
+        guard selectedTerminal === session, session.client == .codex else { return }
+        session.control.setSelected(!visible)
+        if visible { conversationTabs.insert(session.id) }
+        else { conversationTabs.remove(session.id) }
+        markViewed(session.id)
+    }
+
+    func activity(_ session: TerminalSession) -> SessionActivity {
+        activities[session.id] ?? SessionActivity()
+    }
+
+    func markViewed(_ id: UUID) {
+        if activities[id]?.unread == true { activities[id]?.unread = false }
+    }
+
+    func refreshActivities() async {
+        guard !refreshingActivities else { return }
+        refreshingActivities = true
+        defer { refreshingActivities = false }
+        let requests = terminalSessions.compactMap(TranscriptRequest.init)
+        var targets: [String: TranscriptTarget] = [:]
+        if let backend, !requests.isEmpty,
+           let data = try? await backend.run(["codex-transcripts-stdin"], stdin: JSONEncoder().encode(requests)) {
+            targets = (try? JSONDecoder().decode([String: TranscriptTarget].self, from: data)) ?? [:]
+        }
+        let snapshots = await transcriptMonitor.read(targets)
+        guard !Task.isCancelled else { return }
+        var next = activities
+        for session in terminalSessions where session.isRunning {
+            let key = session.id.uuidString
+            var item = activity(session)
+            let pid = requests.first { $0.instance == key }?.pid
+            let verified = pid != nil && session.control.existingView?.process.shellPid == pid
+            item.update(verified ? snapshots[key] : nil, openedAt: session.openedAt,
+                        viewed: selectedTerminalID == session.id && NSApp?.isActive == true)
+            item.remote = session.control.replay.hasRemoteControl
+            item.output = session.control.replay.lastOutputAt
+            next[session.id] = item
+        }
+        if next != activities { activities = next }
     }
 
     func moveTerminal(_ id: UUID, to targetIndex: Int) {
@@ -1980,6 +2031,7 @@ final class ManagerModel: ObservableObject {
         guard let session = terminalSessions.first(where: { $0.id == sessionID }) else { return }
         pendingTerminalNames.removeValue(forKey: sessionID)?.cancel()
         session.processDidExit(exitCode)
+        activities[sessionID]?.remote = false
         Task { await refreshUsage() }
         if let exitCode, exitCode != 0 {
             setError("\(session.client.title) 已退出，状态码 \(exitCode)。")
@@ -1996,6 +2048,8 @@ final class ManagerModel: ObservableObject {
             selectTerminal(terminalSessions.last(where: { $0.id != session.id })?.id)
         }
         terminalSessions.removeAll { $0.id == session.id }
+        activities[session.id] = nil
+        conversationTabs.remove(session.id)
     }
 
     private func setError(_ message: String) {

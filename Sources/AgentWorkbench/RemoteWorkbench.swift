@@ -16,6 +16,7 @@ final class RemoteTerminalBuffer: @unchecked Sendable {
     private var base = 0
     private var end = 0
     private var owner = ""
+    private var lastOutput: Date?
     private var expires = Date.distantPast
     private var releaseReason = ""
     private let now: () -> Date
@@ -25,10 +26,15 @@ final class RemoteTerminalBuffer: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return !owner.isEmpty && expires > now()
     }
+    var lastOutputAt: Date? {
+        lock.lock(); defer { lock.unlock() }
+        return lastOutput
+    }
 
     func append(_ data: [UInt8]) {
         lock.lock(); defer { lock.unlock() }
         guard !data.isEmpty else { return }
+        lastOutput = now()
         let nextEnd = end + data.count
         var logical = end
         for byte in data {
@@ -63,13 +69,13 @@ final class RemoteTerminalBuffer: @unchecked Sendable {
         }
         return true
     }
-    func snapshot(after: Int, client: String) -> [String: Any] {
+    func snapshot(after: Int, client: String, readOnly: Bool = false) -> [String: Any] {
         lock.lock(); defer { lock.unlock() }
         let active = !owner.isEmpty && expires > now()
-        let controlled = !client.isEmpty && owner == client && active
+        let controlled = !readOnly && !client.isEmpty && owner == client && active
         let state: String
         if controlled { state = "controlled"; expires = now().addingTimeInterval(30) }
-        else if !client.isEmpty && owner == client { state = releaseReason.isEmpty ? "expired" : releaseReason }
+        else if !readOnly && !client.isEmpty && owner == client { state = releaseReason.isEmpty ? "expired" : releaseReason }
         else { state = active ? "other_device" : "read_only" }
         let start = min(max(after, base), end)
         let length = min(end - start, 65_536)

@@ -101,7 +101,11 @@ window.terminalCopySnapshot = (xFraction, yFraction) => {
   return {text, start: Math.min(start ?? text.length, text.length), end: Math.min(end ?? text.length, text.length)};
 };
 window.pasteTerminalText = text => { if (inputEnabled) terminal.paste(text); };
-window.setInputEnabled = enabled => {inputEnabled=enabled;terminal.options.disableStdin=!enabled};
+window.setInputEnabled = enabled => {
+  const gainedInput = enabled && !inputEnabled;
+  inputEnabled=enabled;terminal.options.disableStdin=!enabled;
+  if (gainedInput) resize();
+};
 let touchRemainder=0;
 window.beginTouchScroll = () => {touchRemainder=0};
 window.scrollByTouch = pixels => {

@@ -327,7 +327,26 @@ struct TerminalPanel: View {
                 .overlay(alignment: .bottom) { Divider() }
 
             if let session = model.selectedTerminal, session.client != .agy {
-                HStack { Spacer(); CurrentSessionReasoning(model: model, session: session).id(session.id) }
+                HStack {
+                    if session.client == .codex {
+                        Picker("会话视图", selection: Binding(
+                            get: { model.conversationTabs.contains(session.id) },
+                            set: { model.showConversation($0, for: session) }
+                        )) {
+                            Text("终端").tag(false)
+                            Text("对话").tag(true)
+                        }
+                        .labelsHidden().pickerStyle(.segmented).frame(width: 118).controlSize(.small)
+                    }
+                    Spacer()
+                    if model.conversationTabs.contains(session.id) {
+                        Label("只读", systemImage: "eye")
+                        Text(model.activity(session).label(running: session.isRunning))
+                    } else {
+                        CurrentSessionReasoning(model: model, session: session).id(session.id)
+                    }
+                }
+                    .font(.caption)
                     .padding(.horizontal, 14).padding(.vertical, 5).background(palette.color("mantle"))
             }
 
@@ -350,12 +369,18 @@ struct TerminalPanel: View {
                         }
                     }
                 }
-                ForEach(model.terminalSessions) { session in
+                ForEach(model.terminalSessions) { [model] session in
                     TerminalSessionPane(session: session, style: style,
-                                        isSelected: model.selectedTerminalID == session.id,
+                                        isSelected: model.selectedTerminalID == session.id && !model.conversationTabs.contains(session.id),
                                         onExit: { [weak model, weak session] code in
                                             if let session { model?.processDidExit(sessionID: session.id, exitCode: code) }
                                         })
+                }
+                if let session = model.selectedTerminal, model.conversationTabs.contains(session.id) {
+                    ConversationPane(transcript: model.activity(session).transcript) {
+                        model.showConversation(false, for: session)
+                    }
+                    .id(session.id)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -365,6 +390,66 @@ struct TerminalPanel: View {
         .background(Color(nsColor: NSColor(hex: style.effectiveSettings(for: palette).background)))
         .sheet(item: $renameTarget) { session in
             TerminalRenameSheet(model: model, session: session)
+        }
+    }
+}
+
+private struct ConversationPane: View {
+    let transcript: VerifiedTranscript?
+    let showTerminal: () -> Void
+    @Environment(\.workbenchPalette) private var palette
+    @State private var atBottom = true
+
+    var body: some View {
+        Group {
+            if let transcript, !transcript.snapshot.messages.isEmpty {
+                messages(transcript.snapshot).id(transcript.id)
+            } else {
+                ContentUnavailableView {
+                    Label(transcript == nil ? "尚未确认当前会话" : "还没有可显示的消息", systemImage: "text.bubble")
+                } actions: {
+                    Button("返回终端", action: showTerminal)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .foregroundStyle(palette.color("text"))
+        .background(palette.color("base"))
+    }
+
+    private func messages(_ snapshot: ConversationSnapshot) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    ForEach(snapshot.messages) { message in
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(message.role == .user ? "你" : "Codex")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.color(message.role == .user ? "accent" : "teal"))
+                            Text(verbatim: message.text)
+                                .font(.system(size: 14)).lineSpacing(4).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    Color.clear.frame(height: 1).id("latest")
+                        .onAppear { atBottom = true }
+                        .onDisappear { atBottom = false }
+                }
+                .frame(maxWidth: 820)
+                .padding(.horizontal, 24).padding(.vertical, 16)
+                .frame(maxWidth: .infinity)
+            }
+            .onAppear { proxy.scrollTo("latest", anchor: .bottom) }
+            .onChange(of: snapshot.messages.last?.id) { _, _ in
+                if atBottom { proxy.scrollTo("latest", anchor: .bottom) }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !atBottom {
+                    Button { proxy.scrollTo("latest", anchor: .bottom) } label: { Image(systemName: "arrow.down") }
+                        .help("回到最新消息").padding(12)
+                }
+            }
         }
     }
 }

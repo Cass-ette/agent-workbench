@@ -4,6 +4,27 @@ import SwiftTerm
 @testable import AgentWorkbench
 
 final class RemoteWorkbenchTests: XCTestCase {
+    func testObserversCannotExtendLeaseOrTakeInput() throws {
+        var now = Date()
+        let buffer = RemoteTerminalBuffer(now: { now })
+        buffer.append(Array("first".utf8))
+        XCTAssertEqual(buffer.lastOutputAt, now)
+        buffer.claim("phone")
+        now += 20
+        let first = buffer.snapshot(after: 0, client: "tablet", readOnly: true)
+        XCTAssertEqual(first["can_write"] as? Bool, false)
+        XCTAssertEqual(first["control_state"] as? String, "other_device")
+        XCTAssertThrowsError(try buffer.requireControl("tablet"))
+        buffer.append(Array("second".utf8))
+        let next = buffer.snapshot(after: try XCTUnwrap(first["after"] as? Int), client: "phone", readOnly: true)
+        XCTAssertEqual(next["data"] as? String, Data("second".utf8).base64EncodedString())
+        XCTAssertEqual(next["can_write"] as? Bool, false)
+        XCTAssertTrue(buffer.hasRemoteControl)
+        now += 11
+        XCTAssertFalse(buffer.hasRemoteControl)
+        XCTAssertEqual(buffer.snapshot(after: 0, client: "phone", readOnly: true)["control_state"] as? String, "read_only")
+    }
+
     func testDiscoveryIdentityUsesThePublicKeyRatherThanTheChangingAddress() throws {
         let key = "ssh-ed25519 " + Data((0..<51).map(UInt8.init)).base64EncodedString()
         let fingerprint = try XCTUnwrap(RemoteDiscoveryIdentity.fingerprint(key))

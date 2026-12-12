@@ -48,13 +48,23 @@ class WindowsRemoteHelperTests(unittest.TestCase):
                 try:
                     ready = lines.get(timeout=20)
                     self.assertTrue(json.loads(base64.b64decode(ready.split("WB1:test:", 1)[1]))["ready"])
-                    request = {"id": "one", "body": {"op": "state", "client_id": "test-phone"}}
-                    process.stdin.write(base64.b64encode(json.dumps(request).encode()).decode() + "\n"); process.stdin.flush()
-                    response = lines.get(timeout=20)
-                    payload = json.loads(base64.b64decode(response.split("WB1:test:", 1)[1]))
-                    self.assertEqual(payload["result"]["value"]["op"], "state")
-                    self.assertNotIn("test-desktop-token", json.dumps(payload))
-                    self.assertEqual(seen[-1]["client_id"], "test-phone")
+                    client = {"client_id": "af3a3dcc-e10a-4c57-b2d8-2cf4d70610a4"}
+                    session = {**client, "session_id": "running-id"}
+                    for body in [
+                        {**client, "op": "state"},
+                        {**session, "op": "observe"},
+                        {**session, "op": "output", "after": 42, "read_only": True},
+                    ]:
+                        request = {"id": body["op"], "body": body}
+                        process.stdin.write(base64.b64encode(json.dumps(request).encode()).decode() + "\n")
+                        process.stdin.flush()
+                        response = lines.get(timeout=20)
+                        payload = json.loads(base64.b64decode(response.split("WB1:test:", 1)[1]))
+                        self.assertEqual(payload["id"], request["id"])
+                        self.assertEqual(payload["result"]["value"]["op"], body["op"])
+                        self.assertNotIn("test-desktop-token", json.dumps(payload))
+                        self.assertEqual(seen[-1], body)
+                    self.assertIs(seen[-1]["read_only"], True)
                 finally:
                     process.stdin.close()
                     try: process.wait(timeout=10)

@@ -34,6 +34,75 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class RemoteWorkbenchTests(unittest.TestCase):
+    def test_observer_survives_reconnection_without_renewing_an_old_lease(self):
+        class Connection:
+            def __init__(self): self.calls = []
+            def call(self, body):
+                self.calls.append(body)
+                return {"can_write": True, "control_state": "controlled", "after": 25, "data": "YQ=="}
+        original, replacement = Connection(), Connection()
+        session = R.RemoteSession(original, {"id": "desktop"}, read_only=True)
+        self.assertFalse(session.snapshot(0)["can_write"])
+        session.connection = replacement
+        self.assertFalse(session.snapshot(25)["can_write"])
+        session.resize(90, 50)
+        session.stop()
+        with self.assertRaisesRegex(ValueError, "只读"):
+            session.write(b"hello")
+        with self.assertRaisesRegex(ValueError, "只读"):
+            session.terminate()
+        for connection, after in [(original, 0), (replacement, 25)]:
+            self.assertEqual(connection.calls, [{"op": "output", "session_id": "desktop", "after": after, "read_only": True}])
+
+    def test_observe_reuses_one_tab_and_claims_only_after_explicit_attach(self):
+        bridge_spec = importlib.util.spec_from_file_location("remote_test_bridge", MODULE.with_name("termux_bridge.py"))
+        bridge = importlib.util.module_from_spec(bridge_spec)
+        bridge_spec.loader.exec_module(bridge)
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"HOME": folder}):
+            server = bridge.BridgeServer(("127.0.0.1", 0), "test-token" * 8)
+        self.addCleanup(server.server_close)
+        calls = []
+        class Connection:
+            def call(self, body):
+                calls.append(body)
+                if body["op"] == "output":
+                    return {"after": 20, "data": "YQ==", "can_write": not body.get("read_only"),
+                            "control_state": "other_device" if body.get("read_only") else "controlled"}
+                return {"id": "desktop", "title": "project", "workspace": "folder"}
+        target = "/remote/00000000-0000-0000-0000-000000000001"
+        server.remotes[target.split("/")[-1]] = Connection()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        def request(path, method="GET", body=None):
+            req = urllib.request.Request("http://127.0.0.1:%d%s" % (server.server_port, path), method=method,
+                data=json.dumps(body).encode() if body is not None else None, headers={"Authorization": "Bearer " + server.token})
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=3) as response:
+                return json.load(response)
+        self.assertIn("remote-observe", request("/health")["capabilities"])
+        session = {"session_id": "desktop"}
+        tab = request(target + "/observe", "POST", session)
+        self.assertFalse(tab["can_write"])
+        self.assertEqual(calls, [{"op": "observe", **session}])
+        self.assertEqual(tab["id"], request(target + "/observe", "POST", session)["id"])
+        path = "/sessions/" + tab["id"]
+        self.assertEqual(request(path)["control_state"], "other_device")
+        self.assertEqual(calls[-1], {"op": "output", **session, "after": 0, "read_only": True})
+        request(path, "DELETE")
+        self.assertNotIn(tab["id"], server.sessions)
+        self.assertEqual([body["op"] for body in calls], ["observe", "observe", "output"])
+        tab = request(target + "/observe", "POST", session)
+        writer = request(target + "/attach", "POST", session)
+        self.assertEqual(calls[-1], {"op": "attach", **session, "take_control": True})
+        self.assertEqual(writer["id"], tab["id"])
+        self.assertEqual(len(server.sessions), 1)
+        path = "/sessions/" + writer["id"]
+        self.assertTrue(request(path + "?after=20")["can_write"])
+        self.assertEqual(calls[-1], {"op": "output", **session, "after": 20})
+        request(path + "/input", "POST", {"data": "YQ=="})
+        self.assertEqual(calls[-1]["op"], "input")
+        request(path, "DELETE")
+        self.assertEqual(calls[-1]["op"], "detach")
+
     def test_failed_connection_keeps_output_and_a_safe_reason(self):
         connection = R.RemoteConnection.open("printf '%s\\n' 'ssh: connect to host old-address port 22: Connection refused'; exit 255", "phone", "WB1:test:")
         deadline = time.monotonic() + 5

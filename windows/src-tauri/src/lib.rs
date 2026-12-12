@@ -174,6 +174,8 @@ struct TerminalInfo {
     client: String,
     model: String,
     scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history_ref: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -766,7 +768,7 @@ fn start_terminal(
         if entry.scope == "global" {
             // The system launcher acquires the update guard itself.
             drop(closing);
-            return launch_system_terminal(request.client, request.workspace, Some(&entry.id), app, state);
+            return launch_system_terminal(request.client, request.workspace, Some((&entry.id, &entry.history_ref)), app, state);
         }
         request.profile_id.clone_from(&entry.profile_id);
         request.model.clone_from(&entry.configured_model);
@@ -967,6 +969,7 @@ fn start_terminal(
         client: request.client,
         model: request.model,
         scope: "workbench".into(),
+        history_ref: source.as_ref().filter(|_| !needs_fork).map(|entry| entry.history_ref.clone()),
     };
     let restoring = request.session_mode != "new";
     launch_terminal(shell, command_text, source.is_none(), !restoring, info, app, &state)
@@ -985,7 +988,7 @@ fn start_global_terminal(
 fn launch_system_terminal(
     client: String,
     workspace: String,
-    history_id: Option<&str>,
+    history: Option<(&str, &str)>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<TerminalInfo, String> {
@@ -999,7 +1002,7 @@ fn launch_system_terminal(
         return Err("请选择一个存在的项目目录".into());
     }
     let mut command = format!("& {}", quote_powershell(&client));
-    if let Some(history_id) = history_id {
+    if let Some((history_id, _)) = history {
         Uuid::parse_str(history_id).map_err(|_| "历史会话标识无效")?;
         let flag = if client == "codex" { "resume" } else { "--resume" };
         command.push_str(&format!(" {flag} {}", quote_powershell(history_id)));
@@ -1017,8 +1020,9 @@ fn launch_system_terminal(
         client,
         model: "系统配置".into(),
         scope: "system".into(),
+        history_ref: history.map(|(_, reference)| reference.to_owned()),
     };
-    launch_terminal(shell, command, true, history_id.is_none(), info, app, &state)
+    launch_terminal(shell, command, true, history.is_none(), info, app, &state)
 }
 
 fn launch_terminal(
@@ -1145,7 +1149,7 @@ fn spawn_terminal(
     }
     drop(pair.slave);
     let handle = TerminalHandle {
-        replay: Arc::new(Mutex::new(remote::Replay::default())),
+        replay: Arc::new(Mutex::new(remote::Replay::opened())),
         writer: Mutex::new(Some(writer)),
         master: Mutex::new(Some(pair.master)),
         #[cfg(windows)]
@@ -1200,7 +1204,12 @@ fn write_terminal(
         .as_mut()
         .ok_or("终端已退出")?
         .write_all(&data)
-        .map_err(|error| format!("写入终端失败：{error}"))
+        .map_err(|error| format!("写入终端失败：{error}"))?;
+    drop(writer);
+    if !data.is_empty() {
+        if let Ok(mut replay) = handle.replay.lock() { replay.note_activity(); }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1283,6 +1292,7 @@ pub fn run() {
             remote::set_remote_enabled,
             remote::set_remote_discovery_port,
             remote::sync_remote_permissions,
+            remote::terminal_activity,
             list_history,
             list_all_history,
             set_history_archived,

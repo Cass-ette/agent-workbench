@@ -1,6 +1,6 @@
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import App from "../src/App";
 import { permissionStorageKey } from "../src/AgentPermissions";
 
@@ -65,6 +65,64 @@ async function openApp() {
 }
 
 describe("工作会话配置", () => {
+  it("运行列表只切换当前标签，按实例显示活动、控制方和终端状态", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const normalInvoke = invoke.getMockImplementation()!;
+    let next = 0;
+    invoke.mockImplementation(async (command: string, args: unknown) => {
+      if (command === "start_terminal") {
+        return { id: "tab-" + ++next, title: "Terminal", workspace: "C:\\test-project" };
+      }
+      if (command === "terminal_activity") return [
+        { id: "tab-2", running: true, remote_control: false, last_activity: 1700000005 },
+        { id: "tab-1", running: true, remote_control: true, last_activity: 1700000000 },
+        { id: "tab-3", running: false, remote_control: true, last_activity: 1700000009 },
+        { id: "old-tab", running: false, remote_control: false },
+      ];
+      return normalInvoke(command, args);
+    });
+    await openApp();
+    const open = screen.getByRole("button", { name: "运行列表" });
+    expect(open.hasAttribute("disabled")).toBe(true);
+    for (let i = 1; i <= 3; i++) {
+      fireEvent.click(screen.getByRole("button", { name: "新建会话" }));
+      await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(i));
+    }
+    const disposed = terminalDispose.mock.calls.length;
+    fireEvent.click(open);
+    const dialog = within(screen.getByRole("dialog", { name: "运行列表" }));
+    const first = await dialog.findByRole("button", { name: /test-project.*Claude Code.*#tab-1.*移动端控制/ });
+    expect(first.querySelector("time")?.dateTime).toBe("2023-11-14T22:13:20.000Z");
+    expect(dialog.getByRole("button", { name: /#tab-2.*本机控制/ })).toBeTruthy();
+    expect(dialog.getByRole("button", { name: /#tab-3.*终端已退出/ }).textContent).not.toContain("移动端控制");
+    expect(dialog.queryByText(/old-tab|待审批|处理中|本轮结束/)).toBeNull();
+    fireEvent.change(dialog.getByLabelText("搜索运行列表"), { target: { value: "tab-1" } });
+    expect(dialog.queryByText(/tab-2/)).toBeNull();
+    fireEvent.click(first);
+    expect(screen.queryByRole("dialog", { name: "运行列表" })).toBeNull();
+    expect(screen.getByRole("tab", { selected: true })).toBe(screen.getAllByRole("tab")[0]);
+    expect(terminalDispose.mock.calls.length).toBe(disposed);
+    expect(invoke.mock.calls.filter(([command]) => command === "start_terminal")).toHaveLength(3);
+    expect(invoke.mock.calls.filter(([command]) => ["write_terminal", "stop_terminal", "start_global_terminal"].includes(command))).toHaveLength(0);
+  });
+  it("运行列表无法同步时不猜测控制方，Esc 关闭", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const normalInvoke = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (command: string, args: unknown) => {
+      if (command === "start_terminal") return { id: "tab", title: "Terminal", workspace: "C:\\project" };
+      if (command === "terminal_activity") throw new Error("offline");
+      return normalInvoke(command, args);
+    });
+    await openApp();
+    fireEvent.click(screen.getByRole("button", { name: "新建会话" }));
+    await screen.findByRole("tab");
+    fireEvent.click(screen.getByRole("button", { name: "运行列表" }));
+    const dialog = within(screen.getByRole("dialog", { name: "运行列表" }));
+    expect(await dialog.findByText(/暂时无法同步/)).toBeTruthy();
+    expect(dialog.getByText("输入方未知")).toBeTruthy();
+    fireEvent.keyDown(dialog.getByLabelText("搜索运行列表"), { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "运行列表" })).toBeNull();
+  });
   it("切换外观会立即更新终端配色，保留会话和进程", async () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
     const normalInvoke = invoke.getMockImplementation()!;

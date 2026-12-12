@@ -43,7 +43,7 @@ class TermuxConnection(private val context: Context, private val store: ProfileS
     fun supportsRuntime() = try {
         val health = request("/health")
         health.optString("version") == BuildConfig.VERSION_NAME && health.optInt("build") == BuildConfig.VERSION_CODE &&
-            health.optJSONArray("capabilities").strings().containsAll(listOf("debian-runtime", "debian-shell", "linux-vm", "vm-agent", "agy-client", "versioned-runtime", "history", "history-actions", "history-project-archive", "ssh-pairing", "ssh-address-verification", "tool-bridge", "remote-workbench", "remote-connection-state"))
+            health.optJSONArray("capabilities").strings().containsAll(listOf("debian-runtime", "debian-shell", "linux-vm", "vm-agent", "agy-client", "versioned-runtime", "history", "history-actions", "history-project-archive", "ssh-pairing", "ssh-address-verification", "tool-bridge", "remote-workbench", "remote-connection-state", "remote-observe"))
     } catch (_: Exception) { false }
 
     fun startHost(upgrade: Boolean = false) {

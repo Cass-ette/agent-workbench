@@ -1,0 +1,99 @@
+import AppKit
+import SwiftTerm
+import XCTest
+@testable import AgentWorkbench
+
+final class SessionActivityTests: XCTestCase {
+    func testUnreadRequiresANewMessageAndIsSeparateFromApprovalAndExit() {
+        let opened = Date()
+        var activity = SessionActivity()
+        func refresh(_ id: String, _ time: Date, _ phase: ConversationPhase, viewed: Bool = false) {
+            let message = ConversationMessage(id: id, role: .assistant, text: "reply", timestamp: time)
+            let snapshot = ConversationSnapshot(messages: [message], phase: phase, lastActivity: opened.addingTimeInterval(10))
+            activity.update(VerifiedTranscript(id: "original", snapshot: snapshot), openedAt: opened, viewed: viewed)
+        }
+        refresh("before", opened.addingTimeInterval(-60), .working)
+        XCTAssertFalse(activity.needsAttention)
+        refresh("after", opened, .completed)
+        XCTAssertTrue(activity.unread)
+        XCTAssertEqual(activity.label(running: true), "本轮结束")
+        XCTAssertEqual(activity.label(running: false), "终端已退出")
+        refresh("after", opened, .awaitingApproval, viewed: true)
+        XCTAssertFalse(activity.unread)
+        XCTAssertTrue(activity.needsAttention)
+        refresh("after", opened, .completed)
+        XCTAssertFalse(activity.needsAttention)
+        activity.update(nil, openedAt: opened, viewed: false)
+        XCTAssertNil(activity.transcript)
+        XCTAssertEqual(activity.label(running: true), "终端已打开")
+    }
+
+    @MainActor
+    func testSwitchViewsPreservesTwoRunningPTYsAndTheirInputTargets() async throws {
+        let model = ManagerModel()
+        let cwd = NSTemporaryDirectory()
+        func session() -> TerminalSession {
+            let spec = TerminalLaunchSpec(executable: "/bin/cat", arguments: [], workspace: cwd, environment: ["TERM=xterm-256color"])
+            let session = TerminalSession(client: .codex, profile: nil, model: "test", workspace: cwd,
+                                          sessionMode: .new, gateway: "", launchSpec: spec, isGlobal: true)
+            let view = FileDropTerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 400), options: TerminalOptions())
+            session.control.attach(view)
+            view.startProcess(executable: spec.executable, args: spec.arguments, environment: spec.environment)
+            return session
+        }
+        let first = session(), second = session()
+        defer { first.stop(); second.stop() }
+        model.terminalSessions = [first, second]
+        let a = try XCTUnwrap(first.control.existingView)
+        let b = try XCTUnwrap(second.control.existingView)
+        let pids = [a.process.shellPid, b.process.shellPid]
+        XCTAssertTrue(pids.allSatisfy { $0 > 1 })
+        XCTAssertNotEqual(pids.first, pids.last)
+        model.selectTerminal(first.id)
+        first.control.replay.claim("phone")
+        for _ in 0..<4 {
+            model.showConversation(true, for: first)
+            XCTAssertFalse(a.isSelectedForInput)
+            XCTAssertFalse(a.registeredDraggedTypes.contains(.fileURL))
+            XCTAssertFalse(first.control.insertNativeCommand("hidden"))
+            model.selectTerminal(second.id)
+            XCTAssertTrue(b.isSelectedForInput)
+            XCTAssertFalse(a.isSelectedForInput)
+            model.selectTerminal(first.id)
+            XCTAssertFalse(a.isSelectedForInput)
+            XCTAssertFalse(b.isSelectedForInput)
+            model.showConversation(false, for: first)
+            XCTAssertTrue(a.isSelectedForInput)
+            XCTAssertTrue(first.control.replay.hasRemoteControl)
+        }
+        XCTAssertEqual([a.process.shellPid, b.process.shellPid], pids)
+        XCTAssertEqual(model.terminalSessions.count, 2)
+        XCTAssertEqual(first.control.replay.snapshot(after: 0, client: "")["after"] as? Int, 0)
+    }
+
+    @MainActor
+    func testReaderIsScopedToInstanceAndDropsMismatchedSnapshots() async throws {
+        let monitor = TranscriptMonitor()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func target(_ id: String) throws -> TranscriptTarget {
+            let file = folder.appendingPathComponent(id + ".jsonl")
+            let records = """
+            {"type":"session_meta","payload":{"id":"\(id)"}}
+            {"type":"event_msg","payload":{"type":"agent_message","message":"\(id)"}}
+
+            """
+            try Data(records.utf8).write(to: file)
+            return TranscriptTarget(path: file.path, id: id)
+        }
+        let a = try target("first"), b = try target("second")
+        let both = await monitor.read(["tab1": a, "tab2": b])
+        XCTAssertEqual(both["tab1"]?.snapshot.messages.first?.text, "first")
+        XCTAssertEqual(both["tab2"]?.snapshot.messages.first?.text, "second")
+        let invalid = await monitor.read(["tab1": TranscriptTarget(path: b.path, id: a.id)])
+        XCTAssertTrue(invalid.isEmpty)
+        let fresh = await monitor.read(["tab1": b])
+        XCTAssertEqual(fresh["tab1"]?.snapshot.messages.map(\.text), ["second"])
+    }
+}

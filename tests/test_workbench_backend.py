@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import sqlite3
 import stat
 import tempfile
@@ -19,6 +20,84 @@ SPEC.loader.exec_module(BACKEND)
 
 
 class TerminalHistoryTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.homes = self.root / "codex"
+        for key, value in [("USER_ROOT", self.root), ("CODEX_HOME_ROOT", self.homes)]:
+            mock = patch.object(BACKEND, key, value)
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.row = dict(instance="first", pid=101, profile="p1", workspace=str(self.root))
+
+    def rollout(self, home, identifier=None):
+        identifier = identifier or str(BACKEND.uuid.uuid4())
+        path = home / "sessions/2026/12/12" / ("rollout-date-" + identifier + ".jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"type": "session_meta", "payload": {"id": identifier, "cwd": str(self.root)}}) + "\n")
+        return path
+
+    def test_batched_same_workspace_targets_follow_writer_and_do_not_cross(self):
+        first = self.rollout(self.homes / "p1/0123456789abcdef")
+        second = self.rollout(self.homes / "p1")
+        table = "102 101 /bin/node\n103 102 /bin/codex\n202 201 /bin/codex"
+        files = f"p202\0\nf5\0aw\0n{second}\0\np103\0\nf6\0au\0n{first}\0\nf7\0ar\0n{second}\0".encode()
+        with patch.object(BACKEND.sys, "platform", "darwin"), patch.object(BACKEND.subprocess, "run", side_effect=[
+            BACKEND.subprocess.CompletedProcess([], 0, table),
+            BACKEND.subprocess.CompletedProcess([], 0, files)
+        ]) as run:
+            targets = BACKEND.codex_transcript_targets([self.row, dict(self.row, instance="second", pid=201)])
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(targets["first"]["path"], str(first))
+            self.assertEqual(targets["second"]["path"], str(second))
+
+    @unittest.skipUnless(BACKEND.sys.platform == "darwin", "uses macOS process and file tables")
+    def test_real_process_uses_its_own_writable_rollout(self):
+        # Two fixture processes hold different rollouts in the same directory. No API requests.
+        cli = self.root / "codex"
+        binary = self.root / "bin/codex"
+        binary.parent.mkdir()
+        BACKEND.shutil.copy("/bin/sleep", binary)
+        paths = [self.rollout(cli / "p1") for _ in range(2)]
+        processes = []
+        try:
+            for path in paths:
+                with path.open("ab") as writer:
+                    processes.append(BACKEND.subprocess.Popen([str(binary), "15"], stdout=writer))
+            rows = [dict(self.row, pid=proc.pid, instance=str(i)) for i, proc in enumerate(processes)]
+            targets = BACKEND.codex_transcript_targets(rows)
+            self.assertEqual([targets[str(i)]["path"] for i in range(2)], [str(p) for p in paths])
+        finally:
+            for proc in processes:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+    def test_unconfirmed_transcript_is_never_guessed(self):
+        path = self.rollout(self.homes / "p1")
+        ref = BACKEND.history_module()._session_ref("codex", path)
+        def match(paths, **changes):
+            with patch.object(BACKEND, "terminal_history_files", return_value={101: paths}):
+                return BACKEND.codex_transcript_targets([{**self.row, **changes}])
+        self.assertTrue(match([path], source=ref))
+        self.assertFalse(match([path], source="other"))
+        self.assertFalse(match([path], fork=ref))
+        self.assertFalse(match([path], workspace="/elsewhere"))
+        self.assertFalse(match([path], profile="p2"))
+        self.assertFalse(match([path], **{"global": True}))
+        self.assertTrue(match([self.rollout(self.root / ".codex")], **{"global": True}))
+        self.assertFalse(match([path, self.rollout(self.homes / "p1")]))
+        self.assertFalse(match([self.rollout(self.homes / "p1", "invalid")]))
+        link = path.with_name(path.name.replace("date", "link"))
+        link.symlink_to(path)
+        self.assertFalse(match([link]))
+        branch = self.homes / "p1/branch-sample"
+        imported = self.rollout(branch)
+        (branch / "workbench-profile.json").write_text(json.dumps({"imported_session": imported.stem[-36:]}))
+        self.assertFalse(match([imported]))
+        path.write_text(imported.read_text())
+        self.assertFalse(match([path]))
+
     def test_only_writable_conversation_files_in_the_target_cli_are_candidates(self):
         process_table = "101 1 /bin/zsh\n102 101 /opt/bin/codex\n103 102 /bin/codex\n104 1 /opt/bin/codex"
         files = b"p102\0\nf4\0ar\0n/tmp/other.jsonl\0\nf5\0aw\0n/tmp/current.jsonl\0"

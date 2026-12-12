@@ -119,7 +119,26 @@ button { color: inherit; }
 .terminal-heading { display: flex; align-items: center; gap: 8px; font-size: 11px; }
 .terminal-heading svg { color: var(--ctp-muted); }
 .terminal-heading strong { font-size: 11px; font-weight: 600; }
-.session-count { min-width: 17px; padding: 1px 5px; color: var(--ctp-muted); border: 1px solid var(--line); border-radius: 8px; font-family: var(--mono); font-size: 11px; text-align: center; }
+.session-list-trigger { display: inline-flex; align-items: center; gap: 5px; padding: 4px 6px; color: var(--ctp-text); border: 0; border-radius: 4px; background: transparent; cursor: pointer; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.session-list-trigger:disabled { color: var(--ctp-muted); cursor: default; }
+.session-list-trigger:hover:enabled { background: var(--ctp-surface0); }
+.profile-dialog.session-list { width: min(600px, 100%); min-width: 0; gap: 12px; }
+.session-list .search-box { flex: 0 0 32px; }
+.session-rows { overflow-y: auto; min-height: 0; font-size: 12px; }
+.session-rows button { display: flex; justify-content: space-between; align-items: center; gap: 12px; width: 100%; padding: 10px 8px; border: 0; border-bottom: 1px solid var(--line); background: transparent; text-align: left; cursor: pointer; }
+.session-rows button[aria-current="true"] { box-shadow: inset 2px 0 var(--ctp-accent); background: var(--ctp-mantle); }
+.session-rows button:hover { background: var(--ctp-surface0); }
+.session-rows button:focus-visible { outline-offset: -2px; }
+.session-copy, .session-activity { display: grid; gap: 4px; min-width: 0; }
+.session-copy > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-activity { text-align: right; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.session-rows :is(small, time) { font-size: 11px; color: var(--ctp-muted); }
+@media (max-width: 940px) {
+  .session-list-trigger span { display: none; }
+  .terminal-heading small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .terminal-heading { min-width: 0; }
+  .terminal-heading strong, .terminal-toolbar-actions { flex-shrink: 0; }
+}
 .terminal-toolbar-actions { display: flex; align-items: center; gap: 6px; }
 .stop-button { width: 26px; height: 26px; color: var(--ctp-red); }
 .stop-button:hover { background: color-mix(in srgb, var(--ctp-red) 12%, var(--ctp-base)); }

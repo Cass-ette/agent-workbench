@@ -13,6 +13,7 @@ import {
   CircleHelp,
   FolderOpen,
   KeyRound,
+  List,
   Maximize2,
   Minimize2,
   Plus,
@@ -72,6 +73,7 @@ interface TerminalInfo {
   id: string;
   title: string;
   workspace: string;
+  history_ref?: string;
 }
 
 interface LocalConversation {
@@ -165,6 +167,7 @@ function App() {
   const [historyArchiveBusy, setHistoryArchiveBusy] = useState("");
   const [selectedHistory, setSelectedHistory] = useState<LocalConversation | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [showSessions, setShowSessions] = useState(false);
   const sessionsRef = useRef<Session[]>([]);
   const [draggedSessionId, setDraggedSessionId] = useState("");
   const [dropTargetId, setDropTargetId] = useState("");
@@ -258,7 +261,8 @@ function App() {
     listen<TerminalInfo & {client: ClientKind; model: string; scope: string}>("remote-terminal-created", event => {
       const info = event.payload;
       setSessions(current => current.some(s => s.id === info.id) ? current : [...current, {
-        ...info, mode: "new", exitCode: null, profileName: info.scope === "system" ? "系统 CLI" : "电脑工作台配置",
+        ...info, mode: info.history_ref ? "resume" : "new", originalHistoryRef: info.history_ref,
+        exitCode: null, profileName: info.scope === "system" ? "系统 CLI" : "电脑工作台配置",
       }]);
     }).then(unlisten => { if (cancelled) unlisten(); else unlisteners.push(unlisten); });
     listen<TerminalOutput>("terminal-output", (event) => {
@@ -906,7 +910,11 @@ function App() {
               <div className="terminal-heading">
                 <TerminalSquare size={16} />
                 <strong>终端工作区</strong>
-                <span className="session-count">{sessions.length}</span>
+                <button className="session-list-trigger" title="运行列表" aria-label="运行列表"
+                  aria-haspopup="dialog" aria-expanded={showSessions} disabled={!sessions.length}
+                  onClick={() => setShowSessions(true)}>
+                  <List size={14} /><span>运行列表</span>{sessions.length}
+                </button>
                 {activeSession?.permissions && <small>{activeSession.permissions}</small>}
               </div>
               <div className="terminal-toolbar-actions">
@@ -1013,6 +1021,17 @@ function App() {
         </main>
       </div>
 
+      {showSessions && <SessionList sessions={sessions} selected={selectedSessionId}
+        close={() => setShowSessions(false)} select={(id) => {
+          setShowSessions(false);
+          if (!sessionsRef.current.some(session => session.id === id)) return;
+          selectSession(id);
+          requestAnimationFrame(() => {
+            if (currentSessionId.current !== id) return;
+            document.querySelector(".terminal-tab.active")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+            terminalRefs.current.get(id)?.focus?.();
+          });
+        }} />}
       {reasoningTarget && <CurrentReasoningDialog client={reasoningTarget.client} close={() => setReasoningTarget(null)} insert={(command) => {
         const session = sessionsRef.current.find((item) => item.id === reasoningTarget.id);
         const terminal = terminalRefs.current.get(reasoningTarget.id);
@@ -1215,6 +1234,82 @@ function HistoryProjectRow({ entry, projects, profiles, onSelect, onArchive, onR
   <select aria-label="归类到项目" value={entry.project_id ?? ""} onChange={(event) => onAssign(entry, event.currentTarget.value)}><option value="">未分类</option>{projects.filter((p) => !p.archived || p.id === entry.project_id).map((project) => <option disabled={project.archived} key={project.id} value={project.id}>{project.name}</option>)}</select>
   <button className="history-archive-button" onClick={() => onRename(entry)}>重命名</button>
   <button className="history-archive-button" disabled={archiving} onClick={() => onArchive(entry)}>{entry.archived ? "取消归档" : "归档"}</button></div>;
+}
+
+interface TerminalActivity {
+  id: string;
+  running: boolean;
+  last_activity?: number;
+  remote_control?: boolean;
+}
+
+function SessionList({ sessions, selected, close, select }: {
+  sessions: Session[];
+  selected: string;
+  close: () => void;
+  select: (id: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [activity, setActivity] = useState(new Map<string, TerminalActivity>());
+  const [unavailable, setUnavailable] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | undefined;
+    async function refresh() {
+      try {
+        const rows = await invoke<TerminalActivity[]>("terminal_activity");
+        if (cancelled) return;
+        setActivity(new Map(rows.map(row => [row.id, row])));
+        setUnavailable(false);
+      } catch {
+        if (cancelled) return;
+        setUnavailable(true);
+      }
+      timer = window.setTimeout(refresh, 1500);
+    }
+    void refresh();
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, []);
+  const needle = query.trim().toLocaleLowerCase();
+  const rows = sessions.filter(session => [session.workspace, session.client, session.model, session.profileName, session.id]
+    .some(text => text.toLocaleLowerCase().includes(needle)));
+  return <div className="dialog-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}
+    onKeyDown={event => { if (event.key === "Escape") close(); }}>
+    <section className="profile-dialog session-list" role="dialog" aria-modal="true" aria-label="运行列表">
+      <div className="dialog-header">
+        <div className="dialog-icon"><List size={18} /></div>
+        <div><h2>运行列表</h2><p>本机 · Windows · {sessions.length} 个标签</p></div>
+        <button className="icon-button" aria-label="关闭运行列表" title="关闭" onClick={close}><X size={16} /></button>
+      </div>
+      <div className="search-box"><Search size={14} />
+        <input autoFocus aria-label="搜索运行列表" placeholder="搜索项目、客户端、模型或配置"
+          value={query} onChange={event => setQuery(event.currentTarget.value)} />
+      </div>
+      {unavailable && <small role="status">暂时无法同步终端状态，正在重试</small>}
+      <div className="session-rows">
+        {!rows.length && <p>没有匹配的标签</p>}
+        {rows.map(session => {
+          const state = activity.get(session.id);
+          const ended = session.exitCode !== null || state?.running === false;
+          const control = unavailable ? undefined : state?.remote_control;
+          const when = state?.last_activity ? new Date(state.last_activity * 1000) : null;
+          const client = session.client === "codex" ? "Codex" : "Claude Code";
+          return <button key={session.id} aria-current={selected === session.id} onClick={() => select(session.id)}>
+            <span className="session-copy">
+              <strong>{pathBasename(session.workspace)} · {client}</strong>
+              <small title={session.workspace}>{session.workspace}</small>
+              <small title={session.id}>{session.profileName} · {session.model} · #{session.id.slice(0, 8)}</small>
+            </span>
+            <span className="session-activity">
+              <span>{ended ? "终端已退出" : "终端已打开"}</span>
+              {!ended && <small>{control === undefined ? "输入方未知" : control ? "移动端控制" : "本机控制"}</small>}
+              {when && <time dateTime={when.toISOString()}>最近活动 {when.toLocaleString("zh-CN", { hour12: false })}</time>}
+            </span>
+          </button>;
+        })}
+      </div>
+    </section>
+  </div>;
 }
 
 function TerminalPane({

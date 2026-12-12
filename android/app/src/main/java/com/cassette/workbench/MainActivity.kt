@@ -975,15 +975,19 @@ private fun usageCompact(value: UsageSummary): String = if (value.inputTokens ==
         dismissButton = { TextButton(onClick = { reasoningOpen = false }) { Text("取消") } })
     Column(modifier.fillMaxSize()) {
         if (session.remoteTarget.isNotEmpty()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(session.input.control.label, style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
-            if (!session.canWrite) TextButton(onClick = { model.attachRemote(session.remoteId, session.remoteTarget) }) { Text("接续并控制") }
-            TextButton(onClick = { attachmentTarget = session.id; attachmentPicker.launch(arrayOf("*/*")) }, enabled = session.canWrite && !model.busy) { Text("传文件/图片") }
-            TextButton(onClick = { terminating = true }, enabled = session.canWrite) { Text("结束电脑任务") }
+            Text(session.input.statusLabel, style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
+            if (!session.canWrite) {
+                TextButton(onClick = { model.attachRemote(session.remoteId, session.remoteTarget) },
+                    enabled = !model.busy && session.input.control !in listOf(RemoteControlState.Checking, RemoteControlState.Unavailable)) { Text("接管输入") }
+            } else {
+                TextButton(onClick = { attachmentTarget = session.id; attachmentPicker.launch(arrayOf("*/*")) }, enabled = !model.busy) { Text("传文件/图片") }
+                TextButton(onClick = { terminating = true }) { Text("结束电脑任务") }
+            }
         }
         if (session.input.error.isNotBlank()) Notice(session.input.error, true)
         if (session.error.isNotBlank()) Notice(session.error, true)
         if (showTitle) {
-            TextButton(onClick = { keyboardRequest++ }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)) {
+            TextButton(onClick = { keyboardRequest++ }, enabled = session.canWrite, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)) {
                 Column(Modifier.fillMaxWidth()) {
                     Text(session.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(session.workspace, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
@@ -1108,7 +1112,7 @@ private class TerminalCursor(var serial: Long = 0, var fontDelta: Int = 0, var s
         }
     }
     LaunchedEffect(keyboardRequest) {
-        if (keyboardRequest > 0) browser.showTerminalKeyboard()
+        if (keyboardRequest > 0 && session.canWrite) browser.showTerminalKeyboard()
     }
     LaunchedEffect(copyRequest) {
         if (copyRequest > 0) browser.requestCopyText()

@@ -319,28 +319,45 @@ class RemoteConnection:
 
 
 class RemoteSession:
-    def __init__(self, connection, metadata):
+    def __init__(self, connection, metadata, *, read_only=False):
         self.id = uuid.uuid4().hex
         self.connection, self.remote_id = connection, metadata["id"]
         self.exit_code = None
+        self.read_only = read_only
 
     def snapshot(self, after):
-        value = self.connection.call({"op": "output", "session_id": self.remote_id, "after": after})
+        request = {"op": "output", "session_id": self.remote_id, "after": after}
+        # A reconnected viewer can have the same client ID as an old writer.
+        # Polling must neither renew that lease nor silently enable input.
+        if self.read_only:
+            request["read_only"] = True
+        value = self.connection.call(request)
+        if request.get("read_only") or self.read_only:
+            value = {**value, "can_write": False}
         self.exit_code = value.get("exit_code")
         return {**value, "id": self.id, "remote": True}
 
+    def require_input(self):
+        if self.read_only:
+            raise ValueError("当前为只读查看，请先接管输入")
+
     def write(self, data):
+        self.require_input()
         self.connection.call({"op": "input", "session_id": self.remote_id,
                               "input_id": uuid.uuid4().hex, "data": base64.b64encode(data).decode()})
 
     def resize(self, cols, rows):
+        if self.read_only:
+            return
         self.connection.call({"op": "resize", "session_id": self.remote_id, "cols": cols, "rows": rows})
 
     def stop(self):
         # Closing the phone tab only detaches; it must not stop the computer.
-        self.connection.call({"op": "detach", "session_id": self.remote_id})
+        if not self.read_only:
+            self.connection.call({"op": "detach", "session_id": self.remote_id})
 
     def terminate(self):
+        self.require_input()
         self.connection.call({"op": "stop", "session_id": self.remote_id})
 
 

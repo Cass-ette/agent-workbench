@@ -301,31 +301,44 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun attachRemote(id: String, computer: String? = null) {
+    fun showRemoteTab(id: String) {
+        if (sessions.none { it.id == id }) return
+        selectedSession = id
+        terminalRevealVersion++
+    }
+
+    fun attachRemote(id: String, computer: String? = null, observe: Boolean = false) {
         val target = computer ?: sshTarget?.id ?: return
         if (busy) return
         busy = true; error = ""
         worker.execute {
-            try { attachRemoteInWorker(target, id) }
+            try { attachRemoteInWorker(target, id, observe = observe) }
             catch (cause: Exception) { main.post { error = safeError(cause) } }
             finally { main.post { busy = false } }
         }
     }
-    private fun attachRemoteInWorker(target: String, id: String, resultMessage: String = "已接续同一个电脑进程") {
-        val row = termux.request("/remote/$target/attach", "POST", JSONObject().put("session_id", id), 70000)
+    private fun attachRemoteInWorker(target: String, id: String, resultMessage: String = "已接管电脑会话输入", observe: Boolean = false) {
+        val route = if (observe) "observe" else "attach"
+        val row = termux.request("/remote/$target/$route", "POST", JSONObject().put("session_id", id), 70000)
+        val readOnly = observe || !row.optBoolean("can_write", true)
         val session = TerminalSession(row.getString("id"), row.getString("title"), row.getString("workspace"), row.optString("client", "codex"),
             bridgePort = termux.currentPort, remoteTarget = target, remoteId = row.getString("remote_id"))
         main.post {
             val old = sessions.firstOrNull { it.remoteTarget == target && it.remoteId == session.remoteId }
-            sessions = sessions.filterNot { it.remoteTarget == target && it.remoteId == session.remoteId } + (old?.copy(id = session.id, input = old.input.claimed()) ?: session)
-            selectedSession = session.id; saveSessions()
-            terminalRevealVersion++
-            notice = "$resultMessage · ${session.workspace}；关闭手机标签只会断开"
+            val previous = old?.input ?: session.input
+            val input = if (readOnly) TerminalInputState(RemoteControlState.ReadOnly, epoch = previous.epoch + 1, observing = true)
+                .snapshot(false, row.optString("control_state")) else previous.claimed()
+            sessions = if (old == null) sessions + session.copy(input = input) else sessions.map {
+                if (it.id == old.id) it.copy(id = session.id, bridgePort = session.bridgePort, input = input) else it
+            }
+            showRemoteTab(session.id)
+            saveSessions()
+            notice = (if (readOnly) "只读查看" else resultMessage) + " · ${session.workspace}"
         }
     }
 
     fun terminateRemote(id: String) {
-        val session = sessions.firstOrNull { it.id == id && it.remoteTarget.isNotEmpty() } ?: return
+        val session = sessions.firstOrNull { it.id == id && it.remoteTarget.isNotEmpty() && it.canWrite } ?: return
         worker.execute {
             try { termux.request("/sessions/$id/terminate", "POST", JSONObject(), 70000, session.bridgePort); main.post { close(id); refreshRemote() } }
             catch (cause: Exception) { main.post { error = safeError(cause) } }
@@ -333,7 +346,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun uploadRemoteAttachment(id: String, uri: android.net.Uri) {
-        val session = sessions.firstOrNull { it.id == id && it.remoteTarget.isNotEmpty() } ?: return
+        val session = sessions.firstOrNull { it.id == id && it.remoteTarget.isNotEmpty() && it.canWrite } ?: return
         if (selectedSession != id || busy) return
         val uploadId = java.util.UUID.randomUUID().toString()
         busy = true; error = ""; notice = "正在传输附件到电脑"
@@ -358,7 +371,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 require(bytes.isNotEmpty()) { "附件为空" }
                 var offset = 0
                 while (offset < bytes.size) {
-                    check(selectedSession == id && sessions.any { it.id == id }) { "目标会话已切换，取消插入附件" }
+                    check(selectedSession == id && sessions.any { it.id == id && it.canWrite }) { "目标会话或输入控制权已切换，取消插入附件" }
                     val end = minOf(offset + 131072, bytes.size)
                     val result = remoteRequest(session.remoteTarget, JSONObject().put("op", "attachment").put("session_id", session.remoteId)
                         .put("upload_id", uploadId).put("name", name).put("size", bytes.size).put("offset", offset)
@@ -366,7 +379,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                     check(result.getInt("received") == end) { "电脑接收的附件长度不一致" }
                     offset = end
                 }
-                check(selectedSession == id && sessions.any { it.id == id }) { "目标会话已切换，取消插入附件" }
+                check(selectedSession == id && sessions.any { it.id == id && it.canWrite }) { "目标会话或输入控制权已切换，取消插入附件" }
                 remoteRequest(session.remoteTarget, JSONObject().put("op", "attachment-paste").put("session_id", session.remoteId).put("upload_id", uploadId))
                 pasted = true
                 main.post { notice = "附件已传到电脑并插入当前会话，未自动发送消息" }
@@ -534,7 +547,8 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         sessions = store.sessionRows().let { rows -> (0 until rows.length()).mapNotNull { index ->
             runCatching { rows.getJSONObject(index).let { TerminalSession(it.getString("id"), it.getString("title"), it.getString("workspace"), it.getString("client"), bridgePort = it.optInt("bridge_port", termux.currentPort), restoredOutputPending = true,
                 remoteTarget = it.optString("remote_target"), remoteId = it.optString("remote_id"), sshTargetId = it.optString("ssh_target_id"),
-                input = TerminalInputState(if (it.optString("remote_target").isEmpty()) RemoteControlState.Controlled else RemoteControlState.Checking)) } }.getOrNull()
+                input = TerminalInputState(if (it.optString("remote_target").isEmpty()) RemoteControlState.Controlled else RemoteControlState.Checking,
+                    observing = it.optBoolean("observing", false))) } }.getOrNull()
         } }
         selectedSession = sessions.firstOrNull()?.id.orEmpty()
         if (!localExecution && sessions.any { it.client == "ssh-login" }) remoteWantedId = options.executionId
@@ -545,7 +559,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         if (foreground == value) return
         foreground = value
         if (!value) sessions = sessions.map {
-            if (it.remoteTarget.isEmpty()) it else it.copy(input = TerminalInputState(RemoteControlState.Checking, epoch = it.input.epoch + 1))
+            if (it.remoteTarget.isEmpty()) it else it.copy(input = it.input.copy(control = RemoteControlState.Checking, error = "", epoch = it.input.epoch + 1))
         }
         if (!value) { computerDiscovery.cancel(); remoteConnectionEpoch++ }
         if (value) autoBootstrapAttempted = false
@@ -1266,7 +1280,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         }
     }
     fun resize(id: String, cols: Int, rows: Int) {
-        val port = sessions.firstOrNull { it.id == id }?.bridgePort ?: termux.currentPort
+        val port = sessions.firstOrNull { it.id == id && it.canWrite }?.bridgePort ?: return
         worker.execute { runCatching { termux.request("/sessions/$id/resize", "POST", JSONObject().put("cols", cols).put("rows", rows), bridgePort = port) } }
     }
     fun moveSession(id: String, targetIndex: Int) {
@@ -1306,7 +1320,8 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
 
     private fun saveSessions() {
         store.saveSessions(JSONArray(sessions.map { JSONObject().put("id", it.id).put("title", it.title).put("workspace", it.workspace).put("client", it.client).put("bridge_port", it.bridgePort)
-            .put("remote_target", it.remoteTarget).put("remote_id", it.remoteId).put("ssh_target_id", it.sshTargetId) }))
+            .put("remote_target", it.remoteTarget).put("remote_id", it.remoteId).put("ssh_target_id", it.sshTargetId)
+            .put("observing", it.input.observing) }))
     }
     private fun poll() {
         if (!foreground || polling || busy || !termux.configured) return
@@ -1362,7 +1377,9 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                                         val next = if (encoded.isBlank()) current.output else (current.output + OutputChunk(data.getLong("after"), encoded, current.restoredOutputPending || current.remoteTarget.isNotEmpty())).takeLast(80)
                                         current.copy(after = data.getLong("after"), output = next, restoredOutputPending = false,
                                             error = if (current.client == "ssh-login") data.optString("error") else current.error,
-                                            input = current.input.snapshot(data.optBoolean("can_write", current.remoteTarget.isEmpty()), data.optString("control_state"), session.input.epoch),
+                                            input = current.input.snapshot(data.optBoolean("can_write", current.remoteTarget.isEmpty()),
+                                                data.optString("control_state"), session.input.epoch,
+                                                if (current.remoteTarget.isNotEmpty()) System.currentTimeMillis() else null),
                                             exitCode = if (data.isNull("exit_code")) null else data.getInt("exit_code"))
                                     }
                                 }

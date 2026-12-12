@@ -37,12 +37,20 @@ import { AgentPermissionDialog, permissionLabel, permissionStorageKey, readAgent
 import { ToolBridge } from "./ToolBridge";
 import { installImagePaste } from "./TerminalClipboard";
 import { reorderSessions, tabDropTarget } from "./SessionOrder";
+import { ConversationPane, phaseLabel, useSessionActivity } from "./SessionActivity";
+import claudeIcon from "./assets/harness_claude.png";
+import codexIcon from "./assets/harness_codex.png";
+import agyIcon from "./assets/harness_agy.png";
 import { AppearancePicker, terminalTheme, useAppearance } from "./Appearance";
 import type { ResolvedTheme } from "./Appearance";
 import type { AgentPermissions } from "./AgentPermissions";
 import type { UsageSnapshot } from "./UsagePanel";
 
-type ClientKind = "claude" | "codex";
+const clients = ["claude", "codex", "agy"] as const;
+type ClientKind = typeof clients[number];
+const clientName = { claude: "Claude Code", codex: "Codex", agy: "Antigravity" };
+const clientIcon = { claude: claudeIcon, codex: codexIcon, agy: agyIcon };
+type AgyProtocol = "openai" | "genai";
 type SessionMode = "new" | "continue" | "resume";
 type LaunchScope = "workbench" | "system";
 
@@ -56,7 +64,7 @@ interface KeyProfile {
 interface AppConfig {
   profiles: KeyProfile[];
   selected_profile_id: string;
-  client: string;
+  client: ClientKind;
   model: string;
   workspace: string;
 }
@@ -85,6 +93,7 @@ interface LocalConversation {
   workspace: string;
   model: string;
   configured_model?: string;
+  agy_protocol?: AgyProtocol;
   profile_id: string;
   profile_name: string;
   updated_at: number;
@@ -112,6 +121,7 @@ interface Session extends TerminalInfo {
   exitCode: number | null;
   originalHistoryRef?: string;
   permissions?: string;
+  conversation?: boolean;
 }
 
 interface TerminalOutput {
@@ -135,7 +145,8 @@ const emptyConfig: AppConfig = {
 function App() {
   const appearance = useAppearance();
   const [effortPreferences, setEffortPreferences] = useState(readEffortPreferences);
-  const [reasoningTarget, setReasoningTarget] = useState<{ id: string; client: ClientKind } | null>(null);
+  const [reasoningTarget, setReasoningTarget] = useState<{ id: string; client: "codex" | "claude" } | null>(null);
+  const [agyProtocols, setAgyProtocols] = useState<Record<string, AgyProtocol>>({});
   const [showTools, setShowTools] = useState(false);
   const [agentPermissions, setAgentPermissions] = useState(readAgentPermissions);
   const [showPermissions, setShowPermissions] = useState(() => readAgentPermissions() === null);
@@ -199,6 +210,18 @@ function App() {
     [config.profiles, config.selected_profile_id],
   );
   sessionsRef.current = sessions;
+  const activity = useSessionActivity(sessions, selectedSessionId, showSessions);
+  const agyProtocol = agyProtocols[config.selected_profile_id] ?? "openai";
+  function setProtocol(protocol: AgyProtocol) {
+    const profileId = config.selected_profile_id;
+    if (!profileId || agyProtocol === protocol) return;
+    const previous = agyProtocol;
+    setAgyProtocols(current => ({ ...current, [profileId]: protocol }));
+    invoke("set_agy_protocol", {profileId, protocol}).catch((cause: unknown) => {
+      setAgyProtocols(current => current[profileId] === protocol ? { ...current, [profileId]: previous } : current);
+      setError(errorMessage(cause));
+    });
+  }
   const startupEffort = effortPreferences[effortKey(config.client, config.selected_profile_id, config.model)] ?? "default";
   function setStartupEffort(value: Effort) {
     const next = { ...effortPreferences, [effortKey(config.client, config.selected_profile_id, config.model)]: value };
@@ -206,7 +229,8 @@ function App() {
     catch { setError("无法保存思考强度设置，请重试。"); }
   }
 
-  const matchingHistory = history.filter((entry) => Boolean(entry.archived) === historyArchived && [entry.title, entry.preview ?? "", entry.workspace, entry.client, entry.model, entry.profile_name, entry.project_path ?? ""].some(
+  const matchingHistory = history.filter((entry) => (historyScope === "global" || entry.client === config.client)
+    && Boolean(entry.archived) === historyArchived && [entry.title, entry.preview ?? "", entry.workspace, entry.client, clientName[entry.client], entry.model, entry.profile_name, entry.project_path ?? ""].some(
     (value) => value.toLocaleLowerCase().includes(historyQuery.trim().toLocaleLowerCase()),
   ));
 
@@ -225,6 +249,16 @@ function App() {
     setSelectedSessionId(id);
   }
 
+  function showConversation(id: string, visible: boolean) {
+    if (id !== currentSessionId.current) return;
+    setSessions(current => current.map(tab => tab.id === id && tab.client === "codex"
+      ? { ...tab, conversation: visible } : tab));
+  }
+
+  const canReceiveInput = useCallback((id: string) =>
+    currentSessionId.current === id && !closing.current.has(id) &&
+    sessionsRef.current.some(tab => tab.id === id && tab.exitCode === null && !tab.conversation), []);
+
   useEffect(() => {
     window.localStorage.setItem("launchScope", launchScope);
   }, [launchScope]);
@@ -241,8 +275,9 @@ function App() {
         setConfig({
           ...emptyConfig,
           ...response.config,
-          client: response.config.client === "codex" ? "codex" : "claude",
+          client: clients.includes(response.config.client) ? response.config.client : "claude",
         });
+        setAgyProtocols((response.config as AppConfig & { agy_protocols?: Record<string, AgyProtocol> }).agy_protocols ?? {});
         setConfigPath(response.config_path);
       })
       .catch((cause: unknown) => setError(errorMessage(cause)))
@@ -298,7 +333,7 @@ function App() {
       cancelled = true;
       unlisteners.forEach((unlisten) => unlisten());
     };
-  }, [loaded]);
+  }, [loaded, canReceiveInput]);
 
   useEffect(() => {
     if (!isNativeTauri() || !loaded) return;
@@ -310,7 +345,11 @@ function App() {
       if (!paths.length) return;
       const sessionId = currentSessionId.current;
       if (!sessionId) {
-        setNotice("请先启动一个 Codex 或 Claude 终端，再拖入文件。");
+        setNotice("请先启动终端，再拖入文件。");
+        return;
+      }
+      if (!canReceiveInput(sessionId)) {
+        setNotice("请切回运行中的终端，再拖入文件。");
         return;
       }
       const text = `${paths.map(shellQuotePowerShell).join(" ")} `;
@@ -415,9 +454,6 @@ function App() {
     if (terminalRefs.current.get(id) === terminal) terminalRefs.current.delete(id);
   }, []);
 
-  const canReceiveInput = useCallback((id: string) =>
-    currentSessionId.current === id && !closing.current.has(id), []);
-
   async function selectProfile(profile: KeyProfile) {
     if (profile.id === config.selected_profile_id) return;
     setError("");
@@ -448,7 +484,7 @@ function App() {
     if (starting.current) return;
     if (!original && !canStart) return;
     if (!original && launchScope === "system") {
-      return startGlobalSession(config.client as ClientKind);
+      return startGlobalSession(config.client);
     }
     if (!original && (!selectedProfile || !config.model || !config.workspace)) return;
     const source = original ?? (mode === "resume" ? selectedHistory : null);
@@ -458,7 +494,7 @@ function App() {
       "\n网关：" + selectedProfile?.gateway + "\n模型：" + config.model +
       "\n历史上下文会发往该网关，原对话保留。"
     )) return;
-    const client = source?.client ?? config.client as ClientKind;
+    const client = source?.client ?? config.client;
     const model = original ? (original.configured_model || original.model) : config.model;
     const profileName = original
       ? (original.scope === "global" ? "系统 CLI" : config.profiles.find((profile) => profile.id === original.profile_id)?.name ?? original.profile_name)
@@ -496,6 +532,7 @@ function App() {
           confirmed_gateway: source && !original ? selectedProfile?.gateway : undefined,
           history_action: original ? "original" : source ? "fork" : undefined,
           permission_mode: agentPermissions?.[client] ?? "restricted",
+          agy_protocol: client === "agy" ? (original ? original.agy_protocol : agyProtocol) : undefined,
           reasoning_effort: effortPreferences[effortKey(client, original?.profile_id ?? config.selected_profile_id,
             original?.configured_model ?? original?.model ?? model)] ?? "default",
         },
@@ -514,7 +551,7 @@ function App() {
       selectSession(info.id);
       if (session.exitCode === null) setNotice(source
         ? original ? `已用原配置恢复「${source.title}」。` : `已从「${source.title}」创建分支。`
-        : `${client === "codex" ? "Codex" : "Claude Code"} 已在独立终端中启动。`);
+        : `${clientName[client]} 已在独立终端中启动。`);
       if (source && !original) {
         setSelectedHistory(null);
         setSessionMode("new");
@@ -550,7 +587,7 @@ function App() {
       };
       setSessions((current) => [...current, session]);
       selectSession(info.id);
-      if (session.exitCode === null) setNotice(`已启动系统全局 ${client === "codex" ? "Codex" : "Claude Code"}；沿用系统配置，不会修改工作台配置。`);
+      if (session.exitCode === null) setNotice(`已启动系统全局 ${clientName[client]}；沿用系统配置，不会修改工作台配置。`);
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
@@ -799,8 +836,10 @@ function App() {
               <div className="field client-field">
                 <label>客户端</label>
                 <div className="segmented-control" role="group" aria-label="选择客户端">
-                  <button aria-pressed={config.client === "claude"} onClick={() => selectClient("claude")}>Claude Code</button>
-                  <button aria-pressed={config.client === "codex"} onClick={() => selectClient("codex")}>Codex</button>
+                  {clients.map(client => <button key={client} aria-label={clientName[client]} title={clientName[client]}
+                    aria-pressed={config.client === client} onClick={() => selectClient(client)}>
+                    <img src={clientIcon[client]} width="18" height="18" alt="" draggable={false} data-client={client} />
+                  </button>)}
                 </div>
               </div>
 
@@ -884,7 +923,7 @@ function App() {
               </button>
             </div>
             {launchScope === "workbench" && <details className="advanced-launch">
-              <summary>更多启动设置 · 思考强度 {startupEffort === "default" ? "客户端默认" : startupEffort}</summary>
+              <summary>更多启动设置{config.client === "agy" && (agyProtocol === "genai" ? " · Gemini GenerateContent" : " · OpenAI Chat Completions")} · 思考强度 {startupEffort === "default" ? "客户端默认" : startupEffort}</summary>
               <div className="advanced-fields">
                 <div>
                   <div className="manual-model">
@@ -894,7 +933,13 @@ function App() {
                       setConfig((current) => ({ ...current, model }));
                     }} />
                   </div>
-                  <small>{config.client === "codex" ? "Codex 使用 Responses 接口。" : "Claude 使用 Messages 接口。"}</small>
+                  {config.client === "agy" ? <label className="manual-model">调用协议
+                    <select value={agyProtocol} disabled={!selectedProfile}
+                      onChange={event => setProtocol(event.target.value === "genai" ? "genai" : "openai")}>
+                      <option value="openai">OpenAI Chat Completions</option>
+                      <option value="genai">Gemini GenerateContent</option>
+                    </select>
+                  </label> : <small>{config.client === "codex" ? "Codex 使用 Responses 接口。" : "Claude 使用 Messages 接口。"}</small>}
                 </div>
                 <ReasoningSlider value={startupEffort} onChange={setStartupEffort} label="启动默认思考强度" />
               </div>
@@ -914,12 +959,20 @@ function App() {
                   aria-haspopup="dialog" aria-expanded={showSessions} disabled={!sessions.length}
                   onClick={() => setShowSessions(true)}>
                   <List size={14} /><span>运行列表</span>{sessions.length}
+                  {activity.unread.size > 0 && <b className="unread-count" title="新回复">{activity.unread.size}</b>}
                 </button>
                 {activeSession?.permissions && <small>{activeSession.permissions}</small>}
               </div>
               <div className="terminal-toolbar-actions">
-                {activeSession && activeSession.exitCode === null && <button className="secondary-button"
-                  onClick={() => setReasoningTarget({ id: activeSession.id, client: activeSession.client })}>思考强度</button>}
+                {activeSession?.client === "codex" && <div className="segmented-control view-switch" role="group" aria-label="会话视图">
+                  <button aria-pressed={!activeSession.conversation} onClick={() => showConversation(activeSession.id, false)}>终端</button>
+                  <button aria-pressed={!!activeSession.conversation} title="只读对话" onClick={() => showConversation(activeSession.id, true)}>对话</button>
+                </div>}
+                {activeSession?.conversation && <small>只读</small>}
+                {activeSession && activeSession.client !== "agy" && !activeSession.conversation && activeSession.exitCode === null &&
+                  <button className="secondary-button" onClick={() => {
+                    if (activeSession.client !== "agy") setReasoningTarget({ id: activeSession.id, client: activeSession.client });
+                  }}>思考强度</button>}
                 {activeSession && activeSession.exitCode === null && (
                   <button className="icon-button stop-button" title="停止并关闭此终端" disabled={closingIds.includes(activeSession.id)} onClick={() => closeSession(activeSession)}><Square size={13} fill="currentColor" /></button>
                 )}
@@ -978,7 +1031,8 @@ function App() {
                     }}>
                       <span className={`tab-state ${session.exitCode === null ? "running" : "ended"}`} />
                       <span className="tab-label" title={`${session.title}\n${session.workspace}\n配置：${session.profileName}`}>
-                        {session.client === "codex" ? "Codex" : "Claude Code"} · {modeLabel(session.mode)}
+                        {clientName[session.client]} · {modeLabel(session.mode)}
+                        {activity.unread.has(session.id) && <b className="unread-label">新回复</b>}
                         <small>{pathBasename(session.workspace)} · {session.model}</small>
                       </span>
                     </button>
@@ -1001,13 +1055,15 @@ function App() {
                 <TerminalPane
                   key={session.id}
                   session={session}
-                  active={session.id === selectedSessionId}
+                  active={session.id === selectedSessionId && !session.conversation}
                   theme={appearance.resolved}
                   register={registerTerminal}
                   unregister={unregisterTerminal}
                   canReceiveInput={canReceiveInput}
                 />
               ))}
+              {activeSession?.conversation && <ConversationPane key={activeSession.id} sessionId={activeSession.id}
+                running={activeSession.exitCode === null} back={() => showConversation(activeSession.id, false)} />}
             </div>
           </section>
 
@@ -1021,7 +1077,7 @@ function App() {
         </main>
       </div>
 
-      {showSessions && <SessionList sessions={sessions} selected={selectedSessionId}
+      {showSessions && <SessionList sessions={sessions} selected={selectedSessionId} {...activity}
         close={() => setShowSessions(false)} select={(id) => {
           setShowSessions(false);
           if (!sessionsRef.current.some(session => session.id === id)) return;
@@ -1029,13 +1085,13 @@ function App() {
           requestAnimationFrame(() => {
             if (currentSessionId.current !== id) return;
             document.querySelector(".terminal-tab.active")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-            terminalRefs.current.get(id)?.focus?.();
+            if (canReceiveInput(id)) terminalRefs.current.get(id)?.focus?.();
           });
         }} />}
       {reasoningTarget && <CurrentReasoningDialog client={reasoningTarget.client} close={() => setReasoningTarget(null)} insert={(command) => {
         const session = sessionsRef.current.find((item) => item.id === reasoningTarget.id);
         const terminal = terminalRefs.current.get(reasoningTarget.id);
-        if (currentSessionId.current !== reasoningTarget.id || !session || session.exitCode !== null || !terminal || closing.current.has(session.id)) {
+        if (!canReceiveInput(reasoningTarget.id) || !session || !terminal) {
           setError("目标终端已切换或结束，请重新打开思考强度入口。"); return false;
         }
         terminal.paste(command);
@@ -1186,7 +1242,7 @@ function HistoryOutline({ rows, profiles, onSelect, onArchive, onRename, archivi
     {rows.filter((row) => !row.path.length).map(({ entry }) => (
       <div className="history-row" key={entry.history_ref}><button onClick={() => onSelect(entry)}>
         <strong>{entry.title}</strong>
-        <small>{entry.client === "codex" ? "Codex" : "Claude"} · {entry.model || "模型未知"} · {entry.scope === "global" ? "系统 CLI" : (profiles.find((profile) => profile.id === entry.profile_id)?.name ?? (entry.profile_name || "来源配置未知"))} · {new Date(entry.updated_at * 1000).toLocaleString()}</small>
+        <small>{clientName[entry.client]} · {entry.model || "模型未知"} · {entry.scope === "global" ? "系统 CLI" : (profiles.find((profile) => profile.id === entry.profile_id)?.name ?? (entry.profile_name || "来源配置未知"))} · {new Date(entry.updated_at * 1000).toLocaleString()}</small>
         {entry.preview && <small>{entry.preview}</small>}
         <small title={entry.workspace}>{entry.workspace || "项目目录未知"}</small>
       </button>
@@ -1228,7 +1284,7 @@ function HistoryProjectRow({ entry, projects, profiles, onSelect, onArchive, onR
   onAssign: (entry: LocalConversation, projectId: string) => void; archiving: boolean;
 }) {
   return <div className="history-row"><button onClick={() => onSelect(entry)}>
-    <strong>{entry.title}</strong><small>{entry.client === "codex" ? "Codex" : "Claude"} · {entry.model || "模型未知"} · {entry.scope === "global" ? "系统 CLI" : (profiles.find((profile) => profile.id === entry.profile_id)?.name ?? (entry.profile_name || "来源配置未知"))} · {new Date(entry.updated_at * 1000).toLocaleString()}</small>
+    <strong>{entry.title}</strong><small>{clientName[entry.client]} · {entry.model || "模型未知"} · {entry.scope === "global" ? "系统 CLI" : (profiles.find((profile) => profile.id === entry.profile_id)?.name ?? (entry.profile_name || "来源配置未知"))} · {new Date(entry.updated_at * 1000).toLocaleString()}</small>
     {entry.preview && <small>{entry.preview}</small>}<small title={entry.workspace}>{entry.workspace || "项目目录未知"}</small>
   </button>
   <select aria-label="归类到项目" value={entry.project_id ?? ""} onChange={(event) => onAssign(entry, event.currentTarget.value)}><option value="">未分类</option>{projects.filter((p) => !p.archived || p.id === entry.project_id).map((project) => <option disabled={project.archived} key={project.id} value={project.id}>{project.name}</option>)}</select>
@@ -1236,42 +1292,17 @@ function HistoryProjectRow({ entry, projects, profiles, onSelect, onArchive, onR
   <button className="history-archive-button" disabled={archiving} onClick={() => onArchive(entry)}>{entry.archived ? "取消归档" : "归档"}</button></div>;
 }
 
-interface TerminalActivity {
-  id: string;
-  running: boolean;
-  last_activity?: number;
-  remote_control?: boolean;
-}
-
-function SessionList({ sessions, selected, close, select }: {
+function SessionList({ sessions, selected, close, select, activity, unread, unavailable }: {
   sessions: Session[];
   selected: string;
   close: () => void;
   select: (id: string) => void;
-}) {
+} & ReturnType<typeof useSessionActivity>) {
   const [query, setQuery] = useState("");
-  const [activity, setActivity] = useState(new Map<string, TerminalActivity>());
-  const [unavailable, setUnavailable] = useState(false);
-  useEffect(() => {
-    let cancelled = false;
-    let timer: number | undefined;
-    async function refresh() {
-      try {
-        const rows = await invoke<TerminalActivity[]>("terminal_activity");
-        if (cancelled) return;
-        setActivity(new Map(rows.map(row => [row.id, row])));
-        setUnavailable(false);
-      } catch {
-        if (cancelled) return;
-        setUnavailable(true);
-      }
-      timer = window.setTimeout(refresh, 1500);
-    }
-    void refresh();
-    return () => { cancelled = true; window.clearTimeout(timer); };
-  }, []);
+  const [onlyUnread, setOnlyUnread] = useState(false);
   const needle = query.trim().toLocaleLowerCase();
-  const rows = sessions.filter(session => [session.workspace, session.client, session.model, session.profileName, session.id]
+  const rows = sessions.filter(session => (!onlyUnread || unread.has(session.id))
+    && [session.workspace, session.client, clientName[session.client], session.model, session.profileName, session.id]
     .some(text => text.toLocaleLowerCase().includes(needle)));
   return <div className="dialog-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}
     onKeyDown={event => { if (event.key === "Escape") close(); }}>
@@ -1281,27 +1312,28 @@ function SessionList({ sessions, selected, close, select }: {
         <div><h2>运行列表</h2><p>本机 · Windows · {sessions.length} 个标签</p></div>
         <button className="icon-button" aria-label="关闭运行列表" title="关闭" onClick={close}><X size={16} /></button>
       </div>
-      <div className="search-box"><Search size={14} />
+      <div className="session-filter"><div className="search-box"><Search size={14} />
         <input autoFocus aria-label="搜索运行列表" placeholder="搜索项目、客户端、模型或配置"
           value={query} onChange={event => setQuery(event.currentTarget.value)} />
-      </div>
+      </div><label><input type="checkbox" checked={onlyUnread} onChange={event => setOnlyUnread(event.target.checked)} />
+        需我处理 {unread.size}</label></div>
       {unavailable && <small role="status">暂时无法同步终端状态，正在重试</small>}
       <div className="session-rows">
-        {!rows.length && <p>没有匹配的标签</p>}
+        {!rows.length && <p>{onlyUnread && !needle ? "暂无待处理会话" : "没有匹配的标签"}</p>}
         {rows.map(session => {
           const state = activity.get(session.id);
           const ended = session.exitCode !== null || state?.running === false;
           const control = unavailable ? undefined : state?.remote_control;
           const when = state?.last_activity ? new Date(state.last_activity * 1000) : null;
-          const client = session.client === "codex" ? "Codex" : "Claude Code";
+          const client = clientName[session.client];
           return <button key={session.id} aria-current={selected === session.id} onClick={() => select(session.id)}>
             <span className="session-copy">
-              <strong>{pathBasename(session.workspace)} · {client}</strong>
+              <strong>{pathBasename(session.workspace)} · {client}{unread.has(session.id) && <b className="unread-label">新回复</b>}</strong>
               <small title={session.workspace}>{session.workspace}</small>
               <small title={session.id}>{session.profileName} · {session.model} · #{session.id.slice(0, 8)}</small>
             </span>
             <span className="session-activity">
-              <span>{ended ? "终端已退出" : "终端已打开"}</span>
+              <span>{ended ? "终端已退出" : !unavailable && phaseLabel(state?.phase) || "终端已打开"}</span>
               {!ended && <small>{control === undefined ? "输入方未知" : control ? "移动端控制" : "本机控制"}</small>}
               {when && <time dateTime={when.toISOString()}>最近活动 {when.toLocaleString("zh-CN", { hour12: false })}</time>}
             </span>
@@ -1341,7 +1373,12 @@ function TerminalPane({
   }, [theme]);
 
   useEffect(() => {
-    if (!active) host.current?.dispatchEvent(new Event("workbench-input-revoked"));
+    if (!active) {
+      host.current?.dispatchEvent(new Event("workbench-input-revoked"));
+      terminalInstance.current?.blur?.();
+    } else {
+      terminalInstance.current?.focus?.();
+    }
   }, [active]);
 
   useEffect(() => {
@@ -1378,7 +1415,7 @@ function TerminalPane({
     const observer = new ResizeObserver(resize);
     observer.observe(host.current);
     const input = terminal.onData((data) => {
-      if (isTauri()) {
+      if (isTauri() && selected.current && running.current && canReceiveInput(session.id)) {
         invoke("write_terminal", { sessionId: session.id, data: Array.from(new TextEncoder().encode(data)) }).catch(() => undefined);
       }
     });
@@ -1396,7 +1433,7 @@ function TerminalPane({
     };
   }, [register, session.id, session.title, session.workspace, unregister, canReceiveInput]);
 
-  return <div className={`terminal-pane ${active ? "visible" : "hidden"}`} aria-hidden={!active}>
+  return <div className={`terminal-pane ${active ? "visible" : "hidden"}`} aria-hidden={!active} inert={!active}>
     {pasteError && <div className="terminal-paste-error" role="alert">粘贴图片失败：{pasteError}</div>}
     <div ref={host} style={{ width: "100%", height: "100%" }} />
   </div>;

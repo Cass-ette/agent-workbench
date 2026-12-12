@@ -397,6 +397,7 @@ fn session_rows(state: &AppState) -> Result<Vec<Value>, String> {
     let mut rows: Vec<_> = state.remote_sessions.lock().map_err(|_| "会话不可用")?
         .values().cloned().collect();
     let outputs = state.remote_output.lock().map_err(|_| "终端输出不可用")?.clone();
+    let terminals = state.terminals.lock().map_err(|_| "终端会话不可用")?.clone();
     for row in &mut rows {
         row["phase"] = json!("unknown");
         if let Some(output) = row["id"].as_str().and_then(|id| outputs.get(id)) {
@@ -404,6 +405,9 @@ fn session_rows(state: &AppState) -> Result<Vec<Value>, String> {
                 row["last_activity"] = json!(replay.last_activity);
                 row["remote_control"] = json!(row["running"] == true && replay.has_remote_control());
             }
+        }
+        if let Some(terminal) = row["id"].as_str().and_then(|id| terminals.get(id)) {
+            terminal.conversation.annotate(row);
         }
     }
     Ok(rows)
@@ -431,7 +435,7 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
         let config = state.config.lock().map_err(|_| "配置不可用")?.clone();
         let sessions = session_rows(&state)?;
         return Ok(
-            json!({"schema":1,"platform":"windows","capabilities":["sessions","observe","launch","system-cli","history","history-archive","history-projects","history-project-archive","reasoning-effort","models","attachments"],
+            json!({"schema":1,"platform":"windows","clients":["claude","codex","agy"],"capabilities":["sessions","observe","launch","system-cli","history","history-archive","history-projects","history-project-archive","reasoning-effort","models","attachments"],
             "profiles":config.profiles,"workspace":config.workspace,"workspaces":[],"profile_id":config.selected_profile_id,
             "client":config.client,"model":config.model,"permissions":config.remote_permissions,"sessions":sessions}),
         );
@@ -553,6 +557,10 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
             let permission_mode = serde_json::from_value::<AgentPermission>(json!(permission))
                 .map_err(|_| "权限无效")?;
             let profile_id = text("profile_id").to_string();
+            let agy_protocol = if client == "agy" {
+                let config = state.config.lock().map_err(|_| "配置不可用")?;
+                config.agy_protocols.get(&profile_id).cloned()
+            } else { None };
             let gateway = state
                 .config
                 .lock()
@@ -577,6 +585,7 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
                         None
                     },
                     permission_mode,
+                    agy_protocol,
                     reasoning_effort: request.get("reasoning_effort").map(|value| value.as_str().map(str::to_owned).ok_or("思考强度无效")).transpose()?,
                 },
                 app.clone(),
@@ -708,7 +717,7 @@ pub fn sync_remote_permissions(
     permissions: std::collections::HashMap<String, String>,
 ) -> Result<(), String> {
     if permissions.iter().any(|(k, v)| {
-        !matches!(k.as_str(), "codex" | "claude")
+        !matches!(k.as_str(), "codex" | "claude" | "agy")
             || !matches!(v.as_str(), "restricted" | "standard" | "full" | "dangerous")
     }) {
         return Err("权限设置无效".into());
@@ -920,7 +929,7 @@ pub fn set_remote_enabled(
 ) -> Result<bool, String> {
     if let Some(ref permissions) = permissions {
         if permissions.iter().any(|(k, v)| {
-            !matches!(k.as_str(), "codex" | "claude")
+            !matches!(k.as_str(), "codex" | "claude" | "agy")
                 || !matches!(v.as_str(), "restricted" | "standard" | "full" | "dangerous")
         }) {
             return Err("权限设置无效".into());

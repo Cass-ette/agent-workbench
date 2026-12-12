@@ -4,7 +4,7 @@
 
 侧栏「工具与插件」可分别配置私有 MCP、导入技能和 Claude 插件，也可启用主屏幕读取。导入组件默认停用，确认保存后供之后的工作台会话加载；外部配置保持原样。详见[工具接入](../docs/tool-bridge.zh-CN.md)。
 
-Agent 工作台把 Claude Code / Codex CLI 放在同一窗口的独立终端标签页中，让每个任务记住模型、网关和项目。这里的模型仍通过 API 调用，工作台本身不提供免费模型额度。
+Agent 工作台把 Claude Code、Codex 和 Antigravity 放在同一窗口的独立终端标签页中，让每个任务记住模型、网关和项目。模型通过 API 调用，工作台本身不提供免费模型额度。
 
 有可用的网关地址和调用 Key，就不需要在 Windows 上安装 Docker、CCHP 或本地模型。安装包约 2.5 MB；WebView2 和所选 CLI 的磁盘占用另计。
 
@@ -17,6 +17,7 @@ Agent 工作台把 Claude Code / Codex CLI 放在同一窗口的独立终端标�
 3. 提前安装准备使用的客户端，安装后重新打开工作台，让它读取更新后的 PATH：
    - [Claude Code 官方安装说明](https://code.claude.com/docs/en/setup)。
    - [Codex CLI 官方安装说明](https://developers.openai.com/codex/cli/)。
+   - Antigravity 用户需安装 Google 的 Windows 版 CLI。确认在 PowerShell 中能运行 `agy --version`，并将 `agy.exe` 所在目录加入 PATH。只使用其他客户端时无需安装。
 4. 普通使用无需 Rust、Visual Studio 或源码构建。源码 ZIP 不能当作 Windows 安装包运行。
 
 ## 第一次启动任务
@@ -29,7 +30,15 @@ Agent 工作台把 Claude Code / Codex CLI 放在同一窗口的独立终端标�
 
 Claude 需要支持 Anthropic Messages 的网关，Codex 需要支持 OpenAI Responses 的网关。模型出现在列表中只代表 Key 可见，不保证它能驱动 Agent 工具。
 
-如果平时已在 PowerShell 使用 `claude` 或 `codex`，可以跳过添加调用配置。选好客户端和“系统”，选择项目目录，点击同一个“启动”按钮。客户端会沿用系统已有的登录和配置。
+如果平时已在 PowerShell 使用 `claude`、`codex` 或 `agy`，可以跳过添加调用配置。选好客户端和“系统”，选择项目目录，点击同一个“启动”按钮。客户端会沿用系统已有的登录和配置。
+
+### Antigravity
+
+选择 Antigravity 和「工作台配置」，按网关要求选择 OpenAI Chat Completions 或 Gemini GenerateContent，再选模型和目录。只有根地址会自动补上 `/v1` 或 `/v1beta`，自定义路径会保留。工作台按项目与调用配置隔离 AGY 数据。按原配置恢复时沿用原会话，主动从历史创建分支时才复制空闲对话并分配新 ID。连接新版 Windows 工作台的 Android 也可以使用电脑上的 AGY。
+
+### 查看进行中的会话
+
+打开「运行列表」查看项目、输入控制方和最近活动，勾选「需我处理」可定位有新回复的 Codex 标签。点击一行会切到原标签。Codex 可在「终端」和「对话」之间切换。对话只读，展示最近的文字消息。查看完整输出、输入和审批请回到终端。若客户端尚未写入记录或无法唯一确认会话归属，终端仍可使用。
 
 ## 网关是自己的
 

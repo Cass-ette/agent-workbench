@@ -31,6 +31,34 @@ pub(super) struct TerminalJob {
 }
 
 impl TerminalJob {
+    /// Only the Codex process inside this PTY can own the displayed rollout.
+    /// Reject nested or parallel CLI instances instead of selecting one by age.
+    pub(super) fn codex_identity(&self) -> Option<(u32, u32, u32)> {
+        use windows_sys::Win32::System::Threading::{
+            GetProcessId, GetProcessTimes, QueryFullProcessImageNameW,
+        };
+        let mut found = None;
+        let mut path = vec![0u16; 32768];
+        for process in self.processes(self.active_processes().ok()?).ok()? {
+            let handle = process.as_raw_handle();
+            let mut len = path.len() as u32;
+            if unsafe { QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) } == 0 {
+                return None;
+            }
+            let image = String::from_utf16_lossy(&path[..len as usize]);
+            if !image.rsplit('\\').next()?.eq_ignore_ascii_case("codex.exe") {
+                continue;
+            }
+            if found.is_some() { return None; }
+            let (mut created, mut exit, mut kernel, mut user) = Default::default();
+            if unsafe { GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) } == 0 {
+                return None;
+            }
+            found = Some((unsafe { GetProcessId(handle) }, created.dwHighDateTime, created.dwLowDateTime));
+        }
+        found
+    }
+
     pub(super) fn new() -> io::Result<Self> {
         let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
         if job.is_null() {

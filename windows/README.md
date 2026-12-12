@@ -1,13 +1,13 @@
 # Agent Workbench for Windows
 
-Windows desktop client for running Claude Code or Codex CLI in independent PowerShell terminal tabs. Each task keeps its own model, project directory, client, and session mode.
+Windows desktop client for running Claude Code, Codex and Antigravity CLI in independent PowerShell terminal tabs. Each task keeps its own model, project directory, client and session mode.
 
 ## Requirements
 
 For normal use, download the Windows x64 installer from [GitHub Releases](https://github.com/Cass-ette/agent-workbench/releases) and follow the [Chinese quick start](QUICKSTART.zh-CN.md). Docker, a local CCHP server, and local models are unnecessary when using an existing compatible gateway. The selected CLI may have its own runtime requirements.
 
 - Windows 10/11 with the WebView2 Evergreen Runtime.
-- The selected agent CLI (`claude` or `codex`) installed and available on `PATH`.
+- The selected agent CLI (`claude`, `codex` or `agy`) installed and available on `PATH`.
 - A compatible local gateway or HTTPS gateway with a downstream API key.
 
 ## Development
@@ -35,6 +35,8 @@ Tauri writes the installer under `src-tauri/target/release/bundle/`.
 - Downstream API keys are stored in Windows Credential Manager and are not written to the configuration file.
 - Codex settings and conversations are isolated under the app configuration directory, one persistent `CODEX_HOME` per gateway profile.
 - Claude Code uses a separate `CLAUDE_CONFIG_DIR` per gateway profile.
+- Antigravity uses a private home per project and gateway configuration. Its conversation index is opened read-only. Forking an idle conversation copies a SQLite snapshot into the destination profile with a new ID.
+- Codex conversation view reads recent public messages from the rollout held by the CLI in that tab’s Windows job. The desktop checks the process creation time, project and session identity. If the association is ambiguous, use the original terminal.
 - Adding a profile only requests `/v1/models`; it does not make an inference call.
 - The status bar scans isolated Claude/Codex logs every 10 seconds. Click the summary for per-session input (including cache), output, cache reads/writes, and reasoning tokens, or refresh manually. Totals include restored history; missing fields appear as `—`. Public CCHP catalog prices × the current Key's disclosed group ratio provide “网关单价估算” without a management token. Official/bundled references and uncertain historic routes are labelled “参考估算”; explicit `total_cost_usd` records remain client estimates, and mixed totals are labelled separately. Unknown prices show “待匹配单价”, never a fabricated zero; actual charges remain with the CCHP bill. The scanner makes no network requests and emits no conversation content or keys.
 

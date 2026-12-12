@@ -16,7 +16,7 @@ Android 可通过 SSH 接续新版 Mac / Windows 工作台内的同一终端，�
 
 | 平台 | 下载 | 另外需要什么 |
 | --- | --- | --- |
-| Windows 10/11 x64 | Windows x64 安装程序（`*-setup.exe`） | WebView2（缺少时联网补装）和所用的 Claude Code 或 Codex CLI。 |
+| Windows 10/11 x64 | Windows x64 安装程序（`*-setup.exe`） | WebView2（缺少时联网补装）以及所用的 Claude Code、Codex 或 Antigravity CLI。 |
 | macOS 14+（Apple Silicon / Intel） | macOS 通用 ZIP | Python 3 和所用的 CLI。 |
 | Android 8+ | Android APK | Termux。用应用内的安装向导补齐 Debian 与 CLI。 |
 
@@ -51,7 +51,9 @@ Android 默认没有 root，因此不定义手机系统级“全局部署”或�
 
 在 Mac 侧栏「本机会话」或 Windows 终端工具栏「运行列表」查看项目、客户端、终端状态、输入控制方与最近活动。点击一行回到原标签。Android 连接新版电脑后可以先「只读查看」，需要操作时再点「接管输入」。手机端看到电脑终端的输出。
 
-Mac 上的 Codex 标签可切换「终端」与只读「对话」。工作台通过终端进程正在写入的记录核对配置、目录和会话 ID，无法确认时保留终端入口。切换视图不启动新进程、不创建分支、不发送模型请求。对话只展示最近的文字消息，最多 200 条，长消息可能截断。审批和回复仍在终端中操作。「需我处理」可筛选有新回复的标签。只有收到明确事件才显示本轮状态，终端已打开并不代表模型正在处理。
+Mac 和 Windows 的 Codex 标签可切换「终端」与只读「对话」。工作台通过终端进程正在使用的记录核对配置、目录和会话 ID，无法确认时保留终端入口。切换视图不启动新进程、不创建分支、不发送模型请求。对话只展示最近的文字消息，最多 200 条，长消息可能截断。审批和回复仍在终端中操作。「需我处理」可筛选有新回复的标签。只有收到明确事件才显示本轮状态，终端已打开并不代表模型正在处理。
+
+Windows 也可在客户端栏选择 Antigravity，使用系统 CLI 或工作台内独立的模型、网关与项目配置。详见 [Windows 快速上手](windows/QUICKSTART.zh-CN.md)。
 
 ## macOS
 

@@ -1,4 +1,7 @@
 mod history;
+mod transcript;
+mod live_session;
+mod agy;
 mod remote;
 mod discovery;
 mod attachments;
@@ -38,6 +41,7 @@ struct AppConfig {
     #[serde(default = "default_ssh_port")]
     remote_ssh_port: u16,
     remote_permissions: HashMap<String, String>,
+    agy_protocols: HashMap<String, String>,
     profiles: Vec<KeyProfile>,
     selected_profile_id: String,
     client: String,
@@ -127,6 +131,7 @@ struct StartTerminalRequest {
     permission_mode: AgentPermission,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    agy_protocol: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -141,6 +146,13 @@ enum AgentPermission {
 
 impl AgentPermission {
     fn args(self, client: &str) -> Vec<String> {
+        if client == "agy" {
+            return match self {
+                Self::Restricted => vec!["--sandbox".into()],
+                Self::Dangerous => vec!["--dangerously-skip-permissions".into(), "--sandbox=false".into()],
+                Self::Standard | Self::Full => Vec::new(),
+            };
+        }
         if client == "claude" {
             if matches!(self, Self::Dangerous) { return vec!["--dangerously-skip-permissions".into()]; }
             return vec!["--permission-mode".into(), if matches!(self, Self::Full) { "bypassPermissions" } else { "default" }.into()];
@@ -191,6 +203,7 @@ struct ExitNotice {
 }
 
 struct TerminalHandle {
+    conversation: live_session::View,
     replay: Arc<Mutex<remote::Replay>>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -575,7 +588,7 @@ fn save_preferences(
     request: SavePreferencesRequest,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    if !matches!(request.client.as_str(), "claude" | "codex") {
+    if !matches!(request.client.as_str(), "claude" | "codex" | "agy") {
         return Err("暂不支持所选客户端".into());
     }
     let mut config = state.config.lock().map_err(|_| "配置锁异常")?;
@@ -583,6 +596,22 @@ fn save_preferences(
     config.model = request.model.trim().to_string();
     config.workspace = request.workspace.trim().to_string();
     write_config(&state.config_path, &config)
+}
+
+#[tauri::command]
+fn set_agy_protocol(profile_id: String, protocol: String, state: State<'_, AppState>) -> Result<(), String> {
+    if !matches!(protocol.as_str(), "openai" | "genai") {
+        return Err("无效的 Antigravity 网关协议".into());
+    }
+    let mut config = state.config.lock().map_err(|_| "配置锁异常")?;
+    if !config.profiles.iter().any(|profile| profile.id == profile_id) {
+        return Err("找不到所选调用配置".into());
+    }
+    let mut next = config.clone();
+    next.agy_protocols.insert(profile_id, protocol);
+    write_config(&state.config_path, &next)?;
+    *config = next;
+    Ok(())
 }
 
 #[tauri::command]
@@ -597,6 +626,7 @@ fn remove_profile(profile_id: String, state: State<'_, AppState>) -> Result<(), 
         return Err("找不到要删除的 Key 配置".into());
     }
     config.profiles.retain(|profile| profile.id != profile_id);
+    config.agy_protocols.remove(&profile_id);
     if config.selected_profile_id == profile_id {
         config.selected_profile_id = config
             .profiles
@@ -741,7 +771,7 @@ fn start_terminal(
     let effort = reasoning::normalize(request.reasoning_effort.as_deref())?.map(str::to_owned);
     let closing = state.closing_for_update.lock().map_err(|_| "终端状态不可用。")?;
     if *closing { return Err("正在安装更新。".into()); }
-    if !matches!(request.client.as_str(), "claude" | "codex") {
+    if !matches!(request.client.as_str(), "claude" | "codex" | "agy") {
         return Err("暂不支持所选客户端".into());
     }
     if !matches!(request.session_mode.as_str(), "new" | "continue" | "resume") {
@@ -772,6 +802,7 @@ fn start_terminal(
         }
         request.profile_id.clone_from(&entry.profile_id);
         request.model.clone_from(&entry.configured_model);
+        request.agy_protocol.clone_from(&entry.agy_protocol);
     }
     if request.model.trim().is_empty() {
         return Err(if original { "无法识别原模型，可从当前项目的历史创建分支" } else { "请选择模型" }.into());
@@ -797,11 +828,18 @@ fn start_terminal(
     let fingerprint = format!("{:x}", Sha256::digest(key.as_bytes()));
     let matches_original = source.as_ref().is_some_and(|entry| {
         history::can_resume_in_place(entry, &profile.id, &request.model, &profile.gateway, &fingerprint)
+            && (request.client != "agy" || entry.agy_protocol.as_deref() == Some(request.agy_protocol.as_deref().unwrap_or("openai")))
     });
     if original && !matches_original {
         return Err("无法确认原 Key 或网关仍可用，可从当前项目的历史创建分支。".into());
     }
     let needs_fork = source.is_some() && (force_fork || !matches_original);
+    if request.client == "agy" {
+        let (shell, command, info) = agy::prepare(&config_root, &workspace, &request, &profile, &key,
+                                                 source.as_ref(), needs_fork)?;
+        // Do not run user PowerShell profiles or leave an interactive shell with the gateway key.
+        return launch_terminal(shell, command, false, false, info, None, app, &state);
+    }
     let branch = source.as_ref().filter(|_| needs_fork).map(|entry| {
         history::stage_branch(entry, &config_root, &profile.id, &profile.name, &request.model, &profile.gateway, &fingerprint)
     }).transpose()?;
@@ -972,7 +1010,10 @@ fn start_terminal(
         history_ref: source.as_ref().filter(|_| !needs_fork).map(|entry| entry.history_ref.clone()),
     };
     let restoring = request.session_mode != "new";
-    launch_terminal(shell, command_text, source.is_none(), !restoring, info, app, &state)
+    let watch = (info.client == "codex").then(|| live_session::Watch::new(
+        selected_home, workspace, source.as_ref().map(|entry| entry.id.as_str()), needs_fork,
+    ));
+    launch_terminal(shell, command_text, source.is_none(), !restoring, info, watch, app, &state)
 }
 
 #[tauri::command]
@@ -994,7 +1035,7 @@ fn launch_system_terminal(
 ) -> Result<TerminalInfo, String> {
     let closing = state.closing_for_update.lock().map_err(|_| "终端状态不可用。")?;
     if *closing { return Err("正在安装更新。".into()); }
-    if !matches!(client.as_str(), "claude" | "codex") {
+    if !matches!(client.as_str(), "claude" | "codex" | "agy") {
         return Err("暂不支持所选客户端".into());
     }
     let workspace = PathBuf::from(workspace.trim());
@@ -1004,7 +1045,7 @@ fn launch_system_terminal(
     let mut command = format!("& {}", quote_powershell(&client));
     if let Some((history_id, _)) = history {
         Uuid::parse_str(history_id).map_err(|_| "历史会话标识无效")?;
-        let flag = if client == "codex" { "resume" } else { "--resume" };
+        let flag = match client.as_str() { "codex" => "resume", "agy" => "--conversation", _ => "--resume" };
         command.push_str(&format!(" {flag} {}", quote_powershell(history_id)));
     }
     let mut shell = CommandBuilder::new("powershell.exe");
@@ -1022,7 +1063,12 @@ fn launch_system_terminal(
         scope: "system".into(),
         history_ref: history.map(|(_, reference)| reference.to_owned()),
     };
-    launch_terminal(shell, command, true, history.is_none(), info, app, &state)
+    let watch = if info.client == "codex" {
+        live_session::system_home().map(|home| live_session::Watch::new(
+            home, workspace, history.map(|(id, _)| id), false,
+        ))
+    } else { None };
+    launch_terminal(shell, command, true, history.is_none(), info, watch, app, &state)
 }
 
 fn launch_terminal(
@@ -1031,6 +1077,7 @@ fn launch_terminal(
     load_profiles: bool,
     keep_shell: bool,
     info: TerminalInfo,
+    watch: Option<live_session::Watch>,
     app: tauri::AppHandle,
     state: &AppState,
 ) -> Result<TerminalInfo, String> {
@@ -1056,6 +1103,7 @@ fn launch_terminal(
     }
     terminals.insert(id.clone(), Arc::clone(&handle));
     drop(terminals);
+    if let Some(watch) = watch { watch.start(Arc::downgrade(&handle)); }
 
     let reader_id = id.clone();
     let reader_app = app.clone();
@@ -1149,6 +1197,7 @@ fn spawn_terminal(
     }
     drop(pair.slave);
     let handle = TerminalHandle {
+        conversation: live_session::View::default(),
         replay: Arc::new(Mutex::new(remote::Replay::opened())),
         writer: Mutex::new(Some(writer)),
         master: Mutex::new(Some(pair.master)),
@@ -1293,6 +1342,8 @@ pub fn run() {
             remote::set_remote_discovery_port,
             remote::sync_remote_permissions,
             remote::terminal_activity,
+            set_agy_protocol,
+            live_session::codex_transcript,
             list_history,
             list_all_history,
             set_history_archived,

@@ -12,8 +12,8 @@ pub fn args(client: &str, value: Option<&str>) -> Result<Vec<String>, String> {
     let Some(effort) = normalize(value)? else { return Ok(vec![]) };
     match client {
         "codex" => Ok(vec!["-c".into(), format!("model_reasoning_effort={}", serde_json::json!(effort))]),
-        "claude" => Ok(vec!["--effort".into(), effort.into()]),
-        _ => Err("此终端不是 Codex 或 Claude。".into()),
+        "claude" | "agy" => Ok(vec!["--effort".into(), effort.into()]),
+        _ => Err("此终端不支持调整思考强度。".into()),
     }
 }
 

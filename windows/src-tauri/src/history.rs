@@ -31,6 +31,10 @@ pub struct Conversation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_path: Option<String>,
     pub custom_title: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agy_protocol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agy_idle: Option<bool>,
     #[serde(skip)]
     pub home: PathBuf,
     #[serde(skip)]
@@ -278,7 +282,7 @@ fn read(client: &str, home: PathBuf, path: &Path, updated: SystemTime,
         updated_at: updated.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(), home,
         source: path.to_owned(),
         scope: scope.into(), archived: false,
-        project_id: None, project_path: None, custom_title: false,
+        project_id: None, project_path: None, custom_title: false, agy_protocol: None, agy_idle: None,
         key_fingerprint: text(&manifest["key_fingerprint"]).into(),
         configured_model: text(&manifest["model"]).into(),
     };
@@ -460,20 +464,24 @@ fn scan_matching(root: &Path, workspace: Option<&Path>) -> Vec<Conversation> {
         }
     }
     found.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.3.cmp(&b.3)));
-    found.into_iter().filter_map(|(updated, client, home, path, profile)| {
+    let mut rows: Vec<_> = found.into_iter().filter_map(|(updated, client, home, path, profile)| {
         let row = read(client, home, &path, updated, &profile.to_string_lossy(), "workbench")?;
         let matches = target.as_ref().map_or(true, |target| {
             fs::canonicalize(&row.workspace).is_ok_and(|path| canonical_paths_equal(&path, target))
         });
         matches.then_some(row)
-    }).take(1000).collect()
+    }).take(1000).collect();
+    crate::agy::scan_workbench(root, workspace, &mut rows);
+    rows.sort_unstable_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.source.cmp(&b.source)));
+    rows.truncate(1000);
+    rows
 }
 
 fn user_home() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
 }
 
-/// Scan system-level Claude/Codex homes only for the explicit import action.
+/// Scan system-level client homes only for the explicit import action.
 fn scan_global_matching(workspace: Option<&Path>) -> Vec<Conversation> {
     let Some(home) = user_home() else { return Vec::new() };
     let mut found = Vec::new();
@@ -493,6 +501,7 @@ fn scan_global_matching(workspace: Option<&Path>) -> Vec<Conversation> {
             }
         }
     }
+    crate::agy::scan_system(&home, workspace, &mut found);
     found.sort_unstable_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.source.cmp(&b.source)));
     found.into_iter().filter(|row| workspace.is_none_or(|target| same_workspace(Path::new(&row.workspace), target))).take(1000).collect()
 }
@@ -661,7 +670,7 @@ mod tests {
             title: "title".into(), preview: "preview".into(), workspace: "/work/project".into(),
             model: "model-a".into(), profile_id: "p-one".into(), profile_name: "One".into(),
             gateway: "https://gateway.test".into(), updated_at: 0, scope: "workbench".into(), archived: false,
-            project_id: None, project_path: None, custom_title: false,
+            project_id: None, project_path: None, custom_title: false, agy_protocol: None, agy_idle: None,
             home: PathBuf::from("original/branch-home"), source: PathBuf::new(), key_fingerprint: "key-one".into(),
             configured_model: "model-a".into(),
         };

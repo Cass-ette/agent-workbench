@@ -168,6 +168,77 @@ describe("工作会话配置", () => {
     expect((screen.getByRole("slider", { name: /启动默认思考强度/ }) as HTMLInputElement).value).toBe("3");
   });
 
+  it("Antigravity 使用图标入口并保存所选调用协议", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const normalInvoke = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (command: string, args: any) => {
+      if (command === "start_terminal") return { id: "agy-session", title: "Antigravity", workspace: "C:\\test-project" };
+      return normalInvoke(command, args);
+    });
+    await openApp();
+    fireEvent.click(screen.getByRole("button", { name: "Antigravity" }));
+    fireEvent.click(screen.getByText(/更多启动设置/));
+    fireEvent.change(screen.getByLabelText("调用协议"), { target: { value: "genai" } });
+    fireEvent.click(screen.getByRole("button", { name: "新建会话" }));
+    await screen.findByRole("tab");
+    expect(invoke.mock.calls.find(([command]) => command === "start_terminal")?.[1].request)
+      .toMatchObject({ client: "agy", agy_protocol: "genai", model: models[0] });
+    expect(screen.getByRole("tab", { selected: true }).textContent).toContain("Antigravity");
+  });
+
+  it("Codex 可以在同一标签切换为只读对话，隐藏终端不接收输入", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const normalInvoke = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (command: string, args: any) => {
+      if (command === "start_terminal") return { id: "codex-session", title: "Codex", workspace: "C:\\test-project" };
+      if (command === "codex_transcript") return {
+        id: "codex-session",
+        messages: [{ id: "m1", role: "assistant", text: "只读回复" }],
+      };
+      return normalInvoke(command, args);
+    });
+    await openApp();
+    fireEvent.click(screen.getByRole("button", { name: "Codex" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建会话" }));
+    await screen.findByRole("tab");
+    fireEvent.click(screen.getByRole("button", { name: "对话", exact: true }));
+    expect(await screen.findByText("只读回复")).toBeTruthy();
+    expect(screen.getByText("只读")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "终端", exact: true }));
+    expect(screen.queryByText("只读回复")).toBeNull();
+  });
+
+  it("运行列表把未读回复和明确的客户端状态列为待处理", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const normalInvoke = invoke.getMockImplementation()!;
+    let next = 0;
+    invoke.mockImplementation(async (command: string, args: any) => {
+      if (command === "start_terminal") return {
+        id: "codex-" + ++next, title: "Codex", workspace: "C:\\test-project",
+      };
+      if (command === "terminal_activity") return [
+        { id: "codex-1", running: true, phase: "completed", reply_id: "reply-1" },
+        { id: "codex-2", running: true, phase: "working" },
+      ];
+      return normalInvoke(command, args);
+    });
+    await openApp();
+    fireEvent.click(screen.getByRole("button", { name: "Codex" }));
+    const create = screen.getByRole("button", { name: "新建会话" });
+    fireEvent.click(create);
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(1));
+    fireEvent.click(create);
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(2));
+    await waitFor(() => expect(screen.getAllByText("新回复").length).toBeGreaterThan(0));
+    fireEvent.click(screen.getByRole("button", { name: "运行列表" }));
+    const list = within(screen.getByRole("dialog", { name: "运行列表" }));
+    expect(list.getByText("本轮结束")).toBeTruthy();
+    expect(list.getByText("处理中")).toBeTruthy();
+    fireEvent.click(list.getByLabelText(/需我处理/));
+    expect(list.getByRole("button", { name: /test-project.*Codex.*新回复/ })).toBeTruthy();
+    expect(list.queryByText("codex-2")).toBeNull();
+  });
+
   it("首次设置可以取消，局部启动仍需明确选择权限", async () => {
     window.localStorage.removeItem(permissionStorageKey);
     await openApp();
@@ -177,7 +248,7 @@ describe("工作会话配置", () => {
     expect(await screen.findByRole("dialog", { name: "Agent 权限设置" })).toBeTruthy();
     expect(invoke.mock.calls.some(([command]) => command === "start_terminal")).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "保存权限设置" }));
-    expect(JSON.parse(window.localStorage.getItem(permissionStorageKey)!)).toEqual({ codex: "standard", claude: "standard" });
+    expect(JSON.parse(window.localStorage.getItem(permissionStorageKey)!)).toEqual({ codex: "standard", claude: "standard", agy: "standard" });
   });
 
   it("提高两客户端权限需要确认，取消不会保存", async () => {
@@ -199,7 +270,7 @@ describe("工作会话配置", () => {
     fireEvent.click(screen.getByRole("button", { name: "权限设置" }));
     fireEvent.click(screen.getByLabelText("跳过命令审批并关闭沙箱限制"));
     fireEvent.click(screen.getByRole("button", { name: "保存权限设置" }));
-    expect(JSON.parse(window.localStorage.getItem(permissionStorageKey)!)).toEqual({ codex: "dangerous", claude: "dangerous" });
+    expect(JSON.parse(window.localStorage.getItem(permissionStorageKey)!)).toEqual({ codex: "dangerous", claude: "dangerous", agy: "dangerous" });
   });
   it("切回较早的对话时已注册的拖放回调立即使用新选中的终端", async () => {
     vi.stubGlobal("__TAURI_INTERNALS__", {});

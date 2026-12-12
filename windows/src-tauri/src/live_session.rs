@@ -1,0 +1,449 @@
+//! A read-only projection of a single live Codex terminal. Paths and process
+//! identities stay in the backend; callers only select an existing tab.
+#![cfg_attr(not(windows), allow(dead_code))]
+use crate::{AppState, TerminalHandle, history, transcript};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Mutex, Weak},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Serialize)]
+pub(crate) struct Conversation {
+    id: String,
+    #[serde(flatten)]
+    snapshot: transcript::Snapshot,
+}
+
+#[derive(Default)]
+pub(crate) struct View(Mutex<Option<(Conversation, Option<String>)>>);
+
+impl View {
+    pub fn annotate(&self, row: &mut Value) {
+        if row["running"] != true {
+            return;
+        }
+        let Ok(guard) = self.0.lock() else { return };
+        let Some((conversation, reply)) = guard.as_ref() else {
+            return;
+        };
+        row["phase"] = json!(conversation.snapshot.phase);
+        if let Some(id) = reply {
+            row["reply_id"] = json!(id);
+        }
+        if let Some(time) = conversation.snapshot.last_activity {
+            row["last_activity"] =
+                json!(time.max(row["last_activity"].as_f64().unwrap_or_default()));
+        }
+    }
+
+    fn publish(&self, conversation: Option<Conversation>, opened: SystemTime) {
+        let opened = opened
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        let next = conversation.map(|c| {
+            let reply = c
+                .snapshot
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "assistant" && m.timestamp.is_some_and(|time| time >= opened))
+                .map(|m| m.id.clone());
+            (c, reply)
+        });
+        if let Ok(mut view) = self.0.lock() {
+            *view = next;
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) fn codex_transcript(
+    session_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Option<Conversation> {
+    let handle = state.terminals.lock().ok()?.get(&session_id)?.clone();
+    let view = handle.conversation.0.lock().ok()?;
+    view.as_ref().map(|(conversation, _)| conversation.clone())
+}
+
+pub(crate) fn system_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".codex")))
+}
+
+pub(crate) struct Watch {
+    home: PathBuf,
+    workspace: PathBuf,
+    source: Option<String>,
+    fork: bool,
+    opened: SystemTime,
+}
+
+fn plain(path: &Path) -> Option<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return None;
+        } // Includes directory junctions.
+    }
+    (!meta.is_symlink()).then_some(meta)
+}
+
+impl Watch {
+    pub fn new(home: PathBuf, workspace: PathBuf, source: Option<&str>, fork: bool) -> Self {
+        Self {
+            home,
+            workspace,
+            source: source.map(str::to_owned),
+            fork,
+            opened: SystemTime::now(),
+        }
+    }
+
+    pub fn start(self, terminal: Weak<TerminalHandle>) {
+        #[cfg(windows)]
+        {
+            // Never hold the job or terminal registry lock during filesystem I/O.
+            let _ = std::thread::Builder::new()
+                .name("codex-view".into())
+                .spawn(move || {
+                    let mut reader = transcript::Reader::default();
+                    while let Some(handle) = terminal.upgrade() {
+                        let identity = || handle.job.try_lock().ok()?.codex_identity();
+                        let value = identity().and_then(|process| {
+                            let result = self.read(&mut reader, |path| opened_by(path, process))?;
+                            (identity() == Some(process)).then_some(result)
+                        });
+                        if value.is_none() {
+                            reader = transcript::Reader::default();
+                        }
+                        handle.conversation.publish(value, self.opened);
+                        drop(handle);
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
+                });
+        }
+        #[cfg(not(windows))]
+        let _ = terminal;
+    }
+
+    fn candidates(
+        &self,
+        root: &Path,
+        depth: usize,
+        candidates: &mut Vec<(PathBuf, String)>,
+    ) -> Option<()> {
+        let entries = fs::read_dir(root).ok()?;
+        for entry in entries {
+            let path = entry.ok()?.path();
+            let Some(meta) = plain(&path) else { continue };
+            if meta.is_dir() && depth > 0 {
+                self.candidates(&path, depth - 1, candidates)?;
+                continue;
+            }
+            if !meta.is_file() || path.extension().is_none_or(|ext| ext != "jsonl") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !stem.starts_with("rollout-") {
+                continue;
+            }
+            let Some(id) = stem.get(stem.len().saturating_sub(36)..) else {
+                continue;
+            };
+            if !uuid::Uuid::parse_str(id).is_ok_and(|value| value.to_string() == id) {
+                continue;
+            }
+            if let Some(source) = &self.source {
+                if (source == id) == self.fork {
+                    continue;
+                }
+            }
+            // Creation time only bounds the search for new sessions. It never
+            // associates a tab with a file; that always requires the OS owner.
+            if self.new_only()
+                && meta.created().is_ok_and(|created| {
+                    self.opened
+                        .duration_since(created)
+                        .is_ok_and(|age| age > Duration::from_secs(2))
+                })
+            {
+                continue;
+            }
+            if history::branch_usage_context(&self.home, &path).0 {
+                continue;
+            }
+            if candidates.len() == 32 {
+                return None;
+            }
+            candidates.push((path.clone(), id.to_owned()));
+        }
+        Some(())
+    }
+
+    fn new_only(&self) -> bool {
+        self.fork || self.source.is_none()
+    }
+
+    fn read(
+        &self,
+        reader: &mut transcript::Reader,
+        mut owns: impl FnMut(&Path) -> Option<bool>,
+    ) -> Option<Conversation> {
+        let root = self.home.join("sessions");
+        if !plain(&self.home)?.is_dir() || !plain(&root)?.is_dir() {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        self.candidates(&root, 3, &mut candidates)?;
+        let mut owned = None;
+        for (path, id) in candidates {
+            if !owns(&path)? {
+                continue;
+            }
+            if owned.is_some() {
+                return None;
+            }
+            owned = Some((path, id));
+        }
+        let (path, id) = owned?;
+        let (header_id, cwd) = transcript::metadata(&path)?;
+        if header_id != id || !history::same_workspace(&cwd, &self.workspace) {
+            return None;
+        }
+        let snapshot = reader.read(&path, &id).ok()?;
+        Some(Conversation { id, snapshot })
+    }
+}
+
+/// Restart Manager reports the open file's users with both PID and process
+/// creation time. Only query the specific local rollout, never restart a process.
+#[cfg(windows)]
+fn opened_by(path: &Path, identity: (u32, u32, u32)) -> Option<bool> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::System::RestartManager::{
+        CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources,
+        RmStartSession,
+    };
+    struct Registration(u32);
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            unsafe {
+                RmEndSession(self.0);
+            }
+        }
+    }
+    let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+    let mut handle = 0;
+    if unsafe { RmStartSession(&mut handle, 0, key.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let registration = Registration(handle);
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let files = [wide.as_ptr()];
+    if unsafe {
+        RmRegisterResources(
+            registration.0,
+            1,
+            files.as_ptr(),
+            0,
+            ptr::null(),
+            0,
+            ptr::null(),
+        )
+    } != 0
+    {
+        return None;
+    }
+    let mut rows = vec![RM_PROCESS_INFO::default(); 16];
+    let (mut needed, mut count, mut reasons) = (0, rows.len() as u32, 0);
+    if unsafe {
+        RmGetList(
+            registration.0,
+            &mut needed,
+            &mut count,
+            rows.as_mut_ptr(),
+            &mut reasons,
+        )
+    } != 0
+    {
+        return None;
+    }
+    Some(rows.get(..count as usize)?.iter().any(|row| {
+        let t = row.Process.ProcessStartTime;
+        (row.Process.dwProcessId, t.dwHighDateTime, t.dwLowDateTime) == identity
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use uuid::Uuid;
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+            fs::create_dir_all(root.join("sessions/2026/12/12")).unwrap();
+            Self(root)
+        }
+        fn watch(&self, source: Option<&str>, fork: bool) -> Watch {
+            Watch::new(self.0.clone(), self.0.clone(), source, fork)
+        }
+        fn rollout(&self, text: &str) -> (PathBuf, String) {
+            let id = Uuid::new_v4().to_string();
+            let path = self
+                .0
+                .join("sessions/2026/12/12")
+                .join(format!("rollout-test-{id}.jsonl"));
+            let mut file = fs::File::create(&path).unwrap();
+            writeln!(
+                file,
+                "{}",
+                json!({"type":"session_meta","payload":{"id":id,"cwd":self.0}})
+            )
+            .unwrap();
+            writeln!(
+                file,
+                "{}",
+                json!({"type":"event_msg","timestamp":"2025-01-01T00:00:00Z",
+                "payload":{"type":"agent_message","message":text}})
+            )
+            .unwrap();
+            (path, id)
+        }
+    }
+
+    #[test]
+    fn same_directory_never_selects_by_age_or_name() {
+        let fixture = Fixture::new();
+        let watch = fixture.watch(None, false);
+        let (a, _) = fixture.rollout("first");
+        let (b, _) = fixture.rollout("second");
+        let mut reader = transcript::Reader::default();
+        let first = watch.read(&mut reader, |path| Some(path == a)).unwrap();
+        let second = watch.read(&mut reader, |path| Some(path == b)).unwrap();
+        assert_eq!(first.snapshot.messages[0].text, "first");
+        assert_eq!(second.snapshot.messages[0].text, "second");
+        assert!(watch.read(&mut reader, |_| Some(true)).is_none());
+        assert!(watch.read(&mut reader, |_| Some(false)).is_none());
+        assert!(watch.read(&mut reader, |_| None).is_none());
+        let other = Fixture::new();
+        let wrong_cwd = Watch::new(fixture.0.clone(), other.0.clone(), None, false);
+        assert!(wrong_cwd.read(&mut reader, |p| Some(p == a)).is_none());
+    }
+
+    #[test]
+    fn resume_and_fork_do_not_share_source_or_unread() {
+        let fixture = Fixture::new();
+        let (original, id) = fixture.rollout("old reply");
+        let resume = fixture.watch(Some(&id), false);
+        let branch = fixture.watch(Some(&id), true);
+        let (copy, copy_id) = fixture.rollout("other");
+        let mut reader = transcript::Reader::default();
+        assert!(resume.read(&mut reader, |p| Some(p == copy)).is_none());
+        assert!(branch.read(&mut reader, |p| Some(p == original)).is_none());
+        assert_eq!(
+            branch.read(&mut reader, |p| Some(p == copy)).unwrap().id,
+            copy_id
+        );
+        let view = View::default();
+        let mut row = json!({"running":true});
+        view.publish(
+            resume.read(&mut reader, |p| Some(p == original)),
+            resume.opened,
+        );
+        view.annotate(&mut row);
+        assert!(row.get("reply_id").is_none());
+        let mut file = fs::OpenOptions::new().append(true).open(&original).unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"event_msg","timestamp":"2099-01-01T00:00:00Z",
+            "payload":{"type":"agent_message","message":"new reply"}})
+        )
+        .unwrap();
+        view.publish(
+            resume.read(&mut reader, |p| Some(p == original)),
+            resume.opened,
+        );
+        view.annotate(&mut row);
+        assert!(row["reply_id"].is_string());
+        assert!(!row.to_string().contains("new reply"));
+        assert!(!row.to_string().contains("rollout-"));
+        fs::copy(&copy, &original).unwrap();
+        assert!(resume.read(&mut reader, |p| Some(p == original)).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hold_fixture() {
+        let Some(file) = std::env::var_os("AW_TEST_FIXTURE_ROLLOUT") else {
+            return;
+        };
+        let _writer = fs::OpenOptions::new().append(true).open(file).unwrap();
+        std::thread::sleep(Duration::from_secs(45));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_conpty_jobs_bind_only_their_own_rollout() {
+        let fixture = Fixture::new();
+        let executable = fixture.0.join("codex.exe");
+        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        let watch = fixture.watch(None, false);
+        let (first, a) = fixture.rollout("甲");
+        let (second, b) = fixture.rollout("乙");
+        let spawn = |file: &Path| {
+            let mut shell = portable_pty::CommandBuilder::new("powershell.exe");
+            shell.cwd(&fixture.0);
+            shell.env("AW_TEST_FIXTURE_ROLLOUT", file);
+            crate::spawn_terminal(
+                shell,
+                "& '.\\codex.exe' --exact live_session::tests::hold_fixture",
+                false,
+                false,
+            )
+            .unwrap()
+        };
+        let mut one = spawn(&first);
+        let mut two = spawn(&second);
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        let mut ids = Vec::new();
+        for handle in [&one.0, &two.0] {
+            let mut reader = transcript::Reader::default();
+            while std::time::Instant::now() < deadline {
+                let identity = handle.job.lock().unwrap().codex_identity();
+                if let Some(owner) = identity {
+                    if let Some(result) = watch.read(&mut reader, |p| opened_by(p, owner)) {
+                        ids.push(result.id);
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        for terminal in [&mut one, &mut two] {
+            terminal.0.stop().unwrap();
+            let _ = terminal.2.wait();
+        }
+        assert_eq!(ids, vec![a, b]);
+    }
+}

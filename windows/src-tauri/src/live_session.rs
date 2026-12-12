@@ -483,9 +483,8 @@ mod tests {
             let _ = terminal.1.wait();
             let _ = terminal.3.join();
         }
-        let output = |terminal: &_| {
-            String::from_utf8_lossy(&terminal.2.lock().unwrap()).to_string()
-        };
+        let one_output = String::from_utf8_lossy(&one.2.lock().unwrap()).to_string();
+        let two_output = String::from_utf8_lossy(&two.2.lock().unwrap()).to_string();
         assert_eq!(
             ids,
             vec![(a.clone(), a), (b.clone(), b)],
@@ -498,8 +497,8 @@ mod tests {
             two_identity,
             one_restart_manager,
             two_restart_manager,
-            output(&one),
-            output(&two),
+            one_output,
+            two_output,
             one.1.try_wait().unwrap().map(|status| status.exit_code()),
             two.1.try_wait().unwrap().map(|status| status.exit_code()),
         );

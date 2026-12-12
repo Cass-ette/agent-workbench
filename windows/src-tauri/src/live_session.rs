@@ -411,7 +411,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_conpty_jobs_bind_only_their_own_rollout() {
+    fn windows_jobs_bind_only_their_own_rollout() {
         let fixture = Fixture::new();
         let executable = fixture.0.join("codex.exe");
         fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
@@ -423,32 +423,17 @@ mod tests {
         let first_ready = fixture.0.join("first.ready");
         let second_ready = fixture.0.join("second.ready");
         let spawn = |file: &Path, started: &Path, ready: &Path| {
-            let mut shell = portable_pty::CommandBuilder::new("powershell.exe");
-            shell.cwd(&fixture.0);
-            shell.env("AW_TEST_FIXTURE_ROLLOUT", file);
-            shell.env("AW_TEST_FIXTURE_STARTED", started);
-            shell.env("AW_TEST_FIXTURE_READY", ready);
-            let (handle, mut reader, child) = crate::spawn_terminal(
-                shell,
-                "& '.\\codex.exe' hold_fixture --nocapture",
-                false,
-                false,
-            )
-            .unwrap();
-            let output = std::sync::Arc::new(Mutex::new(Vec::new()));
-            let captured = std::sync::Arc::clone(&output);
-            let capture = std::thread::spawn(move || {
-                let mut buffer = [0u8; 2048];
-                while let Ok(count) = std::io::Read::read(&mut reader, &mut buffer) {
-                    if count == 0 {
-                        break;
-                    }
-                    if let Ok(mut output) = captured.lock() {
-                        output.extend_from_slice(&buffer[..count]);
-                    }
-                }
-            });
-            (handle, child, output, capture)
+            let mut job = crate::terminal_job::TerminalJob::new().unwrap();
+            let mut child = std::process::Command::new(&executable)
+                .args(["hold_fixture", "--nocapture"])
+                .current_dir(&fixture.0)
+                .env("AW_TEST_FIXTURE_ROLLOUT", file)
+                .env("AW_TEST_FIXTURE_STARTED", started)
+                .env("AW_TEST_FIXTURE_READY", ready)
+                .spawn()
+                .unwrap();
+            job.attach(&child).unwrap();
+            (job, child)
         };
         let mut one = spawn(&first, &first_started, &first_ready);
         let mut two = spawn(&second, &second_started, &second_ready);
@@ -459,8 +444,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
 
-        let one_identity = one.0.job.lock().unwrap().codex_identity();
-        let two_identity = two.0.job.lock().unwrap().codex_identity();
+        let one_identity = one.0.codex_identity();
+        let two_identity = two.0.codex_identity();
         let one_restart_manager = one_identity.map(|owner| opened_by(&first, owner));
         let two_restart_manager = two_identity.map(|owner| opened_by(&second, owner));
         let mut ids = Vec::new();
@@ -468,7 +453,7 @@ mod tests {
             let mut reader = transcript::Reader::default();
             let deadline = std::time::Instant::now() + Duration::from_secs(12);
             while std::time::Instant::now() < deadline {
-                let identity = handle.job.lock().unwrap().codex_identity();
+                let identity = handle.codex_identity();
                 if let Some(owner) = identity {
                     if let Some(result) = watch.read(&mut reader, |p| opened_by(p, owner)) {
                         ids.push((result.id, expected.clone()));
@@ -478,20 +463,14 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
-        one.0.stop().unwrap();
+        one.0.terminate_and_wait().unwrap();
         let _ = one.1.wait();
-        two.0.stop().unwrap();
+        two.0.terminate_and_wait().unwrap();
         let _ = two.1.wait();
-        one.0.close_pty();
-        two.0.close_pty();
-        let _ = one.3.join();
-        let _ = two.3.join();
-        let one_output = String::from_utf8_lossy(&one.2.lock().unwrap()).to_string();
-        let two_output = String::from_utf8_lossy(&two.2.lock().unwrap()).to_string();
         assert_eq!(
             ids,
             vec![(a.clone(), a), (b.clone(), b)],
-            "started={:?}/{:?}; ready={:?}/{:?}; job identities={:?}/{:?}; Restart Manager={:?}/{:?}; output={:?}/{:?}; exit={:?}/{:?}",
+            "started={:?}/{:?}; ready={:?}/{:?}; job identities={:?}/{:?}; Restart Manager={:?}/{:?}; exit={:?}/{:?}",
             fs::read_to_string(first_started),
             fs::read_to_string(second_started),
             fs::read_to_string(first_ready),
@@ -500,10 +479,8 @@ mod tests {
             two_identity,
             one_restart_manager,
             two_restart_manager,
-            one_output,
-            two_output,
-            one.1.try_wait().unwrap().map(|status| status.exit_code()),
-            two.1.try_wait().unwrap().map(|status| status.exit_code()),
+            one.1.try_wait().unwrap().map(|status| status.code()),
+            two.1.try_wait().unwrap().map(|status| status.code()),
         );
     }
 }

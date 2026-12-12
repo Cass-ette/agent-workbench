@@ -482,6 +482,8 @@ mod tests {
         let _ = one.1.wait();
         two.0.stop().unwrap();
         let _ = two.1.wait();
+        one.0.close_pty();
+        two.0.close_pty();
         let _ = one.3.join();
         let _ = two.3.join();
         let one_output = String::from_utf8_lossy(&one.2.lock().unwrap()).to_string();

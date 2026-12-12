@@ -478,11 +478,12 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
-        for terminal in [&mut one, &mut two] {
-            terminal.0.stop().unwrap();
-            let _ = terminal.1.wait();
-            let _ = terminal.3.join();
-        }
+        one.0.stop().unwrap();
+        let _ = one.1.wait();
+        two.0.stop().unwrap();
+        let _ = two.1.wait();
+        let _ = one.3.join();
+        let _ = two.3.join();
         let one_output = String::from_utf8_lossy(&one.2.lock().unwrap()).to_string();
         let two_output = String::from_utf8_lossy(&two.2.lock().unwrap()).to_string();
         assert_eq!(

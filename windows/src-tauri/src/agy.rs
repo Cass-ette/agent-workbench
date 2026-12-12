@@ -132,13 +132,24 @@ fn installed_cli() -> Result<PathBuf, String> {
     if let Some(user) = env::var_os("USERPROFILE") {
         dirs.push(PathBuf::from(user).join(".local/bin"));
     }
-    dirs.into_iter()
-        .filter(|p| p.is_absolute())
-        .map(|dir| dir.join("agy.exe"))
-        .find(|p| p.is_file())
-        .ok_or_else(|| {
-            "找不到 agy.exe，请先安装 Antigravity CLI 并将其添加到 PATH，然后重启工作台。".into()
-        })
+    find_cli(dirs)
+}
+
+fn find_cli(dirs: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf, String> {
+    let dirs: Vec<_> = dirs.into_iter().filter(|p| p.is_absolute()).collect();
+    for name in ["agy.exe", "agy.cmd", "agy.ps1"] {
+        if let Some(path) = dirs
+            .iter()
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+        {
+            return Ok(path);
+        }
+    }
+    Err(
+        "找不到 agy.exe 或 agy.cmd，请先安装 Antigravity CLI 并将其添加到 PATH，然后重启工作台。"
+            .into(),
+    )
 }
 
 pub(super) fn prepare(
@@ -631,6 +642,27 @@ mod tests {
             "https://gateway.test/prefix"
         );
         assert!(gateway_base("https://gateway.test", "other").is_err());
+    }
+
+    #[test]
+    fn cli_resolution_supports_windows_npm_command_shims() {
+        let f = Fixture::new();
+        let first = f.0.join("first");
+        let second = f.0.join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(first.join("agy.cmd"), b"shim").unwrap();
+        fs::write(second.join("agy.exe"), b"executable").unwrap();
+        assert_eq!(
+            find_cli([first.clone(), second.clone()]).unwrap(),
+            second.join("agy.exe")
+        );
+        fs::remove_file(second.join("agy.exe")).unwrap();
+        assert_eq!(
+            find_cli([first.clone(), second]).unwrap(),
+            first.join("agy.cmd")
+        );
+        assert!(find_cli([PathBuf::from("relative")]).is_err());
     }
 
     #[test]

@@ -399,7 +399,10 @@ mod tests {
             return;
         };
         let _writer = fs::OpenOptions::new().append(true).open(file).unwrap();
-        std::thread::sleep(Duration::from_secs(45));
+        if let Some(ready) = std::env::var_os("AW_TEST_FIXTURE_READY") {
+            fs::write(ready, std::process::id().to_string()).unwrap();
+        }
+        std::thread::sleep(Duration::from_secs(90));
     }
 
     #[cfg(windows)]
@@ -411,10 +414,16 @@ mod tests {
         let watch = fixture.watch(None, false);
         let (first, a) = fixture.rollout("甲");
         let (second, b) = fixture.rollout("乙");
+        let first_ready = fixture.0.join("first.ready");
+        let second_ready = fixture.0.join("second.ready");
         let spawn = |file: &Path| {
             let mut shell = portable_pty::CommandBuilder::new("powershell.exe");
             shell.cwd(&fixture.0);
             shell.env("AW_TEST_FIXTURE_ROLLOUT", file);
+            shell.env(
+                "AW_TEST_FIXTURE_READY",
+                if file == first { &first_ready } else { &second_ready },
+            );
             crate::spawn_terminal(
                 shell,
                 "& '.\\codex.exe' --exact live_session::tests::hold_fixture",
@@ -425,15 +434,26 @@ mod tests {
         };
         let mut one = spawn(&first);
         let mut two = spawn(&second);
-        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < ready_deadline
+            && !(first_ready.exists() && second_ready.exists())
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let one_identity = one.0.job.lock().unwrap().codex_identity();
+        let two_identity = two.0.job.lock().unwrap().codex_identity();
+        let one_restart_manager = one_identity.map(|owner| opened_by(&first, owner));
+        let two_restart_manager = two_identity.map(|owner| opened_by(&second, owner));
         let mut ids = Vec::new();
-        for handle in [&one.0, &two.0] {
+        for (handle, expected) in [(&one.0, &a), (&two.0, &b)] {
             let mut reader = transcript::Reader::default();
+            let deadline = std::time::Instant::now() + Duration::from_secs(12);
             while std::time::Instant::now() < deadline {
                 let identity = handle.job.lock().unwrap().codex_identity();
                 if let Some(owner) = identity {
                     if let Some(result) = watch.read(&mut reader, |p| opened_by(p, owner)) {
-                        ids.push(result.id);
+                        ids.push((result.id, expected.clone()));
                         break;
                     }
                 }
@@ -444,6 +464,16 @@ mod tests {
             terminal.0.stop().unwrap();
             let _ = terminal.2.wait();
         }
-        assert_eq!(ids, vec![a, b]);
+        assert_eq!(
+            ids,
+            vec![(a.clone(), a), (b.clone(), b)],
+            "ready={:?}/{:?}; job identities={:?}/{:?}; Restart Manager={:?}/{:?}",
+            fs::read_to_string(first_ready),
+            fs::read_to_string(second_ready),
+            one_identity,
+            two_identity,
+            one_restart_manager,
+            two_restart_manager,
+        );
     }
 }

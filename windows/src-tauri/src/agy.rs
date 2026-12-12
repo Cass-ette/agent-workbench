@@ -137,13 +137,12 @@ fn installed_cli() -> Result<PathBuf, String> {
 
 fn find_cli(dirs: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf, String> {
     let dirs: Vec<_> = dirs.into_iter().filter(|p| p.is_absolute()).collect();
-    for name in ["agy.exe", "agy.cmd", "agy.ps1"] {
-        if let Some(path) = dirs
-            .iter()
-            .map(|dir| dir.join(name))
-            .find(|path| path.is_file())
-        {
-            return Ok(path);
+    for dir in &dirs {
+        for name in ["agy.exe", "agy.cmd", "agy.ps1"] {
+            let path = dir.join(name);
+            if path.is_file() {
+                return Ok(path);
+            }
         }
     }
     Err(
@@ -655,12 +654,12 @@ mod tests {
         fs::write(second.join("agy.exe"), b"executable").unwrap();
         assert_eq!(
             find_cli([first.clone(), second.clone()]).unwrap(),
-            second.join("agy.exe")
+            first.join("agy.cmd")
         );
-        fs::remove_file(second.join("agy.exe")).unwrap();
+        fs::write(first.join("agy.exe"), b"local executable").unwrap();
         assert_eq!(
             find_cli([first.clone(), second]).unwrap(),
-            first.join("agy.cmd")
+            first.join("agy.exe")
         );
         assert!(find_cli([PathBuf::from("relative")]).is_err());
     }

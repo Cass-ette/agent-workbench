@@ -398,7 +398,11 @@ mod tests {
         let Some(file) = std::env::var_os("AW_TEST_FIXTURE_ROLLOUT") else {
             return;
         };
+        if let Some(started) = std::env::var_os("AW_TEST_FIXTURE_STARTED") {
+            fs::write(started, std::process::id().to_string()).unwrap();
+        }
         let _writer = fs::OpenOptions::new().append(true).open(file).unwrap();
+        eprintln!("fixture rollout is open");
         if let Some(ready) = std::env::var_os("AW_TEST_FIXTURE_READY") {
             fs::write(ready, std::process::id().to_string()).unwrap();
         }
@@ -414,26 +418,40 @@ mod tests {
         let watch = fixture.watch(None, false);
         let (first, a) = fixture.rollout("甲");
         let (second, b) = fixture.rollout("乙");
+        let first_started = fixture.0.join("first.started");
+        let second_started = fixture.0.join("second.started");
         let first_ready = fixture.0.join("first.ready");
         let second_ready = fixture.0.join("second.ready");
-        let spawn = |file: &Path| {
+        let spawn = |file: &Path, started: &Path, ready: &Path| {
             let mut shell = portable_pty::CommandBuilder::new("powershell.exe");
             shell.cwd(&fixture.0);
             shell.env("AW_TEST_FIXTURE_ROLLOUT", file);
-            shell.env(
-                "AW_TEST_FIXTURE_READY",
-                if file == first { &first_ready } else { &second_ready },
-            );
-            crate::spawn_terminal(
+            shell.env("AW_TEST_FIXTURE_STARTED", started);
+            shell.env("AW_TEST_FIXTURE_READY", ready);
+            let (handle, mut reader, child) = crate::spawn_terminal(
                 shell,
-                "& '.\\codex.exe' --exact live_session::tests::hold_fixture",
+                "& '.\\codex.exe' hold_fixture --nocapture",
                 false,
                 false,
             )
-            .unwrap()
+            .unwrap();
+            let output = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let captured = std::sync::Arc::clone(&output);
+            let capture = std::thread::spawn(move || {
+                let mut buffer = [0u8; 2048];
+                while let Ok(count) = std::io::Read::read(&mut reader, &mut buffer) {
+                    if count == 0 {
+                        break;
+                    }
+                    if let Ok(mut output) = captured.lock() {
+                        output.extend_from_slice(&buffer[..count]);
+                    }
+                }
+            });
+            (handle, child, output, capture)
         };
-        let mut one = spawn(&first);
-        let mut two = spawn(&second);
+        let mut one = spawn(&first, &first_started, &first_ready);
+        let mut two = spawn(&second, &second_started, &second_ready);
         let ready_deadline = std::time::Instant::now() + Duration::from_secs(20);
         while std::time::Instant::now() < ready_deadline
             && !(first_ready.exists() && second_ready.exists())
@@ -462,18 +480,28 @@ mod tests {
         }
         for terminal in [&mut one, &mut two] {
             terminal.0.stop().unwrap();
-            let _ = terminal.2.wait();
+            let _ = terminal.1.wait();
+            let _ = terminal.3.join();
         }
+        let output = |terminal: &_| {
+            String::from_utf8_lossy(&terminal.2.lock().unwrap()).to_string()
+        };
         assert_eq!(
             ids,
             vec![(a.clone(), a), (b.clone(), b)],
-            "ready={:?}/{:?}; job identities={:?}/{:?}; Restart Manager={:?}/{:?}",
+            "started={:?}/{:?}; ready={:?}/{:?}; job identities={:?}/{:?}; Restart Manager={:?}/{:?}; output={:?}/{:?}; exit={:?}/{:?}",
+            fs::read_to_string(first_started),
+            fs::read_to_string(second_started),
             fs::read_to_string(first_ready),
             fs::read_to_string(second_ready),
             one_identity,
             two_identity,
             one_restart_manager,
             two_restart_manager,
+            output(&one),
+            output(&two),
+            one.1.try_wait().unwrap().map(|status| status.exit_code()),
+            two.1.try_wait().unwrap().map(|status| status.exit_code()),
         );
     }
 }

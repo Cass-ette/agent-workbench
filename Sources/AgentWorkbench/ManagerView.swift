@@ -32,6 +32,9 @@ struct ManagerView: View {
             isTerminalFullScreen = false
             columnVisibility = .all
         }
+        .task(id: model.visibleTranscript) {
+            await model.followVisibleTranscript()
+        }
         .task {
             while !Task.isCancelled {
                 await model.refreshActivities()

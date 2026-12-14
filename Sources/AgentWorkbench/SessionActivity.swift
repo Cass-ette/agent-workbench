@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SwiftTerm
 
@@ -33,25 +34,81 @@ struct VerifiedTranscript: Equatable, Sendable {
     let snapshot: ConversationSnapshot
 }
 
+struct TranscriptWatch: Equatable, Sendable {
+    let instance: UUID
+    let pid: Int32
+    let target: TranscriptTarget
+}
+
 actor TranscriptMonitor {
-    private var readers: [String: CodexTranscriptReader] = [:]
+    private struct Entry {
+        let target: TranscriptTarget
+        var reader = CodexTranscriptReader()
+    }
+    private var readers: [String: Entry] = [:]
+
+    private func readOne(key: String, target: TranscriptTarget) -> VerifiedTranscript? {
+        var entry = readers.removeValue(forKey: key) ?? Entry(target: target)
+        if entry.target != target { entry = Entry(target: target) }
+        guard let snapshot = try? entry.reader.read(url: URL(fileURLWithPath: target.path), sessionID: target.id) else { return nil }
+        readers[key] = entry
+        return VerifiedTranscript(id: target.id, snapshot: snapshot)
+    }
 
     func read(_ targets: [String: TranscriptTarget]) -> [String: VerifiedTranscript] {
         var result: [String: VerifiedTranscript] = [:]
-        var next: [String: CodexTranscriptReader] = [:]
+        readers = readers.filter { targets[$0.key] == $0.value.target }
         for (key, target) in targets {
-            var reader = readers.removeValue(forKey: key) ?? CodexTranscriptReader()
-            guard let snapshot = try? reader.read(url: URL(fileURLWithPath: target.path), sessionID: target.id) else { continue }
-            result[key] = VerifiedTranscript(id: target.id, snapshot: snapshot)
-            next[key] = reader
+            result[key] = readOne(key: key, target: target)
         }
-        readers = next
         return result
+    }
+
+    /// Follow just the visible, verified rollout. Full process/ownership checks
+    /// run independently and revoke this reader when the target changes.
+    func follow(_ watch: TranscriptWatch,
+                deliver: @MainActor @Sendable (VerifiedTranscript?) -> Void) async {
+        let key = watch.instance.uuidString
+        guard readers[key]?.target == watch.target, !Task.isCancelled else { return }
+        let fd = open(watch.target.path, O_EVTONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return } // The normal activity scan is also the fallback.
+        var watchedFile = stat()
+        guard fstat(fd, &watchedFile) == 0, watchedFile.st_mode & S_IFMT == S_IFREG else {
+            close(fd)
+            return
+        }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename, .revoke],
+            queue: .global(qos: .userInitiated))
+        let (changes, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        source.setCancelHandler { close(fd) }
+        source.setEventHandler { continuation.yield(()) }
+        source.setRegistrationHandler { continuation.yield(()) } // Catch up after switching tabs.
+        source.activate()
+        defer { source.cancel() }
+        for await _ in changes {
+            guard !Task.isCancelled, readers[key]?.target == watch.target else { return }
+            // A vnode watch stays on the old file after a rename. Let the next
+            // ownership scan rebind even if the replacement has the same name.
+            var current = stat()
+            guard lstat(watch.target.path, &current) == 0, watchedFile.st_dev == current.st_dev,
+                  watchedFile.st_ino == current.st_ino else {
+                readers[key] = nil
+                await deliver(nil)
+                return
+            }
+            let value = readOne(key: key, target: watch.target)
+            await deliver(value)
+            guard value != nil else { return }
+            // Coalesce bursts from tool-heavy turns without polling while idle.
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+        }
     }
 }
 
 struct SessionActivity: Equatable {
     private(set) var transcript: VerifiedTranscript?
+    var watch: TranscriptWatch?
     private var chatPhase: ConversationPhase?
     private var completedInput = ""
     var remote = false

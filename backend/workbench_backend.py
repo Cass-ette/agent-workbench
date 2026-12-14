@@ -24,6 +24,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
 import agent_reasoning
+import codex_live
 
 
 USER_ROOT = Path.home()
@@ -856,6 +857,9 @@ def launch_official_codex(workspace_value, history_ref=None, session_id=None,
     if chat:
         import chat_runtime
         return chat_runtime.run(command, environment, str(workspace))
+    status = codex_live.launch(TEST_ROOT, command, environment, workspace)
+    if status is not None:
+        return status
     os.chdir(workspace)
     os.execve(command[0], command, environment)
 
@@ -945,7 +949,7 @@ def global_history_list(workspace=None, client=None, include_archived=False, agy
     print(json.dumps({"sessions": session_history.public_rows(rows), "warnings": list(dict.fromkeys(warnings))}, ensure_ascii=False))
 
 
-def terminal_history_files(pids, client):
+def terminal_history_files(pids, client, *, endpoints=None):
     """One process snapshot and one lsof for all PTYs, keyed by the launching PID."""
     if sys.platform != "darwin" or not pids or client not in ("codex", "claude", "agy"):
         return {}
@@ -954,14 +958,17 @@ def terminal_history_files(pids, client):
                                text=True, check=True, timeout=3).stdout
         children = {}
         programs = {}
+        parents = {}
         installed = (USER_ROOT / ".local/bin" / client).resolve()
         for line in table.splitlines():
             fields = line.split(None, 2)
             if len(fields) == 3:
                 child, parent = map(int, fields[:2])
                 children.setdefault(parent, []).append(child)
+                parents[child] = parent
                 programs[child] = Path(fields[2])
         owners = {}
+        paired = {}
         for pid in pids:
             if not isinstance(pid, int) or pid <= 1:
                 continue
@@ -973,6 +980,16 @@ def terminal_history_files(pids, client):
                 if matches:
                     if len(matches) == 1:
                         owners.setdefault(matches[0], set()).add(pid)
+                    elif client == "codex" and len(matches) == 2:
+                        # Only the per-terminal app-server and TUI may share a
+                        # launcher. An arbitrary sibling CLI remains ambiguous.
+                        launcher = parents[matches[0]]
+                        if launcher == parents[matches[1]] and launcher in visited:
+                            alias = codex_live.address(TEST_ROOT, launcher)
+                            if alias.is_socket():
+                                paired[pid] = alias.resolve()
+                                for child in matches:
+                                    owners.setdefault(child, set()).add(pid)
                     break
                 visited.update(layer)
                 layer = [child for parent in layer for child in children.get(parent, []) if child not in visited]
@@ -983,13 +1000,16 @@ def terminal_history_files(pids, client):
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
     result = {}
+    listeners = {}
+    writers = {}
     pid = None
     writable = False
     for field in files.split(b"\0"):
         field = field.lstrip(b"\n")
         if field.startswith(b"p"):
             writable = False
-            roots = owners.get(int(field[1:])) if field[1:].isdigit() else None
+            process = int(field[1:]) if field[1:].isdigit() else None
+            roots = owners.get(process)
             pid = next(iter(roots)) if roots and len(roots) == 1 else None
         elif field.startswith(b"f"):
             writable = False
@@ -998,9 +1018,19 @@ def terminal_history_files(pids, client):
         if not pid or not writable or not field.startswith(b"n/"):
             continue
         path = Path(os.fsdecode(field[1:]))
+        if path == paired.get(pid):
+            listeners.setdefault(pid, set()).add(process)
         if ((client == "agy" and path.parent.name == "conversations" and path.suffix == ".db")
                 or (client != "agy" and path.suffix == ".jsonl")):
             result.setdefault(pid, set()).add(path)
+            if pid in paired and path.name.startswith("rollout-"):
+                writers.setdefault(pid, set()).add(process)
+    for pid, path in paired.items():
+        # The same process must own both the socket and the writable rollout.
+        if len(listeners.get(pid, ())) != 1 or writers.get(pid) != listeners[pid]:
+            result.pop(pid, None)
+        elif endpoints is not None:
+            endpoints[pid] = (str(path), next(iter(listeners[pid])))
     return result
 
 
@@ -1056,7 +1086,8 @@ def codex_transcript_target(row, path):
 
 
 def codex_transcript_targets(rows):
-    files = terminal_history_files([row["pid"] for row in rows], "codex")
+    endpoints = {}
+    files = terminal_history_files([row["pid"] for row in rows], "codex", endpoints=endpoints)
     result = {}
     for row in rows:
         paths = [p for p in files.get(row["pid"], ()) if p.name.startswith("rollout-")]
@@ -1087,6 +1118,8 @@ def codex_transcript_targets(rows):
             connected.update(linked)
             children = [child for child in children if child["id"] not in linked]
         if not children:
+            if row["pid"] in endpoints:
+                target["endpoint"] = endpoints[row["pid"]]
             result[row["instance"]] = target
     return result
 
@@ -1110,6 +1143,51 @@ def codex_queue_message(request):
     if not target or target["id"] != thread:
         raise RuntimeError("未确认原会话，消息未发送。请返回终端检查。")
     home = next(p.parent for p in Path(target["path"]).parents if p.name == "sessions")
+    endpoint = target.get("endpoint")
+
+    def send(write, receive):
+        def rpc(method, params, seq=None):
+            packet = dict(method=method, params=params)
+            if seq is not None:
+                packet["id"] = seq
+            write(json.dumps(packet, ensure_ascii=False).encode())
+            if seq is None:
+                return
+            while True:
+                reply = receive()
+                if "method" in reply or reply.get("id") != seq:
+                    continue
+                if "error" in reply:
+                    raise RuntimeError("Codex 未接受消息。请切回终端检查，或更新支持消息队列的 Codex CLI。")
+                return reply["result"]
+
+        info = rpc("initialize", dict(clientInfo=dict(name="agent_workbench", version="1.0"),
+                                      capabilities=dict(experimentalApi=True)), 1)
+        if Path(info.get("codexHome", "")).resolve() != home:
+            raise RuntimeError("Codex 会话目录不匹配，消息未发送。")
+        rpc("initialized", {})
+        if endpoint:
+            loaded = rpc("thread/loaded/list", {}, 3)
+            if thread not in loaded["data"]:
+                raise RuntimeError("当前终端已切换会话，消息未发送。")
+        result = rpc("thread/queue/add", dict(threadId=thread, clientUserMessageId=token,
+                                              input=[dict(type="text", text=text, text_elements=[])]), 2)
+        item = result["queuedSubmission"]
+        if item.get("clientUserMessageId") != token or not item.get("id"):
+            raise ValueError()
+        return dict(thread_id=thread, input_id=token)
+
+    try:
+        if endpoint:
+            return codex_live.submit(endpoint, send)
+        return _legacy_queue(home, row, send)
+    except (KeyError, TypeError, AttributeError, ValueError, EOFError, OSError):
+        # Repeating clientUserMessageId is NOT idempotent on current Codex.
+        raise RuntimeError("无法确认是否已排队，请先在终端核对，避免重复发送。") from None
+
+
+def _legacy_queue(home, row, send):
+    """Existing standalone and system CLIs share their queue on disk."""
     executable = CODEX if CODEX.is_file() else shutil.which("codex")
     if not executable:
         raise RuntimeError("找不到 Codex CLI，请返回终端。")
@@ -1120,40 +1198,14 @@ def codex_queue_message(request):
     import threading
     with subprocess.Popen(args, env=env, cwd=row["workspace"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
-        def rpc(method, params, seq=None):
-            packet = dict(method=method, params=params)
-            if seq is not None:
-                packet["id"] = seq
-            process.stdin.write(json.dumps(packet, ensure_ascii=False).encode() + b"\n")
+        def write(packet):
+            process.stdin.write(packet + b"\n")
             process.stdin.flush()
-            if seq is None:
-                return
-            while line := process.stdout.readline(1024 * 1024):
-                reply = json.loads(line)
-                if "method" in reply or reply.get("id") != seq:
-                    continue
-                if "error" in reply:
-                    raise RuntimeError("Codex 未接受消息。请切回终端检查，或更新支持消息队列的 Codex CLI。")
-                return reply["result"]
-            raise EOFError()
 
         timeout = threading.Timer(12, process.kill)
         timeout.start()
         try:
-            info = rpc("initialize", dict(clientInfo=dict(name="agent_workbench", version="1.0"),
-                                          capabilities=dict(experimentalApi=True)), 1)
-            if Path(info.get("codexHome", "")).resolve() != home:
-                raise RuntimeError("Codex 会话目录不匹配，消息未发送。")
-            rpc("initialized", {})
-            result = rpc("thread/queue/add", dict(threadId=thread, clientUserMessageId=token,
-                                                  input=[dict(type="text", text=text, text_elements=[])]), 2)
-            item = result["queuedSubmission"]
-            if item.get("clientUserMessageId") != token or not item.get("id"):
-                raise ValueError()
-            return dict(thread_id=thread, input_id=token)
-        except (KeyError, TypeError, AttributeError, ValueError, EOFError, OSError):
-            # Repeating clientUserMessageId is NOT idempotent on current Codex.
-            raise RuntimeError("无法确认是否已排队，请先在终端核对，避免重复发送。") from None
+            return send(write, lambda: json.loads(process.stdout.readline(1024 * 1024)))
         finally:
             try:
                 process.stdin.close()
@@ -1288,6 +1340,9 @@ def launch_history(history_ref, session_id, client, profile_id, model, workspace
             command = build_codex_command(model, workspace, "resume", session_id, fork_history=not same_config,
                                           permission_mode=permission_mode, reasoning_effort=reasoning_effort)
             command += tool_args(home, "codex") or []
+            status = codex_live.launch(TEST_ROOT, command, environment, workspace)
+            if status is not None:
+                return status
         else:
             if not (home / "settings.json").exists():
                 private_write(home / "settings.json", "{}\n")
@@ -1338,6 +1393,9 @@ def launch_codex_profile(profile_id, model, workspace_value, session_mode, gatew
     if chat:
         import chat_runtime
         return chat_runtime.run(command, environment, str(workspace))
+    status = codex_live.launch(TEST_ROOT, command, environment, workspace)
+    if status is not None:
+        return status
     os.chdir(workspace)
     os.execve(CODEX, command, environment)
 
@@ -1765,7 +1823,8 @@ def main():
                            or arguments.client not in (None, "codex")):
         parser.error("图形对话目前只支持在工作台新建 Codex 会话。")
     if arguments.action == "codex-transcripts-stdin":
-        print(json.dumps(codex_transcript_targets(json.load(sys.stdin))))
+        targets = codex_transcript_targets(json.load(sys.stdin))
+        print(json.dumps({k: {"path": v["path"], "id": v["id"]} for k, v in targets.items()}))
         return 0
     if arguments.action == "codex-queue-stdin":
         print(json.dumps(codex_queue_message(json.load(sys.stdin))))

@@ -1092,6 +1092,26 @@ final class ManagerModel: ObservableObject {
         if activities[id]?.unread == true { activities[id]?.unread = false }
     }
 
+    var visibleTranscript: TranscriptWatch? {
+        guard let session = selectedTerminal, conversationTabs.contains(session.id),
+              let watch = activity(session).watch, TranscriptRequest(session)?.pid == watch.pid else { return nil }
+        return watch
+    }
+
+    func followVisibleTranscript() async {
+        guard let watch = visibleTranscript else { return }
+        await transcriptMonitor.follow(watch) { [weak self] transcript in
+            guard let self, !Task.isCancelled, self.visibleTranscript == watch,
+                  let session = self.selectedTerminal else { return }
+            var item = self.activity(session)
+            guard transcript != item.transcript else { return }
+            item.update(transcript, openedAt: session.openedAt, viewed: NSApp?.isActive == true)
+            if let transcript { session.conversation.observe(transcript) }
+            else { item.watch = nil }
+            self.activities[session.id] = item
+        }
+    }
+
     func refreshActivities() async {
         guard !refreshingActivities else { return }
         refreshingActivities = true
@@ -1117,7 +1137,12 @@ final class ManagerModel: ObservableObject {
             let verified = pid != nil && session.control.existingView?.process.shellPid == pid
             item.update(verified ? snapshots[key] : nil, openedAt: session.openedAt,
                         viewed: selectedTerminalID == session.id && NSApp?.isActive == true)
-            if let transcript = item.transcript { session.conversation.observe(transcript) }
+            if let transcript = item.transcript, let pid, let target = targets[key] {
+                item.watch = TranscriptWatch(instance: session.id, pid: pid, target: target)
+                session.conversation.observe(transcript)
+            } else {
+                item.watch = nil
+            }
             item.remote = session.control.replay.hasRemoteControl
             item.output = session.control.replay.lastOutputAt
             next[session.id] = item

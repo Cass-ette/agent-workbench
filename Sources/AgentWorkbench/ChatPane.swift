@@ -106,31 +106,39 @@ struct ChatTimeline: View {
     let client: ClientKind
     @Environment(\.workbenchPalette) private var palette
     @State private var atBottom = true
+    @State private var pageHeight: CGFloat = 1
+    @State private var useNativeFallback = false
 
     var body: some View {
         ScrollViewReader { scroll in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) {
-                    ForEach(state.messages.indices, id: \.self) { i in
-                        let message = state.messages[i]
-                        if message.role == .user {
-                            Text(verbatim: message.text).font(.system(size: 14)).lineSpacing(4)
-                                .textSelection(.enabled)
-                                .padding(.horizontal, 16).padding(.vertical, 12)
-                                .background(palette.color("surface0").opacity(0.7),
-                                            in: UnevenRoundedRectangle(topLeadingRadius: 18, bottomLeadingRadius: 18,
-                                                                       bottomTrailingRadius: 5, topTrailingRadius: 18))
-                                .padding(.leading, 56)
-                                .frame(maxWidth: .infinity, alignment: .trailing)
-                        } else {
-                            VStack(alignment: .leading, spacing: 12) {
-                                HStack(spacing: 7) {
-                                    HarnessIcon(client: client)
-                                    Text(client.title).font(.system(size: 13, weight: .semibold))
-                                    Spacer()
-                                    ChatCopyButton(text: message.text)
+                    if let page = ChatMarkdownView.pageURL, !useNativeFallback, !state.messages.isEmpty {
+                        ChatMarkdownView(messages: state.messages, client: client, palette: palette, page: page,
+                                         height: $pageHeight, failed: $useNativeFallback)
+                            .frame(maxWidth: .infinity).frame(height: pageHeight)
+                    } else {
+                        ForEach(state.messages.indices, id: \.self) { i in
+                            let message = state.messages[i]
+                            if message.role == .user {
+                                Text(verbatim: message.text).font(.system(size: 14)).lineSpacing(4)
+                                    .textSelection(.enabled)
+                                    .padding(.horizontal, 16).padding(.vertical, 12)
+                                    .background(palette.color("surface0").opacity(0.7),
+                                                in: UnevenRoundedRectangle(topLeadingRadius: 18, bottomLeadingRadius: 18,
+                                                                           bottomTrailingRadius: 5, topTrailingRadius: 18))
+                                    .padding(.leading, 56)
+                                    .frame(maxWidth: .infinity, alignment: .trailing)
+                            } else {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    HStack(spacing: 7) {
+                                        HarnessIcon(client: client)
+                                        Text(client.title).font(.system(size: 13, weight: .semibold))
+                                        Spacer()
+                                        ChatCopyButton(text: message.text)
+                                    }
+                                    ChatMarkdown(text: message.text).equatable()
                                 }
-                                ChatMarkdown(text: message.text).equatable()
                             }
                         }
                     }
@@ -147,6 +155,9 @@ struct ChatTimeline: View {
                 .frame(maxWidth: .infinity)
             }
             .onAppear { scroll.scrollTo("latest", anchor: .bottom) }
+            .onChange(of: pageHeight) { _, _ in
+                if atBottom { scroll.scrollTo("latest", anchor: .bottom) }
+            }
             .onChange(of: state.revision) { _, _ in
                 if atBottom { scroll.scrollTo("latest", anchor: .bottom) }
             }

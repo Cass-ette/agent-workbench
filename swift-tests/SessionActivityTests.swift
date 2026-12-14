@@ -127,6 +127,57 @@ final class SessionActivityTests: XCTestCase {
     }
 
     @MainActor
+    func testVisibleTranscriptReceivesAppendAndReceiptWithoutAnotherScan() async throws {
+        let monitor = TranscriptMonitor()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let target = TranscriptTarget(path: file.path, id: "current")
+        let watch = TranscriptWatch(instance: UUID(), pid: 123, target: target)
+        let key = watch.instance.uuidString
+        try Data("{\"type\":\"session_meta\",\"payload\":{\"id\":\"current\"}}\n".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let writer = try FileHandle(forWritingTo: file)
+        defer { try? writer.close() }
+        try writer.seekToEnd()
+        let initial = await monitor.read([key: target])
+        XCTAssertTrue(initial[key]?.snapshot.messages.isEmpty == true)
+        let token = UUID().uuidString.lowercased()
+        var latest: VerifiedTranscript?
+        let follower = Task {
+            await monitor.follow(watch) { latest = $0 }
+        }
+        defer { follower.cancel() }
+        for _ in 0..<200 where latest == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(latest?.id, target.id)
+        let updates = """
+        {"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","client_id":"\(token)"}}}
+        {"type":"event_msg","payload":{"type":"agent_message","message":"新回复"}}
+
+        """
+        try writer.write(contentsOf: Data(updates.utf8))
+        for _ in 0..<200 where latest?.snapshot.receivedInputs.isEmpty == true {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(latest?.snapshot.receivedInputs, [token])
+        XCTAssertEqual(latest?.snapshot.messages.map(\.text), ["新回复"])
+        let replacement = """
+        {"type":"session_meta","payload":{"id":"current"}}
+        {"type":"event_msg","payload":{"type":"agent_message","message":"替换后"}}
+
+        """
+        try Data(replacement.utf8).write(to: file, options: .atomic)
+        for _ in 0..<200 where latest != nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(latest, "A replaced file must be verified again before display")
+        follower.cancel()
+        await follower.value
+        let rebound = await monitor.read([key: target])
+        XCTAssertEqual(rebound[key]?.snapshot.messages.map(\.text), ["替换后"])
+    }
+
+    @MainActor
     func testReaderIsScopedToInstanceAndDropsMismatchedSnapshots() async throws {
         let monitor = TranscriptMonitor()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

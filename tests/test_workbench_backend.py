@@ -156,6 +156,23 @@ class TerminalHistoryTests(unittest.TestCase):
             self.assertEqual(BACKEND.terminal_history_refs(10, "agy"), [])
             self.assertEqual(run.call_count, 1)
 
+    def test_paired_codex_requires_one_process_owning_both_socket_and_rollout(self):
+        path = self.rollout(self.homes / "p1")
+        alias = BACKEND.codex_live.address(self.root, 102)
+        table = "102 101 /bin/python\n103 102 /bin/codex\n104 102 /bin/codex"
+        for listener, writer, valid in [(103, 103, True), (104, 103, False), (103, 104, False)]:
+            files = (f"p{listener}\0\nf4\0au\0n{alias}\0\n"
+                     f"p{writer}\0\nf6\0aw\0n{path}\0").encode()
+            with patch.object(BACKEND, "TEST_ROOT", self.root), patch.object(Path, "is_socket", return_value=True), \
+                    patch.object(BACKEND.sys, "platform", "darwin"), patch.object(BACKEND.subprocess, "run", side_effect=[
+                        BACKEND.subprocess.CompletedProcess([], 0, table),
+                        BACKEND.subprocess.CompletedProcess([], 0, files)]):
+                targets = BACKEND.codex_transcript_targets([self.row])
+                if valid:
+                    self.assertEqual(targets["first"]["endpoint"], (str(alias), listener))
+                else:
+                    self.assertFalse(targets)
+
 
 class CodexQueueTests(unittest.TestCase):
     def setUp(self):
@@ -224,6 +241,41 @@ class CodexQueueTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 BACKEND.codex_queue_message(dict(self.request, **invalid))
         self.popen.assert_not_called()
+
+    def test_live_queue_verifies_loaded_thread_and_never_retries(self):
+        endpoint = ("/private/tmp/fixture.sock", 102)
+        self.target["endpoint"] = endpoint
+        for loaded, ack in [([], True), ([self.thread], False), ([self.thread, self.token], True)]:
+            packets = []
+            replies = iter([self.init_reply, dict(id=3, result=dict(data=loaded)),
+                            dict(id=2, result=dict(queuedSubmission=self.ack))])
+
+            def receive():
+                if not ack and packets[-1]["method"] == "thread/queue/add":
+                    raise EOFError()
+                return next(replies)
+
+            def submit(actual, send):
+                self.assertEqual(actual, endpoint)
+                return send(lambda data: packets.append(json.loads(data)), receive)
+
+            with patch.object(BACKEND.codex_live, "submit", side_effect=submit) as connect:
+                if loaded and ack:
+                    self.assertEqual(BACKEND.codex_queue_message(self.request)["input_id"], self.token)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        BACKEND.codex_queue_message(self.request)
+                connect.assert_called_once()
+            self.assertEqual([p["method"] for p in packets], ["initialize", "initialized", "thread/loaded/list"]
+                             + (["thread/queue/add"] if loaded else []))
+            self.popen.assert_not_called()
+
+    def test_live_queue_rechecks_socket_owner_before_sending(self):
+        with patch.object(BACKEND.codex_live, "_peer", return_value=103), \
+                patch.object(BACKEND.codex_live, "LocalQueue") as queue:
+            with self.assertRaisesRegex(RuntimeError, "终端进程"):
+                BACKEND.codex_live.submit(("fixture", 102), lambda *_: self.fail("sent"))
+            queue.assert_not_called()
 
     def test_wrong_initialized_home_never_receives_message(self):
         self.replies(dict(id=1, result=dict(codexHome=str(self.root))))

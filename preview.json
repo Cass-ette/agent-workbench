@@ -1,50 +1,50 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.35 测试版（Pre-release）\n\n## Mac 测试版 · 加快本地发送，支持 Markdown 和数学公式\n\n- Codex 终端切到「对话」后，空闲时可直接通知当前会话处理消息。忙时仍等本轮结束，切换视图保留原模型和上下文。\n- 当前对话有新记录时增量刷新。审批、停止和附件仍可切回原终端处理。\n- 新建图形对话和终端切换过来的对话都支持标题、列表、表格、代码块和 TeX 公式。公式在本地排版，点击回复右上角可复制原文。\n- 已验证 Codex CLI 0.177.4。系统 CLI、旧终端和同配置恢复时本地服务地址被占用等情况沿用兼容队列，可能等待约 10 秒。\n- 请等运行中的任务完成再升级，随后可通过「恢复最近对话」按原配置接续。Windows、Android 沿用上个测试版。\n\n源码提交：a14666b671b762b407b1fa1713cc328a90d374ee",
+  "notes": "1.2.0-beta.36 测试版（Pre-release）\n\n## 三端测试版 · Codex 图形对话、Markdown 和 TeX\n\n- Windows 和 Android 的图形对话沿用 Mac 的离线排版。支持标题、列表、表格、代码块、行内公式和独立公式，复制回复可取回原文。\n- Mac 修复中断后消息停在队列的问题。使用实时连接时可以直接发新消息，已有待发消息时先点「继续发送」，保留新草稿。\n- Windows 的 Codex 终端切到「对话」后可直接发多行消息。兼容队列可能需要约 10 秒。已中断时请回终端继续，避免重复入队。\n- Android 接续电脑后，先「接管输入」。电脑确认会话支持时，直接点「发送」。只显示「填入终端」时，核对草稿后在终端按回车。\n- Android 更新桥接后新开的 Debian 或 Termux Codex 终端可切到「对话」查看已确认的会话，支持填入草稿。完整 Linux VM 请从「新建对话」进入图形模式。\n- 建议等运行中的任务完成再升级。配置与历史沿用原目录，升级后可从「恢复最近对话」接续。\n\n\n源码提交：c2b9753a144417a031b36482119193f828122d00",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49342965079-1/Agent-Workbench-macos-universal-1.2.0-beta.35.zip",
-      "size": 7309677,
-      "sha256": "b6ee14d50342a9c8ee4f3e643e43ecdbfecc11ac1a5a8ba96585e5d249ccdd21",
-      "release_version": "1.2.0-beta.35"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49358924946-1/Agent-Workbench-macos-universal-1.2.0-beta.36.zip",
+      "size": 7322274,
+      "sha256": "d84002fe224318dd75c2c997713284942155a0c53e1723bd12580eaeb6e9d111",
+      "release_version": "1.2.0-beta.36"
     },
     {
       "platform": "windows",
       "arch": "x64",
       "channel": "preview",
-      "version": "0.1.93",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49301007836-2/Agent-Workbench-windows-x64-1.2.0-beta.32-setup.exe",
-      "size": 3733707,
-      "sha256": "c0d576188810eafed80f037f59014508d519da50e6065cf2151b5701354e01e4",
-      "release_version": "1.2.0-beta.32"
+      "version": "0.1.97",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49358924946-1/Agent-Workbench-windows-x64-1.2.0-beta.36-setup.exe",
+      "size": 4133925,
+      "sha256": "6ecce2cd1e5ac7c60f4db7ae3c42c1ee6485da21dbcf3cc34224149d49184fde",
+      "release_version": "1.2.0-beta.36"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.140",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49301007836-2/Agent-Workbench-android-universal-1.2.0-beta.32.apk",
-      "size": 9573777,
-      "sha256": "20f24b987d358ddf0cf61eb23004dbec8ef7d5b3c359efed0590f3e8b2f2da7b",
-      "build": 142,
+      "version": "0.1.144",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49358924946-1/Agent-Workbench-android-universal-1.2.0-beta.36.apk",
+      "size": 10014738,
+      "sha256": "fd497c75731bbb4f950ebef685d6194115f3dbdad5e30b7581184b58a9e6b567",
+      "build": 146,
       "signing": "development",
-      "release_version": "1.2.0-beta.32"
+      "release_version": "1.2.0-beta.36"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.140",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49301007836-2/Agent-Workbench-android-universal-1.2.0-beta.32.apk",
-      "size": 9573777,
-      "sha256": "20f24b987d358ddf0cf61eb23004dbec8ef7d5b3c359efed0590f3e8b2f2da7b",
-      "build": 142,
+      "version": "0.1.144",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49358924946-1/Agent-Workbench-android-universal-1.2.0-beta.36.apk",
+      "size": 10014738,
+      "sha256": "fd497c75731bbb4f950ebef685d6194115f3dbdad5e30b7581184b58a9e6b567",
+      "build": 146,
       "signing": "release",
-      "release_version": "1.2.0-beta.32"
+      "release_version": "1.2.0-beta.36"
     }
   ]
 }

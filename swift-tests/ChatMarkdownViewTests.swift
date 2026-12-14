@@ -5,6 +5,11 @@ import XCTest
 @testable import AgentWorkbench
 
 final class ChatMarkdownViewTests: XCTestCase {
+    @MainActor private final class RenderState {
+        var height: CGFloat = 0
+        var failed = false
+    }
+
     @MainActor
     func testLocalMarkdownMathAndStreaming() async throws {
         let source = #"""
@@ -31,25 +36,24 @@ final class ChatMarkdownViewTests: XCTestCase {
         $$\badcommand$$
         """#.replacingOccurrences(of: "§", with: "\u{60}")
         let page = try XCTUnwrap(ChatMarkdownView.pageURL)
-        var height: CGFloat = 0
-        var failed = false
+        let render = RenderState()
         var rows = [ChatSnapshot.Message(role: .user, text: "**原问题**"),
                     ChatSnapshot.Message(role: .assistant, text: source)]
-        func state(_ palette: WorkbenchPalette) -> ChatMarkdownView {
+        @MainActor func state(_ palette: WorkbenchPalette) -> ChatMarkdownView {
             ChatMarkdownView(messages: rows, client: .codex, palette: palette, page: page,
-                             height: Binding(get: { height }, set: { height = $0 }),
-                             failed: Binding(get: { failed }, set: { failed = $0 }))
+                             height: Binding(get: { render.height }, set: { render.height = $0 }),
+                             failed: Binding(get: { render.failed }, set: { render.failed = $0 }))
         }
         let initial = state(.light)
         let coordinator = initial.makeCoordinator()
         let web = initial.makePage(coordinator)
         defer { ChatMarkdownView.dismantleNSView(web, coordinator: coordinator) }
         web.frame = NSRect(x: 0, y: 0, width: 520, height: 600)
-        for _ in 0..<500 where height == 0 && !failed {
+        for _ in 0..<500 where render.height == 0 && !render.failed {
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertFalse(failed)
-        XCTAssertGreaterThan(height, 100)
+        XCTAssertFalse(render.failed)
+        XCTAssertGreaterThan(render.height, 100)
         let assertions = try await web.evaluateJavaScript(#"""
         (() => {
             const count = selector => document.querySelectorAll(selector).length;
@@ -70,7 +74,7 @@ final class ChatMarkdownViewTests: XCTestCase {
         """#)
         XCTAssertEqual(assertions as? [Bool], [Bool](repeating: true, count: 10))
 
-        let firstHeight = height
+        let firstHeight = render.height
         rows.append(.init(role: .assistant, text: "未完成的公式 $x"))
         coordinator.update(state(.dark), in: web)
         rows[2] = .init(role: .assistant, text: "新公式 $x^2$")
@@ -82,13 +86,13 @@ final class ChatMarkdownViewTests: XCTestCase {
         """#
         var updated = false
         for _ in 0..<100 {
-            if try await web.evaluateJavaScript(check) as? Bool == true {
+            if try await web.evaluateJavaScript(check) as? Bool == true && render.height > firstHeight {
                 updated = true
                 break
             }
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertTrue(updated)
-        XCTAssertGreaterThan(height, firstHeight)
+        XCTAssertGreaterThan(render.height, firstHeight)
     }
 }

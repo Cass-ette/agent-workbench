@@ -65,6 +65,24 @@ async function openApp() {
 }
 
 describe("工作会话配置", () => {
+  it("工具与插件跟随启动页选中的客户端，切换工具设置不改变启动选择", async () => {
+    const normalInvoke = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (command: string, args: unknown) =>
+      command === "tools_get" ? { config: "{}", screen: false, items: [] } : normalInvoke(command, args));
+    await openApp();
+    const agy = screen.getByRole("button", { name: "Antigravity" });
+    fireEvent.click(agy);
+    fireEvent.click(screen.getByRole("button", { name: "工具与插件" }));
+    const dialog = within(screen.getByRole("dialog", { name: "工具与插件" }));
+    await dialog.findByLabelText("MCP 服务 JSON");
+    expect(invoke).toHaveBeenCalledWith("tools_get", { client: "agy" });
+    expect(dialog.getByRole("button", { name: "Antigravity", pressed: true })).toBeTruthy();
+    fireEvent.click(dialog.getByRole("button", { name: "Codex" }));
+    await dialog.findByLabelText("MCP 服务 JSON");
+    fireEvent.click(dialog.getByRole("button", { name: "关闭" }));
+    expect(agy.getAttribute("aria-pressed")).toBe("true");
+  });
+
   it("运行列表只切换当前标签，按实例显示活动、控制方和终端状态", async () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
     const normalInvoke = invoke.getMockImplementation()!;

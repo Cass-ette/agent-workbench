@@ -1,6 +1,8 @@
 # 工具与插件接入
 
-macOS、Windows 侧栏的「工具与插件」和 Android 顶部「工具」用于配置工作台自己的工具。macOS 和 Android 可选择 Claude、Codex 或 Antigravity，Android 再选择 Debian 或 Linux VM。Windows 可选择 Codex 或 Claude。系统 CLI 与 SSH 继续使用外部或远端自己的工具配置。
+在 macOS、Windows 的侧栏打开「工具与插件」，或在 Android 顶部打开「工具」。三端均可选择 Claude、Codex 或 Antigravity，Android 本地还需选择 Debian 或 Linux VM。「系统 CLI」沿用外部配置。通过 SSH 接续时，工具由远端电脑配置。
+
+Windows 打开工具面板时默认选中启动页的客户端。三个客户端各自保存 MCP、技能和屏幕读取开关。切换时保留各自的编辑草稿，保存前需分别确认。关闭面板会丢弃未保存的修改，已导入的组件副本会保留。
 
 ## MCP
 
@@ -29,13 +31,13 @@ macOS、Windows 侧栏的「工具与插件」和 Android 顶部「工具」用�
 
 配置在用户私有目录保存；本地编辑器会显示用户主动填入或导入的配置内容。不要把配置、认证头或截图贴入公开问题、日志或发布包。工具依赖需要在运行环境安装，注册成功不等于服务连接、系统授权或模型能力已验证。
 
-Antigravity 支持 stdio 的 `command`、`args`、`env` 和 Streamable HTTP 的 `url`（或原生 `serverUrl`）、`headers`。可粘贴原生的 `disabled` 开关。保存时会提示不兼容的传输方式或字段。工作台仅在当前会话的私有 HOME 写入 agy 的 MCP 配置。
+Antigravity 支持 stdio 的 `command`、`args`、`env` 和 Streamable HTTP 的 `url`（或原生 `serverUrl`）、`headers`。可粘贴原生的 `disabled` 开关。保存时会提示不兼容的传输方式或字段。新建、恢复或创建分支时，工作台只将这些设置写入目标项目与配置对应的私有 HOME。Windows 只更新工作台登记过的 MCP 服务。若其他服务占用了同名条目，启动会提示改名并保留原配置。
 
 ## Skills 与本地插件
 
 选择包含 `SKILL.md` 的单个技能目录，或包含 `.claude-plugin/plugin.json` 的 Claude 插件目录。导入会复制到工作台私有目录，默认停用，不执行程序。勾选组件并确认保存后才在之后启动的会话中加载。停用不删除已有会话可能正在使用的文件。
 
-Antigravity 可导入清单位于 `.antigravity-plugin/plugin.json`、`.gemini-plugin/plugin.json` 或根目录 `plugin.json` 的本地插件。单个 Skill 会打包成私有 agy 插件，随下次工作台启动加载。
+Antigravity 可导入清单位于 `.antigravity-plugin/plugin.json`、`.gemini-plugin/plugin.json` 或根目录 `plugin.json` 的本地插件。清单需包含非空的 `name`。单个 Skill 会打包成私有 agy 插件。每项均可独立启用，保存后随下次工作台会话加载。
 
 Codex 使用私有 `CODEX_HOME/skills` 和原生技能开关。Claude 将独立技能注册为工作台私有插件，在列表中显示 `/命令`。Claude 的最小启动模式主要通过该命令使用技能，不保证自动注入所有技能描述；显式插件的 hooks、LSP、同步等能力仍受 CLI 的 `--bare` 模式限制。本次保持该模式以保留隔离认证和已验证的网关路由，不承诺完整插件的所有功能。
 

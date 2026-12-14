@@ -36,6 +36,7 @@ Tauri writes the installer under `src-tauri/target/release/bundle/`.
 - Codex settings and conversations are isolated under the app configuration directory, one persistent `CODEX_HOME` per gateway profile.
 - Claude Code uses a separate `CLAUDE_CONFIG_DIR` per gateway profile.
 - Antigravity uses a private home per project and gateway configuration. Its conversation index is opened read-only. Forking an idle conversation copies a SQLite snapshot into the destination profile with a new ID.
+- Open **工具与插件** to manage MCP servers, skills and optional primary-screen capture separately for Claude, Codex and Antigravity. Claude and Antigravity also accept their own local plugins. Imported components start disabled. Confirm and save each client's settings to apply them to subsequent workbench launches, resumes and forks. System CLI settings remain unchanged.
 - Codex conversation view reads recent public messages from the rollout held by the CLI in that tab’s Windows job. The desktop checks the process creation time, project and session identity. If the association is ambiguous, use the original terminal.
 - Adding a profile only requests `/v1/models`; it does not make an inference call.
 - The status bar scans isolated Claude/Codex logs every 10 seconds. Click the summary for per-session input (including cache), output, cache reads/writes, and reasoning tokens, or refresh manually. Totals include restored history; missing fields appear as `—`. Public CCHP catalog prices × the current Key's disclosed group ratio provide “网关单价估算” without a management token. Official/bundled references and uncertain historic routes are labelled “参考估算”; explicit `total_cost_usd` records remain client estimates, and mixed totals are labelled separately. Unknown prices show “待匹配单价”, never a fabricated zero; actual charges remain with the CCHP bill. The scanner makes no network requests and emits no conversation content or keys.
@@ -46,7 +47,7 @@ You can use a compatible provider API directly, with that provider's base URL an
 
 1. 点击左栏的 `＋`，输入配置名称、网关地址及该网关签发的下游调用 Key。
 2. 点击“校验并保存”，读取模型列表。此步骤不会调用模型。
-3. 选择 Claude Code 或 Codex、模型、Windows 本机项目目录，并把会话方式设为“新会话”。
+3. 选择 Claude Code、Codex 或 Antigravity，再选模型和 Windows 本机项目目录，把会话方式设为“新会话”。
 4. 点击“启动终端”，在内嵌终端中使用所选客户端。启动后的实际模型请求可能产生上游费用。
 
 `127.0.0.1` 始终指运行应用的这台电脑。如果网关在另一台电脑，需要填写 Windows 能访问的网关地址，或先建立 SSH 转发，再填写转发在 Windows 上监听的地址。SSH 转发断开或网关停止后，请求也会中断。

@@ -409,6 +409,123 @@ mod tests {
         std::thread::sleep(Duration::from_secs(90));
     }
 
+    // portable-pty requests the initial cursor position from the terminal.
+    // CI runs without xterm.js. Keep draining through shutdown, including
+    // requests split across pipe reads, and retain only bounded diagnostics.
+    fn drain_terminal(mut reader: impl std::io::Read, mut respond: impl FnMut(&[u8])) -> Vec<u8> {
+        let mut output = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let mut query = [0u8; 4];
+        while let Ok(n) = reader.read(&mut buffer) {
+            if n == 0 {
+                break;
+            }
+            for &byte in &buffer[..n] {
+                query.rotate_left(1);
+                query[3] = byte;
+                if &query == b"\x1b[6n" {
+                    respond(b"\x1b[1;1R");
+                }
+            }
+            let keep = n.min(8192 - output.len());
+            output.extend_from_slice(&buffer[..keep]);
+        }
+        output
+    }
+
+    #[test]
+    fn headless_terminal_answers_split_cursor_queries_only() {
+        use std::io::Read;
+        let input = b"start\x1b["
+            .as_slice()
+            .chain(b"6n\x1b[?25h\x1b[6n".as_slice());
+        let mut replies = Vec::new();
+        let output = drain_terminal(input, |bytes| replies.extend_from_slice(bytes));
+        assert_eq!(replies, b"\x1b[1;1R\x1b[1;1R");
+        assert_eq!(output, b"start\x1b[6n\x1b[?25h\x1b[6n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_conpty_powershell_publishes_only_its_live_rollout() {
+        use std::{sync::Arc, thread, time::Instant};
+
+        // Bound the entire exercise, including synchronous ClosePseudoConsole.
+        let task = thread::spawn(|| {
+            let fixture = Fixture::new();
+            let executable = fixture.0.join("test cli").join("codex.exe");
+            fs::create_dir(executable.parent().unwrap()).unwrap();
+            fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+            let watch = fixture.watch(None, false);
+            let (file, expected) = fixture.rollout("当前会话");
+            let _decoy = fixture.rollout("同一项目的其他会话");
+            let ready = fixture.0.join("opened.ready");
+            let mut shell = portable_pty::CommandBuilder::new("powershell.exe");
+            shell.cwd(&fixture.0);
+            shell.env("AW_TEST_FIXTURE_ROLLOUT", &file);
+            shell.env("AW_TEST_FIXTURE_READY", &ready);
+            let command = format!(
+                "& {} '--exact' 'live_session::tests::hold_fixture' '--nocapture'",
+                crate::quote_powershell(&executable.to_string_lossy())
+            );
+            let (handle, reader, mut child) =
+                crate::spawn_terminal(shell, &command, false, false).unwrap();
+            let terminal = Arc::new(handle);
+            let responder = Arc::clone(&terminal);
+            let output = thread::spawn(move || {
+                drain_terminal(reader, |bytes| {
+                    if let Some(writer) = responder.writer.lock().unwrap().as_mut() {
+                        writer.write_all(bytes).unwrap();
+                        writer.flush().unwrap();
+                    }
+                })
+            });
+            watch.start(Arc::downgrade(&terminal));
+            let deadline = Instant::now() + Duration::from_secs(25);
+            let mut observed = None;
+            while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+                if let Some((conversation, _)) = terminal.conversation.0.lock().unwrap().as_ref() {
+                    observed = Some((
+                        conversation.id.clone(),
+                        conversation
+                            .snapshot
+                            .messages
+                            .first()
+                            .map(|m| m.text.clone()),
+                    ));
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+
+            // TerminateJobObject itself sets a nonzero exit status. Only report
+            // an early exit if the shell actually quit before teardown.
+            let early_exit = child.try_wait().unwrap().map(|s| s.exit_code());
+            let identity = terminal.job.lock().unwrap().codex_identity();
+            terminal.stop().unwrap();
+            child.wait().unwrap();
+            terminal.close_pty();
+            let output = output.join().unwrap();
+            assert_eq!(
+                observed,
+                Some((expected, Some("当前会话".to_owned()))),
+                "early_exit={early_exit:?}, ready={:?}, owner={identity:?}, output={:?}",
+                fs::read_to_string(ready),
+                String::from_utf8_lossy(&output),
+            );
+            assert!(terminal.job.lock().unwrap().codex_identity().is_none());
+        });
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while !task.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "ConPTY startup or cleanup timed out"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        task.join().unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_jobs_bind_only_their_own_rollout() {

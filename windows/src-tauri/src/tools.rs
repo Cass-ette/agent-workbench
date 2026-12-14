@@ -9,6 +9,8 @@ use std::{
 };
 use tauri::Manager;
 
+mod antigravity;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Item {
     id: String,
@@ -30,15 +32,15 @@ pub struct Settings {
 }
 
 fn client_root(app: &tauri::AppHandle, client: &str) -> Result<PathBuf, String> {
-    if !matches!(client, "codex" | "claude") {
+    if !matches!(client, "codex" | "claude" | "agy") {
         return Err("请选择客户端".into());
     }
-    Ok(app
-        .path()
-        .app_config_dir()
-        .map_err(|e| e.to_string())?
-        .join("tools")
-        .join(client))
+    let base = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let root = base.join("tools").join(client);
+    if !crate::agy::safe_path(&base, &root.join("tools.json")) {
+        return Err("工作台工具配置路径无效".into());
+    }
+    Ok(root)
 }
 fn load(root: &Path) -> Result<Settings, String> {
     let path = root.join("tools.json");
@@ -81,6 +83,10 @@ fn public(settings: Settings) -> Value {
 }
 
 fn parse_servers(config: &str) -> Result<BTreeMap<String, Value>, String> {
+    parse_config(config, false)
+}
+
+fn parse_config(config: &str, agy: bool) -> Result<BTreeMap<String, Value>, String> {
     let value: Value = serde_json::from_str(config).map_err(|_| "MCP 配置须为 JSON".to_string())?;
     let servers = value
         .get("mcpServers")
@@ -91,7 +97,8 @@ fn parse_servers(config: &str) -> Result<BTreeMap<String, Value>, String> {
     if servers.len() > 64 {
         return Err("最多 64 个 MCP 服务".into());
     }
-    for (name, server) in servers {
+    let mut servers = servers.clone();
+    for (name, server) in &mut servers {
         if name.is_empty()
             || name.len() > 80
             || !name
@@ -99,6 +106,9 @@ fn parse_servers(config: &str) -> Result<BTreeMap<String, Value>, String> {
                 .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
         {
             return Err("服务名仅可包含字母、数字、下划线和连字符".into());
+        }
+        if agy {
+            antigravity::normalize(server)?;
         }
         let fields = server.as_object().ok_or("MCP 服务须为对象")?;
         if fields.keys().any(|k| {
@@ -188,10 +198,7 @@ fn parse_servers(config: &str) -> Result<BTreeMap<String, Value>, String> {
             }
         }
     }
-    Ok(servers
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect())
+    Ok(servers.into_iter().collect())
 }
 
 #[tauri::command]
@@ -207,11 +214,21 @@ pub fn tools_save(
     disabled: Vec<String>,
 ) -> Result<Value, String> {
     let root = client_root(&app, &client)?;
-    let mut value = load(&root)?;
-    value.servers = parse_servers(&config)?;
+    save_settings(&root, &client, &config, screen, &disabled)
+}
+
+fn save_settings(
+    root: &Path,
+    client: &str,
+    config: &str,
+    screen: bool,
+    disabled: &[String],
+) -> Result<Value, String> {
+    let mut value = load(root)?;
+    value.servers = parse_config(config, client == "agy")?;
     // Validate per-client differences before persisting, without launching any service.
     for server in value.servers.values() {
-        native_server(server, &client)?;
+        native_server(server, client)?;
     }
     value.screen = screen;
     if screen
@@ -225,12 +242,16 @@ pub fn tools_save(
     for item in &mut value.items {
         item.enabled = !disabled.contains(&item.id);
         if item.enabled && item.kind == "plugin" {
+            if client == "agy" {
+                antigravity::plugin_marker(&root.join("components").join(&item.id))?;
+                continue;
+            }
             for server in plugin_mcp(&root.join("components").join(&item.id))?.values() {
-                native_server(server, &client)?;
+                native_server(server, client)?;
             }
         }
     }
-    save(&root, &value)?;
+    save(root, &value)?;
     Ok(public(value))
 }
 
@@ -249,8 +270,8 @@ fn collect_files(
             continue;
         }
         let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        if metadata.is_symlink() {
-            return Err("组件含符号链接；请准备单独副本".into());
+        if !crate::agy::safe_path(directory, &path) {
+            return Err("组件含符号链接或目录联接，请准备单独副本".into());
         }
         if metadata.is_dir() {
             collect_files(root, &path, files, size)?;
@@ -300,13 +321,16 @@ pub fn tools_import(
     kind: String,
 ) -> Result<Value, String> {
     let root = client_root(&app, &client)?;
-    let source = PathBuf::from(path)
-        .canonicalize()
-        .map_err(|_| "组件目录不存在")?;
+    import_directory(&root, &client, Path::new(&path), kind)
+}
+
+fn import_directory(root: &Path, client: &str, path: &Path, kind: String) -> Result<Value, String> {
+    let source = path.canonicalize().map_err(|_| "组件目录不存在")?;
     let marker = match kind.as_str() {
         "skill" => "SKILL.md",
         "plugin" if client == "claude" => ".claude-plugin/plugin.json",
-        _ => return Err("Codex 暂支持 MCP 与 Skills，完整插件仅支持 Claude".into()),
+        "plugin" if client == "agy" => antigravity::plugin_marker(&source)?,
+        _ => return Err("请选择此客户端支持的技能或插件目录".into()),
     };
     if !source.join(marker).is_file() {
         return Err(format!("所选目录须包含 {marker}"));
@@ -325,10 +349,13 @@ pub fn tools_import(
     }
     let id = format!("{kind}-{}", &format!("{:x}", hash.finalize())[..16]);
     let destination = root.join("components").join(&id);
+    if !crate::agy::safe_path(root, &destination) {
+        return Err("组件副本路径无效".into());
+    }
     if !destination.exists() {
         copy_component(&source, &destination)?;
     }
-    let mut value = load(&root)?;
+    let mut value = load(root)?;
     if !value.items.iter().any(|item| item.id == id) {
         let name = source
             .file_name()
@@ -385,7 +412,7 @@ pub fn tools_import(
             slug,
             command,
         });
-        save(&root, &value)?;
+        save(root, &value)?;
     }
     Ok(public(value))
 }
@@ -394,6 +421,9 @@ fn native_server(server: &Value, client: &str) -> Result<Value, String> {
     let mut item = server.as_object().ok_or("MCP 配置无效")?.clone();
     let transport = item.remove("type");
     item.remove("enabled");
+    if client == "agy" {
+        return antigravity::native_server(item, transport);
+    }
     if client == "codex" {
         if transport.as_ref().and_then(Value::as_str) == Some("sse") {
             return Err("Codex 不支持旧 SSE MCP；请使用 Streamable HTTP".into());
@@ -516,6 +546,9 @@ fn plugin_mcp(component: &Path) -> Result<BTreeMap<String, Value>, String> {
 }
 
 pub fn apply(root: &Path, home: &Path, client: &str) -> Result<Vec<String>, String> {
+    if !crate::agy::safe_path(root.parent().unwrap_or(root), &root.join("tools.json")) {
+        return Err("工作台工具配置路径无效".into());
+    }
     if !root.join("tools.json").exists() {
         return Ok(vec![]);
     }
@@ -532,6 +565,10 @@ pub fn apply(root: &Path, home: &Path, client: &str) -> Result<Vec<String>, Stri
             return Err("screen 名称已被自定义 MCP 使用；请重命名或停用内置屏幕读取".into());
         }
         servers.insert("workbench_screen".into(), json!({"command": std::env::current_exe().map_err(|e| e.to_string())?, "args":["--screen-mcp"]}));
+    }
+    if client == "agy" {
+        antigravity::apply(root, home, servers, &value.items)?;
+        return Ok(vec![]);
     }
     let mut args = vec![];
     let mut selected = vec![];

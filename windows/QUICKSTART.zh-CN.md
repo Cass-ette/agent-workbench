@@ -2,7 +2,7 @@
 
 首次打开会提示 Codex / Claude 权限设置。推荐 Codex「项目内写入，允许联网」和 Claude「标准审批」，以后从侧栏「权限设置」更改。高权限选项须明确确认；本次设置不授予 Windows 管理员权限，系统 CLI 沿用原配置。详见[权限与工具能力](../docs/agent-permissions.zh-CN.md)。
 
-侧栏「工具与插件」可分别配置私有 MCP、导入技能和 Claude 插件，也可启用主屏幕读取。导入组件默认停用，确认保存后供之后的工作台会话加载；外部配置保持原样。详见[工具接入](../docs/tool-bridge.zh-CN.md)。
+打开侧栏「工具与插件」，选择 Claude、Codex 或 Antigravity，分别配置私有 MCP、导入技能或启用主屏幕读取。Claude 和 Antigravity 还可导入各自的本地插件。导入后默认停用，勾选所需组件、核对并保存，下次新建、恢复或创建分支时生效。「系统 CLI」保留原配置。详见[工具接入](../docs/tool-bridge.zh-CN.md)。
 
 Agent 工作台把 Claude Code、Codex 和 Antigravity 放在同一窗口的独立终端标签页中，让每个任务记住模型、网关和项目。模型通过 API 调用，工作台本身不提供免费模型额度。
 
@@ -17,7 +17,7 @@ Agent 工作台把 Claude Code、Codex 和 Antigravity 放在同一窗口的独�
 3. 提前安装准备使用的客户端，安装后重新打开工作台，让它读取更新后的 PATH：
    - [Claude Code 官方安装说明](https://code.claude.com/docs/en/setup)。
    - [Codex CLI 官方安装说明](https://developers.openai.com/codex/cli/)。
-   - Antigravity 用户需安装 Google 的 Windows 版 CLI。确认在 PowerShell 中能运行 `agy --version`，并将 `agy.exe` 所在目录加入 PATH。只使用其他客户端时无需安装。
+   - Antigravity 用户需安装 Google 的 Windows 版 CLI。将 `agy.exe`、`agy.cmd` 或 `agy.ps1` 所在目录加入 PATH，在 PowerShell 中确认能运行 `agy --version`。只使用其他客户端时无需安装。
 4. 普通使用无需 Rust、Visual Studio 或源码构建。源码 ZIP 不能当作 Windows 安装包运行。
 
 ## 第一次启动任务

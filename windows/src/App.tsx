@@ -38,18 +38,12 @@ import { ToolBridge } from "./ToolBridge";
 import { installImagePaste } from "./TerminalClipboard";
 import { reorderSessions, tabDropTarget } from "./SessionOrder";
 import { ConversationPane, phaseLabel, useSessionActivity } from "./SessionActivity";
-import claudeIcon from "./assets/harness_claude.png";
-import codexIcon from "./assets/harness_codex.png";
-import agyIcon from "./assets/harness_agy.png";
+import { ClientPicker, clients, clientName, type ClientKind } from "./ClientPicker";
 import { AppearancePicker, terminalTheme, useAppearance } from "./Appearance";
 import type { ResolvedTheme } from "./Appearance";
 import type { AgentPermissions } from "./AgentPermissions";
 import type { UsageSnapshot } from "./UsagePanel";
 
-const clients = ["claude", "codex", "agy"] as const;
-type ClientKind = typeof clients[number];
-const clientName = { claude: "Claude Code", codex: "Codex", agy: "Antigravity" };
-const clientIcon = { claude: claudeIcon, codex: codexIcon, agy: agyIcon };
 type AgyProtocol = "openai" | "genai";
 type SessionMode = "new" | "continue" | "resume";
 type LaunchScope = "workbench" | "system";
@@ -835,12 +829,7 @@ function App() {
             <div className={`setup-grid ${launchScope === "system" ? "system-scope" : ""}`}>
               <div className="field client-field">
                 <label>客户端</label>
-                <div className="segmented-control" role="group" aria-label="选择客户端">
-                  {clients.map(client => <button key={client} aria-label={clientName[client]} title={clientName[client]}
-                    aria-pressed={config.client === client} onClick={() => selectClient(client)}>
-                    <img src={clientIcon[client]} width="18" height="18" alt="" draggable={false} data-client={client} />
-                  </button>)}
-                </div>
+                <ClientPicker client={config.client} select={selectClient} />
               </div>
 
               <div className="field scope-field">
@@ -1099,7 +1088,7 @@ function App() {
         setNotice(`已填入 ${command}；确认输入框内容后按回车，生效情况由 CLI 确认。`);
         return true;
       }} />}
-      {showTools && <ToolBridge close={() => setShowTools(false)} />}
+      {showTools && <ToolBridge initialClient={config.client} close={() => setShowTools(false)} />}
       {loaded && showPermissions && <AgentPermissionDialog settings={agentPermissions} close={() => setShowPermissions(false)} save={(settings: AgentPermissions) => {
         try {
           window.localStorage.setItem(permissionStorageKey, JSON.stringify(settings));

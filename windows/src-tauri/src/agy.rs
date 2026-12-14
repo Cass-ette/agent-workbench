@@ -59,7 +59,7 @@ impl Origin {
 }
 
 // Reject directory junctions as well as symlinks in workbench-managed paths.
-fn safe_path(home: &Path, path: &Path) -> bool {
+pub(super) fn safe_path(home: &Path, path: &Path) -> bool {
     if !path.starts_with(home) {
         return false;
     }
@@ -146,7 +146,7 @@ fn find_cli(dirs: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf, String> 
         }
     }
     Err(
-        "找不到 agy.exe 或 agy.cmd，请先安装 Antigravity CLI 并将其添加到 PATH，然后重启工作台。"
+        "找不到 agy.exe、agy.cmd 或 agy.ps1，请先安装 Antigravity CLI 并将其添加到 PATH，然后重启工作台。"
             .into(),
     )
 }
@@ -238,6 +238,8 @@ fn prepare_with_cli(
         &home.join(PROJECT),
         br#"{"id":"default-cli-project","name":"CLI Project","projectResources":{}}"#,
     )?;
+    // Validate tools before making a branch. System CLI launches never go through here.
+    crate::tools::apply(&root.join("tools/agy"), &home, "agy")?;
     let mut shell = CommandBuilder::new("powershell.exe");
     shell.env_clear();
     for name in [
@@ -662,6 +664,45 @@ mod tests {
             first.join("agy.exe")
         );
         assert!(find_cli([PathBuf::from("relative")]).is_err());
+    }
+
+    #[test]
+    fn tools_follow_private_launch_resume_and_branch_only() {
+        let f = Fixture::new();
+        let mut request = f.request();
+        let root = f.0.join("tools/agy");
+        fs::create_dir_all(&root).unwrap();
+        let settings = root.join("tools.json");
+        fs::write(&settings, r#"{"screen":true}"#).unwrap();
+        let (shell, _, _) = f.launch(&request, None, false);
+        let home = PathBuf::from(shell.get_env("HOME").unwrap());
+        let path = home.join(".gemini/config/mcp_config.json");
+        let read = |path: &Path| {
+            serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap()
+        };
+        assert_eq!(
+            read(&path)["mcpServers"]["workbench_screen"]["args"][0],
+            "--screen-mcp"
+        );
+        let workspace = PathBuf::from(&request.workspace);
+        f.seed(&home, &workspace);
+        let row = history::scan_workspace(&f.0, &workspace).pop().unwrap();
+        request.session_mode = "resume".into();
+        fs::write(&settings, "{}").unwrap();
+        f.launch(&request, Some(&row), false);
+        assert_eq!(read(&path)["mcpServers"], serde_json::json!({}));
+        fs::write(&settings, r#"{"screen":true}"#).unwrap();
+        request.profile_id = "p2".into();
+        let (branch, cmd, _) = f.launch(&request, Some(&row), true);
+        let target = PathBuf::from(branch.get_env("HOME").unwrap());
+        assert_ne!(target, home);
+        assert_eq!(
+            read(&target.join(".gemini/config/mcp_config.json"))["mcpServers"]["workbench_screen"]
+                ["args"][0],
+            "--screen-mcp"
+        );
+        assert!(read(&path)["mcpServers"].get("workbench_screen").is_none());
+        assert!(!cmd.contains("--screen-mcp") && !cmd.contains("dummy-key"));
     }
 
     #[test]

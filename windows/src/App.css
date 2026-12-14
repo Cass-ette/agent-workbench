@@ -253,6 +253,25 @@ button { color: inherit; }
 .dialog-security svg { flex: 0 0 auto; margin-top: 1px; color: var(--ctp-green); }
 .dialog-error { padding: 8px 9px; color: var(--ctp-red); border: 1px solid var(--ctp-red); border-radius: 4px; background: color-mix(in srgb, var(--ctp-red) 12%, var(--ctp-base)); font-size: 11px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
+.profile-dialog.tools-dialog { width: min(580px, 100%); min-width: 0; gap: 12px; font-size: 13px; line-height: 1.5; }
+.tools-dialog .segmented-control { flex: none; }
+.tools-dialog .segmented-control button, .tools-import button { display: flex; align-items: center; justify-content: center; gap: 7px; font-size: 12px; }
+.tools-dialog .segmented-control img { border-radius: 4px; object-fit: contain; }
+.tools-dialog fieldset { margin: 0; border: 0; padding: 0; min-width: 0; min-height: 0; overflow-y: auto; }
+.tools-dialog p { color: var(--ctp-muted); font-size: 12px; margin: 4px 0 0; overflow-wrap: anywhere; }
+.tools-dialog fieldset p { margin-bottom: 14px; }
+.tools-dialog fieldset p:last-child { margin-bottom: 0; }
+.tools-dialog textarea { padding: 8px; font: 12px/1.5 var(--mono); resize: vertical; min-height: 80px; background: var(--ctp-mantle); border: 1px solid var(--line); border-radius: 5px; color: var(--ctp-text); }
+.tools-dialog label:not(.field) { display: flex; align-items: flex-start; gap: 7px; overflow-wrap: anywhere; }
+.tools-dialog input[type="checkbox"] { flex: none; margin: 3px 0; accent-color: var(--ctp-accent); }
+.tools-dialog fieldset label + label, .tools-dialog .tools-import + label { margin-top: 7px; }
+.tools-dialog label small { color: var(--ctp-muted); font-family: var(--mono); }
+.tools-dialog .tools-import { display: flex; flex-wrap: wrap; gap: 8px; }
+.tools-dialog > label { padding-top: 10px; border-top: 1px solid var(--line); }
+.tools-dialog [role=status] { color: var(--ctp-text); }
+@media (max-width: 465px) {
+  .tools-dialog .segmented-control button span { display: none; }
+}
 .history-dialog { width: min(620px, 100%); }
 .history-dialog h2 { margin: 0; font-size: 16px; }
 .history-heading-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }

@@ -1006,9 +1006,8 @@ function App() {
                   </button>}
                 {activeSession?.client === "codex" && !activeSession.chat && <div className="segmented-control view-switch" role="group" aria-label="会话视图">
                   <button aria-pressed={!activeSession.conversation} onClick={() => showConversation(activeSession.id, false)}>终端</button>
-                  <button aria-pressed={!!activeSession.conversation} title="只读对话" onClick={() => showConversation(activeSession.id, true)}>对话</button>
+                  <button aria-pressed={!!activeSession.conversation} title="在当前终端中查看并继续对话" onClick={() => showConversation(activeSession.id, true)}>对话</button>
                 </div>}
-                {activeSession?.conversation && <small>只读</small>}
                 {activeSession && activeSession.client !== "agy" && !activeSession.chat && !activeSession.conversation && activeSession.exitCode === null &&
                   <button className="secondary-button" onClick={() => {
                     if (activeSession.client !== "agy") setReasoningTarget({ id: activeSession.id, client: activeSession.client });
@@ -1108,8 +1107,12 @@ function App() {
                   canReceiveInput={canReceiveInput}
                 />
               ))}
-              {activeSession?.conversation && <ConversationPane key={activeSession.id} sessionId={activeSession.id}
-                running={activeSession.exitCode === null} back={() => showConversation(activeSession.id, false)} />}
+              {sessions.map(session => session.client === "codex" && !session.chat &&
+                <ConversationPane key={session.id} sessionId={session.id} model={session.model}
+                  active={session.id === selectedSessionId && !!session.conversation}
+                  remoteControl={!!activity.activity.get(session.id)?.remote_control}
+                  running={session.exitCode === null && !closingIds.includes(session.id)}
+                  back={() => showConversation(session.id, false)} />)}
             </div>
           </section>
 

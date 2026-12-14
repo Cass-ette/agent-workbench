@@ -857,7 +857,7 @@ final class ManagerModel: ObservableObject {
         if op == "ping" { return ["schema": 1] }
         guard let backend else { throw RemoteWorkbenchError.invalid("电脑工作台正在读取配置") }
         if op == "state" {
-            return ["schema": 1, "platform": "macos", "clients": ClientKind.allCases.map(\.rawValue), "capabilities": ["sessions", "observe", "conversation", "chat-v1", "launch", "system-cli", "official-codex", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
+            return ["schema": 1, "platform": "macos", "clients": ClientKind.allCases.map(\.rawValue), "capabilities": ["sessions", "observe", "conversation", "conversation-send", "chat-v1", "launch", "system-cli", "official-codex", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
                     "profiles": profiles.map { ["id": $0.id, "name": $0.name, "gateway": $0.gateway ?? defaultGateway, "model_catalog_url": $0.model_catalog_url ?? ""] },
                     "workspace": workspace, "workspaces": workspaces, "client": activeClient.rawValue,
                     "profile_id": selectedProfileID, "model": selectedModel,
@@ -982,11 +982,12 @@ final class ManagerModel: ObservableObject {
             return try await chat.remote(request, sessionID: id.uuidString, client: clientID)
         }
         switch op {
-        case "conversation":
-            guard session.isRunning else { throw RemoteWorkbenchError.invalid("电脑会话已结束，请刷新") }
-            return try RemoteConversation.response(sessionID: text("session_id"),
-                transcript: session.client == .codex ? activity(session).transcript : nil,
-                openedAt: session.openedAt, ifRevision: text("if_revision"))
+        case "conversation", "conversation-send":
+            return try await RemoteConversation.handle(request, sending: op == "conversation-send",
+                                                        session: session, activity: activity(session)) { submission in
+                let data = try await backend.run(["codex-queue-stdin"], stdin: JSONEncoder().encode(submission))
+                return try JSONDecoder().decode(TerminalConversation.Receipt.self, from: data)
+            }
         case "attachment":
             _ = try session.control.replay.requireControl(clientID)
             return try remoteAttachments.receive(request, session: text("session_id"), owner: clientID)
@@ -1072,14 +1073,16 @@ final class ManagerModel: ObservableObject {
         return session.chat != nil || conversationTabs.contains(session.id)
     }
 
-    func replyInTerminal(_ session: TerminalSession, thread: String) async {
+    func replyInTerminal(_ session: TerminalSession, thread: String,
+                         resume: TerminalConversation.PausedInput? = nil) async {
         guard selectedTerminal === session, conversationTabs.contains(session.id),
               activity(session).transcript?.id == thread,
               !session.control.replay.hasRemoteControl,
               let terminal = TranscriptRequest(session) else { return }
-        await session.conversation.submit(to: terminal, thread: thread) { [backend] request in
+        await session.conversation.submit(to: terminal, thread: thread, resume: resume) { [backend] request in
             guard let backend else { throw BackendError(message: "后端尚未就绪。") }
-            let data = try await backend.run(["codex-queue-stdin"], stdin: JSONEncoder().encode(request))
+            let action = resume == nil ? "codex-queue-stdin" : "codex-queue-start-stdin"
+            let data = try await backend.run([action], stdin: JSONEncoder().encode(request))
             return try JSONDecoder().decode(TerminalConversation.Receipt.self, from: data)
         }
     }

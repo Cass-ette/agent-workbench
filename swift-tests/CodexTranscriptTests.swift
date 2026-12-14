@@ -94,10 +94,32 @@ final class CodexTranscriptTests: XCTestCase {
 
         """)
         XCTAssertEqual(try read().phase, .interrupted)
+        let legacyStop = try XCTUnwrap(read().interruptedTurnID)
+        XCTAssertTrue(legacyStop.hasPrefix("offset-"))
+        try append("{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n")
+        XCTAssertNotEqual(try read().interruptedTurnID, legacyStop)
         XCTAssertEqual(try read().messages.map(\.text), ["继续", "回答", "继续"])
         try append("{\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_rolled_back\",\"num_turns\":1}}\n")
         XCTAssertEqual(try read().messages, first.messages)
         XCTAssertEqual(try read().phase, .unknown)
+    }
+
+    func testOnlyTheCurrentInterruptedTurnCanBeResumed() throws {
+        try append("""
+        {"type":"event_msg","payload":{"type":"task_started","turn_id":"A"}}
+        {"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"other"}}
+
+        """)
+        XCTAssertNil(try read().interruptedTurnID)
+        try append("{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\",\"turn_id\":\"A\"}}\n")
+        XCTAssertEqual(try read().interruptedTurnID, "A")
+        try append("""
+        {"type":"event_msg","payload":{"type":"turn_started","turn_id":"B"}}
+        {"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"A"}}
+
+        """)
+        XCTAssertNil(try read().interruptedTurnID)
+        XCTAssertEqual(try read().phase, .working)
     }
 
     func testNoInternalRowsOrGuessedStatus() throws {

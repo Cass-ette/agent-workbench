@@ -270,6 +270,89 @@ class CodexQueueTests(unittest.TestCase):
                              + (["thread/queue/add"] if loaded else []))
             self.popen.assert_not_called()
 
+    def interrupted(self, *replies, resume=False):
+        path = Path(self.target["path"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(dict(type="event_msg", payload=dict(type="turn_aborted", turn_id="t1"))) + "\n")
+        self.target["endpoint"] = ("test", 10)
+        packets = iter([self.init_reply, dict(id=3, result=dict(data=[self.thread])), *replies])
+        self.calls = []
+
+        def submit(_, send):
+            return send(lambda data: self.calls.append(json.loads(data)), lambda: next(packets, None) or eof())
+
+        def eof():
+            raise EOFError()
+
+        with patch.object(BACKEND.codex_live, "submit", side_effect=submit):
+            return BACKEND.codex_queue_message(dict(self.request, interrupted_turn_id="t1", require_live=True),
+                                               start_only=resume)
+
+    def test_interrupted_send_starts_only_newly_queued_head_once(self):
+        receipt = self.interrupted(dict(id=4, result=dict(data=[])),
+                                   dict(id=2, result=dict(queuedSubmission=self.ack)),
+                                   dict(id=5, result=dict(data=[self.ack])),
+                                   dict(id=6, result=dict(turn=dict(id="t2"))))
+        self.assertEqual(receipt, dict(input_id=self.token, thread_id=self.thread))
+        self.assertEqual([p["method"] for p in self.calls[3:]],
+                         ["thread/queue/list", "thread/queue/add", "thread/queue/list", "thread/queue/start"])
+        self.assertEqual(self.calls[-1]["params"], dict(threadId=self.thread, queuedSubmissionId="queued"))
+        self.popen.assert_not_called()
+
+    def test_continue_uses_existing_id_without_adding_a_second_copy(self):
+        receipt = self.interrupted(dict(id=4, result=dict(data=[self.ack])),
+                                   dict(id=6, result=dict(turn=dict(id="t2"))), resume=True)
+        self.assertEqual(receipt["input_id"], self.token)
+        self.assertEqual([p["method"] for p in self.calls[3:]], ["thread/queue/list", "thread/queue/start"])
+        self.assertEqual(self.calls[-1]["params"]["queuedSubmissionId"], "queued")
+
+    def test_interrupted_preserves_new_draft_when_earlier_input_is_waiting(self):
+        earlier = dict(self.ack, clientUserMessageId=self.thread, input=[dict(type="text", text="earlier")])
+        receipt = self.interrupted(dict(id=4, result=dict(data=[earlier])))
+        self.assertEqual(receipt["paused_head"], dict(input_id=self.thread, text="earlier"))
+        self.assertEqual([p["method"] for p in self.calls[3:]], ["thread/queue/list"])
+        for data in ([], [earlier], [dict(earlier, clientUserMessageId=self.token)],
+                     [dict(self.ack, input=[dict(type="image")])]):
+            with self.assertRaises(RuntimeError):
+                self.interrupted(dict(id=4, result=dict(data=data)), resume=True)
+            self.assertEqual([p["method"] for p in self.calls[3:]], ["thread/queue/list"])
+
+    def test_lost_start_response_or_changed_queue_keeps_add_receipt(self):
+        for head, reply in (([self.ack], None), ([self.ack], dict(id=6, error=dict(code=-32601))),
+                            ([], None), ([dict(self.ack, id="changed")], None)):
+            receipt = self.interrupted(dict(id=4, result=dict(data=[])),
+                                       dict(id=2, result=dict(queuedSubmission=self.ack)),
+                                       dict(id=5, result=dict(data=head)), reply)
+            self.assertEqual(receipt["input_id"], self.token)
+            self.assertTrue(receipt["queue_notice"])
+            methods = [p["method"] for p in self.calls]
+            self.assertEqual(methods.count("thread/queue/add"), 1)
+            self.assertEqual(methods.count("thread/queue/start"), int(head == [self.ack]))
+
+    def test_interrupted_requires_live_endpoint_and_current_turn(self):
+        for flags in (dict(require_live=True), dict(interrupted_turn_id="t1")):
+            with self.assertRaises(RuntimeError):
+                BACKEND.codex_queue_message(dict(self.request, **flags))
+        self.popen.assert_not_called()
+        with patch.object(BACKEND, "_same_interruption", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "状态已经变化"):
+                self.interrupted()
+            self.assertEqual(self.calls[-1]["method"], "thread/loaded/list")
+        path = Path(self.target["path"])
+        self.assertTrue(BACKEND._same_interruption(path, "t1"))
+        self.assertFalse(BACKEND._same_interruption(path, "t2"))
+        with path.open("a") as stream:
+            stream.write(json.dumps(dict(type="event_msg", payload=dict(type="task_started"))) + "\n")
+        self.assertFalse(BACKEND._same_interruption(path, "t1"))
+        with path.open("ab") as stream:
+            row = b'{"type":"event_msg","payload":{"type":"turn_aborted"}}\n'
+            old = stream.tell()
+            stream.write(row)
+            latest = stream.tell()
+            stream.write(row)
+        self.assertFalse(BACKEND._same_interruption(path, f"offset-{old}"))
+        self.assertTrue(BACKEND._same_interruption(path, f"offset-{latest}"))
+
     def test_live_queue_rechecks_socket_owner_before_sending(self):
         with patch.object(BACKEND.codex_live, "_peer", return_value=103), \
                 patch.object(BACKEND.codex_live, "LocalQueue") as queue:

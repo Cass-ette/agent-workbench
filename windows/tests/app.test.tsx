@@ -392,15 +392,16 @@ describe("工作会话配置", () => {
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("stop_terminal", { sessionId: "single" }));
   });
 
-  it("Codex 可以在同一标签切换为只读对话，隐藏终端不接收输入", async () => {
+  it("Codex 在同一标签图形对话发送到原队列，隐藏终端不接收输入", async () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
     const normalInvoke = invoke.getMockImplementation()!;
     invoke.mockImplementation(async (command: string, args: any) => {
       if (command === "start_terminal") return { id: "codex-session", title: "Codex", workspace: "C:\\test-project" };
       if (command === "codex_transcript") return {
-        id: "codex-session",
-        messages: [{ id: "m1", role: "assistant", text: "只读回复" }],
+        id: "thread", phase: "completed",
+        messages: [{ id: "m1", role: "assistant", text: "## 原线程回复\n\n$x^2$" }],
       };
+      if (command === "codex_queue_message") return { thread_id: args.threadId, input_id: args.inputId };
       return normalInvoke(command, args);
     });
     await openApp();
@@ -408,10 +409,24 @@ describe("工作会话配置", () => {
     fireEvent.click(screen.getByRole("button", { name: "新建会话" }));
     await screen.findByRole("tab");
     fireEvent.click(screen.getByRole("button", { name: "对话", exact: true }));
-    expect(await screen.findByText("只读回复")).toBeTruthy();
-    expect(screen.getByText("只读")).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "原线程回复" })).toBeTruthy();
+    expect(document.querySelector(".chat-markdown .katex")).toBeTruthy();
+    const editor = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "对话输入框" });
+    fireEvent.change(editor, { target: { value: "继续" } });
+    fireEvent.keyDown(editor, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(editor, { key: "Enter", shiftKey: true });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    await screen.findByText(/已排队 · 等待/);
+    fireEvent.change(editor, { target: { value: "下一条" } });
     fireEvent.click(screen.getByRole("button", { name: "终端", exact: true }));
-    expect(screen.queryByText("只读回复")).toBeNull();
+    expect(screen.queryByText("原线程回复")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "对话", exact: true }));
+    const again = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "对话输入框" });
+    expect(again.value).toBe("下一条");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "发送消息" }).disabled).toBe(true);
+    expect(invoke.mock.calls.filter(([cmd]) => ["write_terminal", "codex_queue_message"].includes(cmd))).toEqual([
+      ["codex_queue_message", { sessionId: "codex-session", threadId: "thread", inputId: expect.any(String), text: "继续" }],
+    ]);
   });
 
   it("运行列表把未读回复和明确的客户端状态列为待处理", async () => {

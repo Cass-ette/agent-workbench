@@ -191,7 +191,7 @@ def local_network_bypass(environment):
     return ",".join(dict.fromkeys(entries))
 
 
-def launch_spec(payload, home=None, bundle=None):
+def launch_spec(payload, home=None, bundle=None, conversation=None):
     import agent_reasoning
     effort = agent_reasoning.normalize(payload.get("reasoning_effort"))
     home = Path(home or Path.home())
@@ -385,6 +385,10 @@ def launch_spec(payload, home=None, bundle=None):
         elif mode == "resume":
             raise ValueError("请先选择要恢复的 Antigravity 对话")
     elif client == "codex":
+        if conversation is not None and not chat and config.parent == parent and not config.is_symlink():
+            # Only the launcher knows the actual profile/branch, including
+            # after proot clears CODEX_HOME from the parent environment.
+            conversation.update(home=config.resolve(), workspace=workspace.resolve())
         if not same_config or not (config / "config.toml").is_file():
             previous = (config / "config.toml").read_text() if (config / "config.toml").is_file() else ""
             private_write(config / "config.toml", "model = " + json.dumps(model) + '\nmodel_provider = "workbench_gateway"\n' + agent_reasoning.config_line(effort, previous) + 'sandbox_mode = "workspace-write"\n\n[model_providers.workbench_gateway]\nname = "Workbench gateway"\nwire_api = "responses"\nenv_key = "WORKBENCH_GATEWAY_KEY"\nbase_url = ' + json.dumps(gateway if uri.path else gateway + "/v1") + "\n")
@@ -462,7 +466,8 @@ def launch_spec(payload, home=None, bundle=None):
 
 class Session:
     def __init__(self, payload, bundle=None):
-        args, env, workspace = launch_spec(payload, bundle=bundle)
+        self.conversation = {}
+        args, env, workspace = launch_spec(payload, bundle=bundle, conversation=self.conversation)
         self.id = uuid.uuid4().hex
         self.lock = threading.Lock()
         self.output, self.base, self.exit_code = bytearray(), 0, None
@@ -867,7 +872,12 @@ class Handler(BaseHTTPRequestHandler):
                     session_class = ChatSession if payload.get("chat") is True else Session
                     session = session_class(payload, bundle=self.server.bundle)
                     self.server.sessions[session.id] = session
-                return self.reply(201, {"id": session.id, "chat": True} if isinstance(session, ChatSession) else {"id": session.id})
+                created = {"id": session.id}
+                if isinstance(session, ChatSession):
+                    created["chat"] = True
+                elif session.conversation:
+                    created["conversation"] = True
+                return self.reply(201, created)
             pairing = re.fullmatch(r"/ssh-pairing/([0-9a-f-]{36})", uri.path)
             if self.command == "DELETE" and pairing:
                 pairing_id = str(uuid.UUID(pairing.group(1)))
@@ -878,7 +888,7 @@ class Handler(BaseHTTPRequestHandler):
                     if directory.is_dir() and not any(directory.iterdir()):
                         directory.rmdir()
                 return self.reply(200, {"ok": True})
-            match = re.fullmatch(r"/sessions/([0-9a-f]{32})(/input|/resize|/terminate|/chat)?", uri.path)
+            match = re.fullmatch(r"/sessions/([0-9a-f]{32})(/input|/resize|/terminate|/chat|/conversation)?", uri.path)
             if not match: return self.reply(404, {"error": "接口不存在"})
             session = self.server.sessions.get(match.group(1))
             if session is None: return self.reply(404, {"error": "终端不存在，Termux 可能已重启"})
@@ -891,6 +901,11 @@ class Handler(BaseHTTPRequestHandler):
                     session.stop()
                     return self.reply(200, {"stopping": True})
                 return self.reply(405, {"error": "该操作仅用于终端"})
+            if self.command == "POST" and match.group(2) == "/conversation":
+                if not isinstance(session, Session) or not session.conversation:
+                    return self.reply(405, {"error": "当前终端不支持对话视图"})
+                from local_conversation import snapshot
+                return self.reply(200, snapshot(session, payload.get("if_revision")))
             if self.command == "GET" and not match.group(2):
                 return self.reply(200, session.snapshot(int(parse_qs(uri.query).get("after", [0])[0])))
             if self.command == "DELETE" and not match.group(2):

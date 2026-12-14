@@ -160,6 +160,9 @@ impl Replay {
     pub fn has_remote_control(&self) -> bool {
         !self.owner.is_empty() && self.expires.is_some_and(|t| t > Instant::now())
     }
+    pub(super) fn controls_input(&self, client: &str) -> bool {
+        self.owner == client && self.has_remote_control()
+    }
     pub fn append(&mut self, bytes: &[u8]) {
         if !bytes.is_empty() { self.note_activity(); }
         self.bytes.extend(bytes);
@@ -461,7 +464,7 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
         let config = state.config.lock().map_err(|_| "配置不可用")?.clone();
         let sessions = session_rows(&state)?;
         return Ok(
-            json!({"schema":1,"platform":"windows","clients":["claude","codex","agy"],"capabilities":["sessions","observe","conversation","chat-v1","launch","system-cli","official-codex","history","history-archive","history-projects","history-project-archive","reasoning-effort","models","attachments"],
+            json!({"schema":1,"platform":"windows","clients":["claude","codex","agy"],"capabilities":["sessions","observe","conversation","conversation-send","chat-v1","launch","system-cli","official-codex","history","history-archive","history-projects","history-project-archive","reasoning-effort","models","attachments"],
             "profiles":config.profiles,"workspace":config.workspace,"workspaces":[],"profile_id":config.selected_profile_id,
             "client":config.client,"model":config.model,"permissions":config.remote_permissions,"sessions":sessions}),
         );
@@ -659,8 +662,16 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
         .get(id)
         .cloned()
         .ok_or("电脑会话已结束或不存在，请刷新")?;
-    if op == "conversation" {
-        return handle.conversation.remote(id, text("if_revision"));
+    if matches!(op, "conversation" | "conversation-send") {
+        let controls = request["read_only"] != true &&
+            handle.replay.lock().map_err(|_| "终端控制状态不可用")?.controls_input(client_id);
+        if op == "conversation" {
+            return handle.conversation.remote(id, text("if_revision"), controls);
+        }
+        if !controls {
+            return Err("请先接续并控制这条电脑会话。".into());
+        }
+        return crate::terminal_queue::remote_send(handle, id, client_id, &request);
     }
     let mut replay = handle.replay.lock().map_err(|_| "终端输出不可用")?;
     match op {

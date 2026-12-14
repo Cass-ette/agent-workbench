@@ -27,6 +27,7 @@ struct TranscriptRequest: Encodable {
 struct TranscriptTarget: Decodable, Equatable, Sendable {
     let path: String
     let id: String
+    var live: Bool?
 }
 
 struct VerifiedTranscript: Equatable, Sendable {

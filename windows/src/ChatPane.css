@@ -56,3 +56,31 @@
 .chat-approval pre, .chat-approval p { margin: 8px 0 0; max-height: 12vh; overflow-y: auto; white-space: pre-wrap; }
 .chat-approval pre { font: 12px/1.6 var(--mono); }
 .chat-approval > div { justify-content: flex-end; }
+.chat-markdown { min-width: 0; white-space: normal; line-height: 1.7; }
+.chat-markdown [data-url] { cursor: pointer; color: var(--ctp-accent); text-decoration: underline; text-underline-offset: 3px; }
+.chat-markdown :is(strong, h1, h2, h3, h4, h5, h6, th) { font-weight: 600; }
+.chat-markdown :is(h1, h2, h3, h4, h5, h6) { font-size: 1em; line-height: 1.45; margin: 1.2em 0 .45em; }
+.chat-markdown h1 { font-size: 1.36em; }
+.chat-markdown h2 { font-size: 1.2em; }
+.chat-markdown h3 { font-size: 1.09em; }
+.chat-markdown :is(p, ol, ul, blockquote, .chat-table, .chat-code, .math-display) { margin: .7em 0; }
+.chat-markdown > :first-child, .chat-markdown blockquote > :first-child { margin-top: 0; }
+.chat-markdown > :last-child, .chat-markdown blockquote > :last-child { margin-bottom: 0; }
+.chat-markdown li + li { margin-top: .25em; }
+.chat-markdown :is(ol, ul) { padding-left: 1.55em; }
+.chat-markdown li::marker { color: var(--ctp-muted); }
+.chat-markdown hr { margin: 1.4em 0; border: 0; border-top: 1px solid var(--line); }
+.chat-markdown blockquote { color: var(--ctp-muted); border-left: 3px solid var(--ctp-surface1); padding-left: 14px; }
+.chat-table, .chat-markdown .math-display { overflow-x: auto; max-width: 100%; }
+.chat-table table { border-collapse: collapse; min-width: 100%; }
+.chat-table th { background: var(--ctp-mantle); }
+.chat-table :is(th, td) { text-align: left; padding: 7px 11px; border: 1px solid var(--ctp-surface1); min-width: 5em; overflow-wrap: normal; }
+.chat-markdown .math-display { display: block; padding: 5px 0; }
+.chat-markdown .math-display .katex-display { margin: 0; width: max-content; min-width: 100%; }
+.chat-markdown .math-inline .katex { font-size: 1.1em; }
+.chat-markdown .math-source { white-space: pre-wrap; }
+.chat-markdown .chat-code pre { tab-size: 4; }
+.chat-pane .chat-queue-notice { display: flex; align-items: center; gap: 12px; color: var(--ctp-muted); font-size: 13px; }
+.chat-queue-notice > div { flex: 1; min-width: 0; }
+.chat-queue-notice p { margin: 0; color: var(--ctp-text); white-space: pre-wrap; max-height: 5em; overflow: auto; }
+.chat-queue-notice button { background: none; color: var(--ctp-accent); border: 0; padding: 4px; }

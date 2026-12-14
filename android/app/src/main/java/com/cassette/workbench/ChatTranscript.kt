@@ -1,0 +1,156 @@
+package com.cassette.workbench
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.util.Base64
+import android.webkit.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import org.json.JSONArray
+import org.json.JSONObject
+
+private const val ORIGIN = "https://appassets.androidplatform.net/ChatMarkdown/"
+private const val PAGE = ORIGIN + "mobile.html"
+private val font = Regex("""vendor/fonts/KaTeX_[A-Za-z0-9]+-[A-Za-z]+\.woff2""")
+
+internal fun chatAssetType(url: String): String? {
+    if (!url.startsWith(ORIGIN)) return null
+    return when (val path = url.removePrefix(ORIGIN)) {
+        "mobile.html" -> "text/html"
+        "chat.css", "vendor/katex.min.css" -> "text/css"
+        "mobile.js", "chat.js", "math.js", "vendor/katex.min.js", "vendor/markdown-it.min.js" -> "application/javascript"
+        else -> if (font.matches(path)) "font/woff2" else null
+    }
+}
+
+internal fun commonMessages(previous: List<RemoteMessage>, next: List<RemoteMessage>): Int {
+    val size = minOf(previous.size, next.size)
+    return (0 until size).firstOrNull { previous[it] != next[it] } ?: size
+}
+
+/** One offline renderer per visible conversation. No JS access to the terminal or the app. */
+@SuppressLint("SetJavaScriptEnabled", "ViewConstructor")
+private class TranscriptView(context: Context, private val failed: () -> Unit, val bottom: (Boolean) -> Unit) :
+    WebView(context) {
+    private var ready = false
+    private var previous: List<RemoteMessage> = emptyList()
+    private var palette: WorkbenchPalette? = null
+    private var latest: List<RemoteMessage> = emptyList()
+    private var latestPalette: WorkbenchPalette? = null
+    private var lastJump = 0
+
+    init {
+        settings.apply {
+            javaScriptEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            blockNetworkLoads = true
+            cacheMode = WebSettings.LOAD_NO_CACHE
+        }
+        setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        setOnScrollChangeListener { _, _, _, _, _ -> bottom(!canScrollVertically(1)) }
+        webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
+                val url = request.url.toString()
+                val mime = chatAssetType(url) ?: return WebResourceResponse("text/plain", null, null)
+                val data = try { context.assets.open("ChatMarkdown/" + url.removePrefix(ORIGIN)) }
+                    catch (_: java.io.IOException) { null }
+                return WebResourceResponse(mime, if (mime.startsWith("font/")) null else "UTF-8", data)
+            }
+            override fun onPageFinished(view: WebView, url: String) {
+                if (url == PAGE) {
+                    ready = true
+                    render()
+                }
+            }
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                failed()
+                return true
+            }
+        }
+        loadUrl(PAGE)
+    }
+
+    fun update(messages: List<RemoteMessage>, colors: WorkbenchPalette, jump: Int) {
+        latest = messages
+        latestPalette = colors
+        render()
+        if (jump != lastJump) {
+            lastJump = jump
+            if (ready) evaluateJavascript("window.followChat()", null)
+        }
+    }
+
+    private fun render() {
+        val colors = latestPalette ?: return
+        if (!ready || (palette == colors && previous == latest)) return
+        val keep = commonMessages(previous, latest)
+        val rows = JSONArray()
+        for (i in keep until latest.size) {
+            val row = latest[i]
+            rows.put(JSONObject().put("role", row.role).put("text", row.text))
+        }
+        val patch = JSONObject().put("keep", keep).put("messages", rows)
+            .put("colors", JSONObject(colors.colors)).put("title", clientLabel("codex"))
+        if (palette == null) {
+            val icon = resources.openRawResource(R.drawable.harness_codex).use { it.readBytes() }
+            patch.put("icon", Base64.encodeToString(icon, Base64.NO_WRAP))
+        }
+        previous = latest
+        palette = colors
+        evaluateJavascript("window.patchChat($patch)") { result ->
+            if (result != "true") failed()
+            else post { bottom(!canScrollVertically(1)) }
+        }
+    }
+}
+
+@Composable internal fun ChatTranscript(
+    session: TerminalSession, messages: List<RemoteMessage>, truncated: Boolean, jump: Int,
+    reportBottom: (Boolean) -> Unit, modifier: Modifier = Modifier,
+) = key(session.id, session.remoteTarget, session.remoteId) {
+    val palette = LocalWorkbenchPalette.current
+    var fallback by remember { mutableStateOf(false) }
+    var bottom by remember { mutableStateOf(true) }
+    var extraJump by remember { mutableIntStateOf(0) }
+    val report by rememberUpdatedState(reportBottom)
+    LaunchedEffect(bottom) { report(bottom) }
+    Column(modifier) {
+        if (truncated) Text("仅显示最近的消息", style = MaterialTheme.typography.labelSmall)
+        Box(Modifier.fillMaxWidth().weight(1f)) {
+            if (fallback) {
+                val list = rememberLazyListState()
+                LaunchedEffect(jump, extraJump) { list.scrollToItem(0) }
+                LaunchedEffect(list) { snapshotFlow { !list.canScrollBackward }.collect { bottom = it } }
+                LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,
+                    verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.Top)) {
+                    items(messages.asReversed()) { message ->
+                        Column { ChatMessage(session.client, message) }
+                    }
+                }
+            } else {
+                AndroidView(
+                    factory = { TranscriptView(it, { fallback = true }, { bottom = it }) },
+                    modifier = Modifier.fillMaxSize(),
+                    onRelease = { it.destroy() },
+                    update = { it.update(messages, palette, jump + extraJump) },
+                )
+            }
+            if (!bottom) FilledTonalIconButton(onClick = { extraJump++ },
+                modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp)) {
+                Icon(Icons.Outlined.KeyboardArrowDown, "回到最新消息")
+            }
+        }
+    }
+}

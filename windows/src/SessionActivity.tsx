@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { ArrowDown, Eye, TerminalSquare } from "lucide-react";
+import { ArrowDown, ArrowUp, Eye, TerminalSquare } from "lucide-react";
+import { Reply } from "./ChatPane";
+import icon from "./assets/harness_codex.png";
 
 export interface TerminalActivity {
   id: string;
@@ -83,25 +85,51 @@ export function useSessionActivity(sessions: Tab[], selected: string, listOpen: 
 
 interface Transcript {
   id: string;
+  phase: TerminalActivity["phase"];
+  received_inputs?: string[];
   messages: { id: string; role: "user" | "assistant"; text: string }[];
 }
 
-// This pane is keyed by the terminal instance. A late result cannot populate another tab.
-export function ConversationPane({ sessionId, running, back }: {
-  sessionId: string; running: boolean; back: () => void;
+interface Receipt { thread_id: string; input_id: string }
+interface Pending extends Receipt { text: string }
+
+// Each terminal instance owns its draft. Revalidate the thread when switching back
+// from the terminal, where the TUI can change threads independently of its tab.
+export function ConversationPane({ sessionId, running, active, remoteControl, model, back }: {
+  sessionId: string; running: boolean; active: boolean; remoteControl: boolean;
+  model: string; back: () => void;
 }) {
   const [data, setData] = useState<Transcript | null>();
   const [failed, setFailed] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [pending, setPending] = useState<Pending>();
+  const [issue, setIssue] = useState("");
+  const [writing, setWriting] = useState(false);
+  const [following, setFollowing] = useState(true);
+  const [overdue, setOverdue] = useState(false);
   const scroll = useRef<HTMLDivElement>(null);
-  const following = useRef(true);
-  const [showLatest, setShowLatest] = useState(false);
+  const field = useRef<HTMLTextAreaElement>(null);
+  const submitting = useRef(false);
+  const owner = useRef("");
+
   useEffect(() => {
+    if (!active || !running) {
+      setData(undefined);
+      return;
+    }
     let cancelled = false;
     let timer: number | undefined;
     const refresh = async () => {
       try {
         const next = await invoke<Transcript | null>("codex_transcript", { sessionId });
         if (cancelled) return;
+        if (next && next.id !== owner.current) {
+          owner.current = next.id;
+          setDraft("");
+          setIssue("");
+          setPending(undefined);
+          setFollowing(true);
+        }
         setData(next ?? null);
         setFailed(false);
       } catch {
@@ -109,41 +137,107 @@ export function ConversationPane({ sessionId, running, back }: {
         setData(null);
         setFailed(true);
       }
-      if (running) timer = window.setTimeout(refresh, 2000);
+      timer = window.setTimeout(refresh, 550);
     };
     void refresh();
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [sessionId, running]);
+  }, [sessionId, running, active]);
+
+  useEffect(() => {
+    if (!pending) return;
+    const timer = window.setTimeout(() => setOverdue(true), 15000);
+    return () => window.clearTimeout(timer);
+  }, [pending]);
+  useEffect(() => {
+    if (pending && data?.id === pending.thread_id && data.received_inputs?.includes(pending.input_id)) {
+      setPending(undefined);
+    }
+  }, [data, pending]);
 
   const latest = data?.messages[data.messages.length - 1]?.id;
   useLayoutEffect(() => {
-    if (scroll.current && following.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [latest]);
+    if (active && following && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+  }, [latest, active, following]);
   useLayoutEffect(() => {
-    following.current = true;
-    if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-    setShowLatest(false);
-  }, [data?.id]);
+    if (!field.current) return;
+    field.current.style.height = "auto";
+    field.current.style.height = field.current.scrollHeight + "px";
+  }, [active, draft, data?.id]);
+  useEffect(() => { if (active) field.current?.focus(); }, [active, data?.id]);
 
-  return <section className="conversation-pane" aria-label="Codex 只读对话">
-    {data?.messages.length ? <div ref={scroll} className="conversation-log" tabIndex={0} onScroll={e => {
-      const el = e.currentTarget;
-      following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
-      setShowLatest(!following.current);
-    }}>
-      {data.messages.map(message => <article key={message.id}>
-        <strong className={message.role}>{message.role === "user" ? "你" : "Codex"}</strong>
-        <div dir="auto">{message.text}</div>
-      </article>)}
-    </div> : <div className="terminal-empty">
+  const interrupted = data?.phase === "interrupted";
+  const known = data?.phase === "completed" || data?.phase === "failed" || data?.phase === "working";
+  const tooLong = draft.length > 16384 || new TextEncoder().encode(draft).length > 16384;
+  const canSend = active && running && data?.id && known && draft.trim() && !tooLong &&
+    !remoteControl && !pending && !writing;
+  async function send() {
+    if (!canSend || !data || submitting.current) return;
+    submitting.current = true;
+    setWriting(true);
+    setIssue("");
+    const threadId = data.id;
+    const inputId = crypto.randomUUID();
+    try {
+      const result = await invoke<Receipt>("codex_queue_message", { sessionId, threadId, inputId, text: draft });
+      if (owner.current !== threadId) return;
+      if (result?.thread_id !== threadId || result.input_id !== inputId) throw new Error();
+      setDraft(before => before === draft ? "" : before);
+      setOverdue(false);
+      setPending({ thread_id: threadId, input_id: inputId, text: draft });
+      setFollowing(true);
+    } catch (e) {
+      if (owner.current === threadId) setIssue(typeof e === "string" ? e : "未确认是否已排队，请先在原终端核对，避免重复发送。");
+    } finally {
+      submitting.current = false;
+      setWriting(false);
+    }
+  }
+  if (!active) return null;
+  const status = writing ? "正在提交…" : tooLong ? "消息超过 16 KiB" :
+    remoteControl ? "移动端正在控制" : interrupted ? "已中断，请回终端继续" :
+    !known ? "请在终端确认当前状态" : pending ? "等待原会话接收" :
+    data?.phase === "working" ? "处理中 · Enter 排队" : "Enter 发送 · Shift + Enter 换行";
+  return <section className="chat-pane" aria-label="终端图形对话">
+    {data && running ? <>
+      <div ref={scroll} className="chat-scroll" tabIndex={0} onScroll={e => {
+        const el = e.currentTarget;
+        setFollowing(el.scrollHeight - el.scrollTop - el.clientHeight < 40);
+      }}>
+        {data.messages.length ? <div className="chat-log">
+          {data.messages.map(row => row.role === "user"
+            ? <article key={row.id} className="chat-user" dir="auto">{row.text}</article>
+            : <Reply key={row.id} text={row.text} />)}
+        </div> : <div className="chat-welcome"><img width="26" src={icon} alt="" />还没有可显示的消息</div>}
+      </div>
+      <div className="chat-bottom">
+        {!following && <button className="chat-latest" title="回到最新消息" onClick={() => setFollowing(true)}><ArrowDown size={16} /></button>}
+        {issue && <p role="alert">{issue}</p>}
+        {pending && <div className="chat-queue-notice" role="status">
+          <div>{interrupted ? "原会话已中断，队列可能暂停。请回终端核对，勿重复发送。" :
+            overdue ? "仍未收到原会话回执，请回终端核对。" : "已排队 · 等待原会话接收"}
+            <p>{pending.text}</p></div>
+          {(overdue || interrupted) && <button title="只收起提示，不撤回或重发消息" onClick={() => setPending(undefined)}>已核对</button>}
+          <button onClick={back}>返回终端</button>
+        </div>}
+        <div className="chat-composer">
+          <textarea ref={field} value={draft} rows={1} aria-label="对话输入框" placeholder="继续当前对话…"
+            onChange={e => setDraft(e.currentTarget.value)} onKeyDown={e => {
+              if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
+              e.preventDefault();
+              if (!e.repeat) void send();
+            }} />
+          <div>
+            <img width="17" src={icon} alt="" /><span>{model || "Codex"}</span>
+            {(!known || remoteControl || issue) && !pending && <button className="chat-reclaim" onClick={back}>返回终端</button>}
+            <small role="status">{status}</small>
+            <button className="chat-submit" aria-label="发送消息" title="发送至当前终端会话" onClick={() => void send()} disabled={!canSend}><ArrowUp size={19} /></button>
+          </div>
+        </div>
+      </div>
+    </> : <div className="terminal-empty">
       <Eye size={20} />
-      <strong>{failed ? "对话读取失败" : data === undefined ? "正在读取对话…" :
-        data ? "还没有可显示的消息" : "尚未确认当前会话"}</strong>
+      <strong>{!running ? "终端已结束" : failed ? "对话读取失败" : data === undefined ? "正在读取对话…" : "尚未确认当前会话"}</strong>
       <button onClick={back}><TerminalSquare size={14} />返回终端</button>
     </div>}
-    {showLatest && <button className="icon-button latest-message" title="回到最新消息"
-      onClick={() => { if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight; }}>
-      <ArrowDown size={16} />
-    </button>}
   </section>;
 }

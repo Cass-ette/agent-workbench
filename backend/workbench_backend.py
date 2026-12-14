@@ -1124,12 +1124,59 @@ def codex_transcript_targets(rows):
     return result
 
 
-def codex_queue_message(request):
+def _same_interruption(path, expected):
+    """A stop is a boundary. Do not wake a different or more recent stop."""
+    with Path(path).open("rb") as stream:
+        length = stream.seek(0, os.SEEK_END)
+        start = max(0, length - 256 * 1024)
+        stream.seek(start)
+        data = stream.read(256 * 1024)
+    if not data.endswith(b"\n"):
+        return False
+    position = length
+    for line in reversed(data.splitlines(keepends=True)[int(start > 0):]):
+        position -= len(line)
+        if b"event_msg" not in line:
+            continue
+        row = json.loads(line)
+        if row.get("type") != "event_msg":
+            continue
+        event = row["payload"]
+        kind = event.get("type")
+        if kind == "turn_aborted":
+            return (event.get("turn_id") or f"offset-{position}") == expected
+        if kind in ("task_started", "turn_started", "task_complete", "turn_complete",
+                    "turn_failed", "thread_rolled_back"):
+            return False
+    return False
+
+
+def _queue_head(rpc, thread, seq):
+    rows = rpc("thread/queue/list", dict(threadId=thread, limit=1), seq)["data"]
+    if not rows:
+        return None
+    item = rows[0]
+    inputs = item["input"]
+    if (not isinstance(item.get("id"), str) or not item["id"]
+            or not isinstance(item.get("clientUserMessageId"), str)
+            or not history_module()._valid_id(item["clientUserMessageId"])
+            or len(inputs) != 1 or inputs[0].get("type") != "text" or inputs[0].get("text_elements")
+            or not isinstance(inputs[0].get("text"), str) or not inputs[0]["text"].strip()
+            or len(inputs[0]["text"].encode()) > 16384):
+        raise RuntimeError("队首含无法核对的内容，未操作队列。请回到原终端检查。")
+    return item["id"], dict(input_id=item["clientUserMessageId"], text=inputs[0]["text"])
+
+
+def codex_queue_message(request, *, start_only=False):
     """Submit to the verified TUI's own queue. Never resume a second writer or send PTY keys."""
     if not isinstance(request, dict):
         raise RuntimeError("无效的会话请求。")
     row, thread = request.get("terminal"), request.get("thread_id")
     text, token = request.get("text"), request.get("input_id")
+    interrupted = request.get("interrupted_turn_id")
+    if (start_only or interrupted is not None) and (
+            not isinstance(interrupted, str) or not interrupted or len(interrupted) > 128):
+        raise RuntimeError("无法确认中断的轮次，请刷新对话。")
     if (not isinstance(row, dict) or not isinstance(row.get("pid"), int) or row["pid"] < 2
             or not isinstance(row.get("instance"), str) or not row["instance"]
             or not isinstance(thread, str) or not history_module()._valid_id(thread)
@@ -1144,6 +1191,10 @@ def codex_queue_message(request):
         raise RuntimeError("未确认原会话，消息未发送。请返回终端检查。")
     home = next(p.parent for p in Path(target["path"]).parents if p.name == "sessions")
     endpoint = target.get("endpoint")
+    if request.get("require_live") and not endpoint:
+        raise RuntimeError("未找到原终端的实时连接，消息未发送。")
+    if interrupted and not endpoint:
+        raise RuntimeError("原终端已中断，当前连接不支持启动队列。消息未发送，请在原终端操作。")
 
     def send(write, receive):
         def rpc(method, params, seq=None):
@@ -1170,12 +1221,41 @@ def codex_queue_message(request):
             loaded = rpc("thread/loaded/list", {}, 3)
             if thread not in loaded["data"]:
                 raise RuntimeError("当前终端已切换会话，消息未发送。")
-        result = rpc("thread/queue/add", dict(threadId=thread, clientUserMessageId=token,
-                                              input=[dict(type="text", text=text, text_elements=[])]), 2)
-        item = result["queuedSubmission"]
-        if item.get("clientUserMessageId") != token or not item.get("id"):
-            raise ValueError()
-        return dict(thread_id=thread, input_id=token)
+        receipt = dict(thread_id=thread, input_id=token)
+        if interrupted:
+            if not _same_interruption(target["path"], interrupted):
+                raise RuntimeError("对话状态已经变化，请刷新后核对原会话。")
+            head = _queue_head(rpc, thread, 4)
+            if start_only:
+                if not head or head[1] != dict(input_id=token, text=text):
+                    raise RuntimeError("队首消息已变化，未启动其他消息。请在原终端核对。")
+                queued_id = head[0]
+            elif head:
+                return dict(receipt, paused_head=head[1], queue_notice="有更早的待发消息，已保留当前草稿。")
+        if not start_only:
+            result = rpc("thread/queue/add", dict(threadId=thread, clientUserMessageId=token,
+                                                  input=[dict(type="text", text=text, text_elements=[])]), 2)
+            item = result["queuedSubmission"]
+            if item.get("clientUserMessageId") != token or not item.get("id"):
+                raise ValueError()
+            queued_id = item["id"]
+        if interrupted:
+            # Interrupted Codex threads intentionally ignore queue/add. Only
+            # start the exact FIFO head on an explicit user gesture. A race
+            # with automatic dispatch must never enqueue a second copy.
+            try:
+                if not start_only and _queue_head(rpc, thread, 5) != (
+                        queued_id, dict(input_id=token, text=text)):
+                    return dict(receipt, queue_notice="队列已变化，正在等待原会话确认，请勿重复发送。")
+                if not _same_interruption(target["path"], interrupted):
+                    return dict(receipt, queue_notice="对话状态已变化，消息已入队，请勿重复发送。")
+                started = rpc("thread/queue/start",
+                              dict(threadId=thread, queuedSubmissionId=queued_id), 6)
+                if not started["turn"]["id"]:
+                    raise ValueError()
+            except (KeyError, TypeError, AttributeError, ValueError, EOFError, OSError, RuntimeError):
+                return dict(receipt, queue_notice="消息已入队，尚未确认启动。可继续发送原消息，请勿重新输入。")
+        return receipt
 
     try:
         if endpoint:
@@ -1795,7 +1875,7 @@ def main():
         "profile-models", "add-profile-stdin", "remove-profile", "set-gateway-stdin",
         "set-profile-gateway-stdin", "launch", "codex-launch", "agy-launch", "agy-history",
         "tools-get", "tools-save", "tools-import",
-        "screen-probe", "codex-transcripts-stdin", "codex-queue-stdin", "codex-official-status",
+        "screen-probe", "codex-transcripts-stdin", "codex-queue-stdin", "codex-queue-start-stdin", "codex-official-status",
         "codex-official-login", "codex-official-logout", "codex-official-launch",
     ])
     parser.add_argument("--terminal-pid", type=int, default=0)
@@ -1824,10 +1904,12 @@ def main():
         parser.error("图形对话目前只支持在工作台新建 Codex 会话。")
     if arguments.action == "codex-transcripts-stdin":
         targets = codex_transcript_targets(json.load(sys.stdin))
-        print(json.dumps({k: {"path": v["path"], "id": v["id"]} for k, v in targets.items()}))
+        print(json.dumps({k: {"path": v["path"], "id": v["id"], "live": bool(v.get("endpoint"))}
+                          for k, v in targets.items()}))
         return 0
-    if arguments.action == "codex-queue-stdin":
-        print(json.dumps(codex_queue_message(json.load(sys.stdin))))
+    if arguments.action in ("codex-queue-stdin", "codex-queue-start-stdin"):
+        print(json.dumps(codex_queue_message(json.load(sys.stdin),
+                                            start_only=arguments.action == "codex-queue-start-stdin")))
         return 0
     migrate_legacy_layout()
     if arguments.action == "codex-official-launch":

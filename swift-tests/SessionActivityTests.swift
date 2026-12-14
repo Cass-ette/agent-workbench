@@ -127,6 +127,140 @@ final class SessionActivityTests: XCTestCase {
     }
 
     @MainActor
+    func testRolloutAcknowledgementBeforeLostReceiptPreservesOnlyNewerDraft() async throws {
+        let spec = TerminalLaunchSpec(executable: "/bin/cat", arguments: [], workspace: NSTemporaryDirectory(), environment: [])
+        let session = TerminalSession(client: .codex, profile: nil, model: "test", workspace: spec.workspace,
+                                      sessionMode: .resume, gateway: "", launchSpec: spec)
+        let view = FileDropTerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 400), options: TerminalOptions())
+        session.control.attach(view)
+        view.startProcess(executable: spec.executable, args: [], environment: ["TERM=xterm-256color"])
+        defer { session.stop() }
+        let row = try XCTUnwrap(TranscriptRequest(session))
+        let chat = session.conversation
+        let thread = UUID().uuidString.lowercased()
+        chat.observe(.init(id: thread, snapshot: .init(phase: .working)))
+        for newer in ["", "后续草稿"] {
+            chat.draft = "已收到的消息"
+            await chat.submit(to: row, thread: thread) { input in
+                chat.observe(.init(id: thread, snapshot: .init(receivedInputs: [input.input_id])))
+                if !newer.isEmpty { chat.draft = newer }
+                throw URLError(.networkConnectionLost)
+            }
+            XCTAssertEqual(chat.draft, newer)
+            XCTAssertTrue(chat.error.isEmpty)
+            XCTAssertTrue(chat.queued.isEmpty)
+            XCTAssertFalse(chat.pending)
+        }
+        chat.draft = "未确认的消息"
+        await chat.submit(to: row, thread: thread) { _ in throw URLError(.networkConnectionLost) }
+        XCTAssertEqual(chat.draft, "未确认的消息")
+        XCTAssertFalse(chat.error.isEmpty)
+    }
+
+    @MainActor
+    func testInterruptedQueueStartsOnlyTheOriginalHeadOnExplicitAction() async throws {
+        let spec = TerminalLaunchSpec(executable: "/bin/cat", arguments: [], workspace: NSTemporaryDirectory(), environment: [])
+        let session = TerminalSession(client: .codex, profile: nil, model: "test", workspace: spec.workspace,
+                                      sessionMode: .resume, gateway: "", launchSpec: spec)
+        let view = FileDropTerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 400), options: TerminalOptions())
+        session.control.attach(view)
+        view.startProcess(executable: spec.executable, args: [], environment: ["TERM=xterm-256color"])
+        defer { session.stop() }
+        let row = try XCTUnwrap(TranscriptRequest(session))
+        let chat = session.conversation
+        let thread = UUID().uuidString.lowercased()
+        chat.observe(.init(id: thread, snapshot: .init(phase: .working)))
+        for text in ["继续", "第二条"] {
+            chat.draft = text
+            await chat.submit(to: row, thread: thread) { request in
+                XCTAssertNil(request.interrupted_turn_id)
+                return .init(thread_id: thread, input_id: request.input_id)
+            }
+        }
+        let head = try XCTUnwrap(chat.queued.first)
+        chat.observe(.init(id: thread, snapshot: .init(phase: .interrupted, interruptedTurnID: "stopped")))
+        let paused = try XCTUnwrap(chat.pausedInput)
+        XCTAssertEqual(paused.id, head.input_id)
+        XCTAssertNil(chat.starting)
+        chat.draft = "保留草稿"
+        XCTAssertFalse(chat.canSend)
+        await chat.submit(to: row, thread: thread) { _ in XCTFail("Duplicate add"); throw CancellationError() }
+        await chat.submit(to: row, thread: thread, resume: paused) { request in
+            XCTAssertEqual(request.input_id, head.input_id)
+            XCTAssertEqual(request.text, head.text)
+            XCTAssertEqual(request.interrupted_turn_id, "stopped")
+            await chat.submit(to: row, thread: thread, resume: paused) { _ in XCTFail("Double click"); throw CancellationError() }
+            return .init(thread_id: thread, input_id: request.input_id)
+        }
+        XCTAssertEqual(chat.starting, paused)
+        XCTAssertEqual(chat.draft, "保留草稿")
+        XCTAssertEqual(chat.queued.count, 2)
+        await chat.submit(to: row, thread: thread, resume: paused) { _ in XCTFail("Already started"); throw CancellationError() }
+        chat.observe(.init(id: thread, snapshot: .init(phase: .working, receivedInputs: [head.input_id])))
+        XCTAssertNil(chat.pausedInput)
+        XCTAssertNil(chat.starting)
+        XCTAssertTrue(chat.canSend)
+        XCTAssertEqual(chat.queued.map(\.text), ["第二条"])
+        chat.observe(.init(id: thread, snapshot: .init(phase: .interrupted, interruptedTurnID: "later")))
+        await chat.submit(to: row, thread: thread, resume: paused) { _ in XCTFail("Stale button"); throw CancellationError() }
+        XCTAssertNil(chat.starting)
+    }
+
+    @MainActor
+    func testNewInputAfterInterruptionKeepsReceiptOrPriorHeadAndDraft() async throws {
+        let spec = TerminalLaunchSpec(executable: "/bin/cat", arguments: [], workspace: NSTemporaryDirectory(), environment: [])
+        let session = TerminalSession(client: .codex, profile: nil, model: "test", workspace: spec.workspace,
+                                      sessionMode: .resume, gateway: "", launchSpec: spec)
+        let view = FileDropTerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 400), options: TerminalOptions())
+        session.control.attach(view)
+        view.startProcess(executable: spec.executable, args: [], environment: ["TERM=xterm-256color"])
+        defer { session.stop() }
+        let row = try XCTUnwrap(TranscriptRequest(session))
+        let chat = session.conversation
+        let thread = UUID().uuidString.lowercased()
+        chat.observe(.init(id: thread, snapshot: .init(phase: .interrupted)))
+        chat.draft = "继续"
+        await chat.submit(to: row, thread: thread) { request in
+            XCTAssertEqual(request.interrupted_turn_id, "unknown")
+            return .init(thread_id: thread, input_id: request.input_id, queue_notice: "无法确认启动")
+        }
+        XCTAssertTrue(chat.draft.isEmpty)
+        XCTAssertEqual(chat.queued.count, 1)
+        XCTAssertEqual(chat.queueNotice, "无法确认启动")
+        XCTAssertNil(chat.starting)
+        let id = try XCTUnwrap(chat.pausedInput?.id)
+        chat.observe(.init(id: thread, snapshot: .init(phase: .working, receivedInputs: [id])))
+        XCTAssertNil(chat.queueNotice)
+        XCTAssertTrue(chat.queued.isEmpty)
+
+        chat.observe(.init(id: thread, snapshot: .init(phase: .interrupted, interruptedTurnID: "new")))
+        chat.draft = "新输入"
+        let old = UUID().uuidString.lowercased()
+        await chat.submit(to: row, thread: thread) { request in
+            XCTAssertEqual(request.interrupted_turn_id, "new")
+            let data = Data("""
+            {"thread_id":"\(thread)","input_id":"\(request.input_id)","queue_notice":"已暂停",
+             "paused_head":{"input_id":"\(old)","text":"先前的消息"}}
+            """.utf8)
+            return try JSONDecoder().decode(TerminalConversation.Receipt.self, from: data)
+        }
+        XCTAssertEqual(chat.draft, "新输入")
+        XCTAssertEqual(chat.queueNotice, "已暂停")
+        XCTAssertEqual(chat.queued.map(\.text), ["先前的消息"])
+        XCTAssertFalse(chat.canSend)
+        let head = try XCTUnwrap(chat.pausedInput)
+        await chat.submit(to: row, thread: thread, resume: head) { request in
+            XCTAssertEqual(request.input_id, old)
+            chat.observe(.init(id: thread, snapshot: .init(phase: .working, receivedInputs: [old])))
+            return .init(thread_id: thread, input_id: request.input_id, queue_notice: "消息已经开始")
+        }
+        XCTAssertTrue(chat.queued.isEmpty)
+        XCTAssertNil(chat.queueNotice)
+        XCTAssertTrue(chat.canSend)
+        XCTAssertEqual(chat.draft, "新输入")
+    }
+
+    @MainActor
     func testVisibleTranscriptReceivesAppendAndReceiptWithoutAnotherScan() async throws {
         let monitor = TranscriptMonitor()
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -4,7 +4,6 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -32,7 +31,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 @Composable internal fun ChatLaunchChoice(chat: Boolean, select: (Boolean) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -122,9 +120,8 @@ private fun ChatTab.title(session: TerminalSession): String =
     val state = tab.snapshot
     val remote = session.remoteTarget.isNotEmpty()
     val online = model.chatOnline(session)
-    val list = rememberLazyListState()
-    val atEnd by remember { derivedStateOf { !list.canScrollBackward } }
-    val scope = rememberCoroutineScope()
+    var atEnd by remember { mutableStateOf(false) }
+    var jump by remember { mutableIntStateOf(0) }
     val focus = LocalFocusManager.current
     val act: (ChatAction) -> Unit = { model.actOnChat(session.id, it) }
 
@@ -132,7 +129,13 @@ private fun ChatTab.title(session: TerminalSession): String =
         if (!online || state?.closed == true) return@LaunchedEffect
         while (true) {
             model.actOnChat(session.id, ChatAction.State)
-            delay(if (model.chat(session.id).error.isBlank()) 800 else 3200)
+            val current = model.chat(session.id)
+            delay(when {
+                current.error.isNotBlank() -> 3200L
+                remote -> 800L
+                current.snapshot?.active == true || current.pending != null -> 200L
+                else -> 500L
+            })
         }
     }
     val reply = if (remote) model.remoteWorkbench?.tasks?.firstOrNull { it.id == session.remoteId }?.replyId else null
@@ -156,31 +159,16 @@ private fun ChatTab.title(session: TerminalSession): String =
             }
         }
         val messages = state?.messages.orEmpty()
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,
-                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.Top)) {
-                if (state != null && state.diff.isNotBlank()) item { key(state.lastInputId) { ChatChanges(state.diff) } }
-                val activities = state?.activities.orEmpty()
-                if (activities.isNotEmpty() && messages.lastOrNull()?.role != "assistant") item {
-                    key(state?.lastInputId) { ChatActivities(activities) }
-                }
-                items(messages.size) { offset ->
-                    val message = messages[messages.lastIndex - offset]
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (offset == 0 && activities.isNotEmpty() && message.role == "assistant")
-                            key(state?.lastInputId) { ChatActivities(activities) }
-                        ChatMessage(session.client, message)
-                    }
-                }
-                if (messages.size == 64) item {
-                    Text("显示最近 64 条消息", style = MaterialTheme.typography.labelSmall)
+        ChatTranscript(session, messages, messages.size == 64, jump, { atEnd = it },
+            Modifier.weight(1f).fillMaxWidth())
+        if (state != null && (state.diff.isNotBlank() || state.activities.isNotEmpty())) {
+            key(state.lastInputId) {
+                Column(Modifier.fillMaxWidth().heightIn(max = 168.dp).verticalScroll(rememberScrollState())
+                    .padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (state.activities.isNotEmpty()) ChatActivities(state.activities)
+                    if (state.diff.isNotBlank()) ChatChanges(state.diff)
                 }
             }
-            if (!atEnd) FilledTonalIconButton(
-                onClick = { scope.launch { list.animateScrollToItem(0) } },
-                modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp),
-            ) { Icon(Icons.Outlined.KeyboardArrowDown, "回到最新消息") }
         }
         val error = when {
             !online -> if (remote) "同步已暂停，请返回工作区连接对应电脑" else "同步已暂停，请返回工作区连接 Termux"
@@ -203,7 +191,7 @@ private fun ChatTab.title(session: TerminalSession): String =
         }
         ChatComposer(session.client, tab, online, { model.editChat(session.id, it) }) { action ->
             act(action)
-            if (action is ChatAction.Send) scope.launch { list.scrollToItem(0) }
+            if (action is ChatAction.Send) jump++
         }
     }
 }
@@ -292,7 +280,7 @@ private fun ChatTab.title(session: TerminalSession): String =
     }
 }
 
-@Composable private fun ChatMessage(client: String, message: RemoteMessage) {
+@Composable internal fun ChatMessage(client: String, message: RemoteMessage) {
     if (message.role == "user") {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
             SelectionContainer {

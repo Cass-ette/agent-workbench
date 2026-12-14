@@ -1,6 +1,6 @@
 # Offline chat rendering
 
-The macOS app bundles these MIT-licensed browser distributions. The npm tarballs were verified against the registry's SHA-512 integrity values before extraction.
+All three clients bundle these MIT-licensed browser distributions. The npm tarballs were verified against the registry's SHA-512 integrity values before extraction.
 
 | Package | Archive integrity | License |
 | --- | --- | --- |

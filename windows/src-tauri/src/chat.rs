@@ -608,7 +608,7 @@ pub(super) fn action(
 
 // Start the workbench in helper mode. The helper waits for job assignment
 // before starting the CLI, which inherits the pipes without a shell relay.
-fn command(
+pub(super) fn command(
     context: &official::Context,
     workspace: &Path,
     key: Option<&str>,
@@ -620,9 +620,6 @@ fn command(
         "--listen".into(),
         "stdio://".into(),
     ];
-    if key.is_none() {
-        args.extend(official::FLAGS.iter().map(|s| s.to_string()));
-    }
     args.extend(options);
     let mut command = Command::new(std::env::current_exe()?);
     command
@@ -723,6 +720,9 @@ pub(super) fn launch(
     let gate = job.gate_name().to_owned();
     #[cfg(not(windows))]
     let gate = String::new();
+    if official {
+        options.splice(..0, official::FLAGS.iter().map(|s| s.to_string()));
+    }
     let mut child = command(&context, workspace, key.as_deref(), options, &gate)
         .map_err(|_| "找不到工作台程序")?
         .spawn()

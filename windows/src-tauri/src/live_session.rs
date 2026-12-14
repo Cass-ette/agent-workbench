@@ -1,4 +1,4 @@
-//! A read-only projection of a single live Codex terminal. Paths and process
+//! A verified projection of a single live Codex terminal. Paths and process
 //! identities stay in the backend; callers only select an existing tab.
 #![cfg_attr(not(windows), allow(dead_code))]
 use crate::{AppState, TerminalHandle, history, transcript};
@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, Weak},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Mutex, OnceLock, Weak},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Serialize)]
@@ -20,17 +20,29 @@ pub(crate) struct Conversation {
 }
 
 #[derive(Default)]
-pub(crate) struct View(Mutex<Option<(Conversation, Option<String>)>>);
+pub(crate) struct View {
+    projection: Mutex<Option<(Conversation, Option<String>)>>,
+    pub(super) watch: OnceLock<Watch>,
+    pub(super) submitting: Mutex<()>,
+    foreground: Mutex<Option<Instant>>,
+}
 
-impl View {
-    // Mobile readers may request a bounded public projection of the same
-    // verified tab. They cannot choose a rollout path or modify input control.
-    pub(super) fn remote(&self, tab: &str, if_revision: &str) -> Result<Value, String> {
-        let guard = self.0.lock().map_err(|_| "对话状态不可用")?;
-        let Some((conversation, reply)) = guard.as_ref() else {
-            return Ok(json!({"session_id":tab, "available":false}));
-        };
-        let snapshot = &conversation.snapshot;
+impl Conversation {
+    fn reply_since(&self, opened: SystemTime) -> Option<String> {
+        let opened = opened
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        self.snapshot
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant" && m.timestamp.is_some_and(|time| time >= opened))
+            .map(|m| format!("{:x}", Sha256::digest(m.id.as_bytes())))
+    }
+
+    fn page(&self, tab: &str, if_revision: &str, controls: bool, reply: Option<&String>) -> Value {
+        let snapshot = &self.snapshot;
         let mut remaining = 48 * 1024;
         let mut messages = Vec::new();
         for msg in snapshot.messages.iter().rev().take(64) {
@@ -43,13 +55,15 @@ impl View {
         messages.reverse();
         let mut value = json!({
             "session_id":tab, "available":true, "phase":snapshot.phase,
+            "can_send":controls && crate::terminal_queue::check_phase(&snapshot.phase).is_ok(),
             "truncated":messages.len()<snapshot.messages.len(), "messages":messages
         });
         if let Some(reply) = reply {
             value["reply_id"] = json!(reply);
         }
-        drop(guard);
-        let revision = format!("{:x}", Sha256::digest(value.to_string().as_bytes()));
+        // Bind even identical public pages to the exact private thread and last item.
+        let bound = json!([self.id, snapshot.messages.last().map(|m| &m.id), value]);
+        let revision = format!("{:x}", Sha256::digest(bound.to_string().as_bytes()));
         if revision == if_revision {
             if let Some(fields) = value.as_object_mut() {
                 fields.remove("messages");
@@ -57,14 +71,52 @@ impl View {
             value["unchanged"] = json!(true);
         }
         value["revision"] = json!(revision);
-        Ok(value)
+        value
+    }
+
+    fn require_revision(
+        &self,
+        tab: &str,
+        revision: &str,
+        reply: Option<&String>,
+    ) -> Result<(), String> {
+        let page = self.page(tab, "", true, reply);
+        if page["can_send"] != true || page["revision"] != revision {
+            return Err("电脑对话已更新或暂停，请刷新核对后再发送。".into());
+        }
+        Ok(())
+    }
+}
+
+impl View {
+    pub(super) fn remote(
+        &self,
+        tab: &str,
+        if_revision: &str,
+        controls: bool,
+    ) -> Result<Value, String> {
+        *self.foreground.lock().map_err(|_| "对话状态不可用")? = Some(Instant::now());
+        let guard = self.projection.lock().map_err(|_| "对话状态不可用")?;
+        let Some((conversation, reply)) = guard.as_ref() else {
+            return Ok(json!({"session_id":tab, "available":false}));
+        };
+        Ok(conversation.page(tab, if_revision, controls, reply.as_ref()))
+    }
+
+    pub(super) fn remote_thread(&self, tab: &str, revision: &str) -> Result<String, String> {
+        let guard = self.projection.lock().map_err(|_| "对话状态不可用")?;
+        let (conversation, reply) = guard.as_ref().ok_or("尚未确认当前会话")?;
+        conversation.require_revision(tab, revision, reply.as_ref())?;
+        Ok(conversation.id.clone())
     }
 
     pub fn annotate(&self, row: &mut Value) {
         if row["running"] != true {
             return;
         }
-        let Ok(guard) = self.0.lock() else { return };
+        let Ok(guard) = self.projection.lock() else {
+            return;
+        };
         let Some((conversation, reply)) = guard.as_ref() else {
             return;
         };
@@ -79,21 +131,11 @@ impl View {
     }
 
     fn publish(&self, conversation: Option<Conversation>, opened: SystemTime) {
-        let opened = opened
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64();
         let next = conversation.map(|c| {
-            let reply = c
-                .snapshot
-                .messages
-                .iter()
-                .rev()
-                .find(|m| m.role == "assistant" && m.timestamp.is_some_and(|time| time >= opened))
-                .map(|m| format!("{:x}", Sha256::digest(m.id.as_bytes())));
+            let reply = c.reply_since(opened);
             (c, reply)
         });
-        if let Ok(mut view) = self.0.lock() {
+        if let Ok(mut view) = self.projection.lock() {
             *view = next;
         }
     }
@@ -105,7 +147,8 @@ pub(crate) fn codex_transcript(
     state: tauri::State<'_, AppState>,
 ) -> Option<Conversation> {
     let handle = state.terminals.lock().ok()?.get(&session_id)?.clone();
-    let view = handle.conversation.0.lock().ok()?;
+    *handle.conversation.foreground.lock().ok()? = Some(Instant::now());
+    let view = handle.conversation.projection.lock().ok()?;
     view.as_ref().map(|(conversation, _)| conversation.clone())
 }
 
@@ -116,9 +159,10 @@ pub(crate) fn system_home() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".codex")))
 }
 
+#[derive(Clone)]
 pub(crate) struct Watch {
-    home: PathBuf,
-    workspace: PathBuf,
+    pub(super) home: PathBuf,
+    pub(super) workspace: PathBuf,
     source: Option<String>,
     fork: bool,
     opened: SystemTime,
@@ -150,6 +194,11 @@ impl Watch {
     pub fn start(self, terminal: Weak<TerminalHandle>) {
         #[cfg(windows)]
         {
+            let Some(handle) = terminal.upgrade() else {
+                return;
+            };
+            let _ = handle.conversation.watch.set(self.clone());
+            drop(handle);
             // Never hold the job or terminal registry lock during filesystem I/O.
             let _ = std::thread::Builder::new()
                 .name("codex-view".into())
@@ -166,12 +215,45 @@ impl Watch {
                         }
                         handle.conversation.publish(value, self.opened);
                         drop(handle);
-                        std::thread::sleep(Duration::from_secs(3));
+                        // Only shorten the polling interval while the transcript is visible.
+                        for _ in 0..5 {
+                            std::thread::sleep(Duration::from_millis(600));
+                            let Some(handle) = terminal.upgrade() else {
+                                return;
+                            };
+                            if handle.conversation.foreground.lock().is_ok_and(|v| {
+                                v.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+                            }) {
+                                break;
+                            }
+                        }
                     }
                 });
         }
         #[cfg(not(windows))]
         let _ = terminal;
+    }
+
+    #[cfg(windows)]
+    pub(super) fn verify(
+        &self,
+        handle: &TerminalHandle,
+        thread_id: &str,
+        remote: Option<(&str, &str)>,
+    ) -> Result<(), String> {
+        let identity = || handle.job.try_lock().ok()?.codex_identity();
+        let owner = identity().ok_or("未确认原终端进程，消息未发送。")?;
+        let current = self
+            .read(&mut transcript::Reader::default(), |path| {
+                opened_by(path, owner)
+            })
+            .filter(|row| row.id == thread_id && identity() == Some(owner))
+            .ok_or("原终端已切换会话或无法确认，消息未发送。")?;
+        crate::terminal_queue::check_phase(&current.snapshot.phase)?;
+        if let Some((tab, revision)) = remote {
+            current.require_revision(tab, revision, current.reply_since(self.opened).as_ref())?;
+        }
+        Ok(())
     }
 
     fn candidates(
@@ -373,7 +455,7 @@ mod tests {
     fn remote_conversation_is_bounded_and_revision_belongs_to_one_tab() {
         let view = View::default();
         assert_eq!(
-            view.remote("one", "").unwrap(),
+            view.remote("one", "", false).unwrap(),
             json!({"session_id":"one","available":false})
         );
         let mut conversation = Conversation {
@@ -389,7 +471,7 @@ mod tests {
             });
         }
         view.publish(Some(conversation.clone()), UNIX_EPOCH);
-        let page = view.remote("one", "").unwrap();
+        let page = view.remote("one", "", false).unwrap();
         let revision = page["revision"].as_str().unwrap();
         assert_eq!(page["messages"].as_array().unwrap().len(), 64);
         assert_eq!(page["messages"][0], json!({"role":"assistant","text":"16"}));
@@ -399,26 +481,82 @@ mod tests {
         let mut row = json!({"running":true});
         view.annotate(&mut row);
         assert_eq!(row["reply_id"], page["reply_id"]);
-        let unchanged = view.remote("one", revision).unwrap();
+        let unchanged = view.remote("one", revision, false).unwrap();
         assert_eq!(unchanged["unchanged"], true);
         assert!(unchanged.get("messages").is_none());
-        assert_ne!(view.remote("two", revision).unwrap()["revision"], revision);
+        assert_ne!(
+            view.remote("two", revision, false).unwrap()["revision"],
+            revision
+        );
         conversation.snapshot.phase = "completed".into();
         view.publish(Some(conversation.clone()), UNIX_EPOCH);
-        assert_ne!(view.remote("one", revision).unwrap()["revision"], revision);
+        assert_ne!(
+            view.remote("one", revision, false).unwrap()["revision"],
+            revision
+        );
         for msg in &mut conversation.snapshot.messages {
             msg.text = "中文".repeat(2_500);
         }
         view.publish(Some(conversation), UNIX_EPOCH);
         assert_eq!(
-            view.remote("one", revision).unwrap()["messages"]
+            view.remote("one", revision, false).unwrap()["messages"]
                 .as_array()
                 .unwrap()
                 .len(),
             3
         );
         view.publish(None, UNIX_EPOCH);
-        assert_eq!(view.remote("one", revision).unwrap()["available"], false);
+        assert_eq!(
+            view.remote("one", revision, false).unwrap()["available"],
+            false
+        );
+    }
+
+    #[test]
+    fn remote_sender_requires_the_current_thread_message_lease_and_phase() {
+        let view = View::default();
+        let mut conversation = Conversation {
+            id: "private-one".into(),
+            snapshot: transcript::Snapshot {
+                phase: "completed".into(),
+                messages: vec![transcript::Message {
+                    id: "private-message".into(),
+                    role: "user".into(),
+                    text: "same".into(),
+                    timestamp: None,
+                }],
+                ..Default::default()
+            },
+        };
+        view.publish(Some(conversation.clone()), UNIX_EPOCH);
+        let revision = view.remote("tab", "", true).unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(view.remote_thread("tab", &revision).unwrap(), "private-one");
+        let read_only = view.remote("tab", &revision, false).unwrap();
+        assert_eq!(read_only["can_send"], false);
+        assert!(!read_only.to_string().contains("private"));
+        assert!(
+            view.remote_thread("tab", read_only["revision"].as_str().unwrap())
+                .is_err()
+        );
+        assert!(view.remote_thread("another", &revision).is_err());
+        conversation.id = "private-two".into();
+        view.publish(Some(conversation.clone()), UNIX_EPOCH);
+        assert!(view.remote_thread("tab", &revision).is_err());
+        conversation.id = "private-one".into();
+        conversation.snapshot.messages[0].id = "private-later".into();
+        view.publish(Some(conversation.clone()), UNIX_EPOCH);
+        assert!(view.remote_thread("tab", &revision).is_err());
+        conversation.snapshot.phase = "interrupted".into();
+        view.publish(Some(conversation), UNIX_EPOCH);
+        let paused = view.remote("tab", "", true).unwrap();
+        assert_eq!(paused["can_send"], false);
+        assert!(
+            view.remote_thread("tab", paused["revision"].as_str().unwrap())
+                .is_err()
+        );
     }
 
     #[test]
@@ -544,7 +682,9 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(25);
             let mut observed = None;
             while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
-                if let Some((conversation, _)) = terminal.conversation.0.lock().unwrap().as_ref() {
+                if let Some((conversation, _)) =
+                    terminal.conversation.projection.lock().unwrap().as_ref()
+                {
                     observed = Some((
                         conversation.id.clone(),
                         conversation

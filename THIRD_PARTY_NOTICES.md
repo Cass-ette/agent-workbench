@@ -10,6 +10,9 @@ retain their own licenses and copyright notices.
   in `windows/package.json`, `windows/package-lock.json`,
   `windows/src-tauri/Cargo.toml` and `windows/src-tauri/Cargo.lock`.
   Each dependency retains the license supplied by its upstream package.
+- The macOS, Windows and Android conversation views bundle markdown-it and
+  KaTeX for offline rendering. Their MIT license notices accompany the shared
+  assets in `Resources/ChatMarkdown/vendor/` and the distributed clients.
 - The macOS harness selector uses LobeHub Icons brand artwork (MIT, see
   `Resources/Harness/LICENSE`). Product marks belong to their respective owners.
 - Antigravity CLI, Claude Code and Codex CLI are installed separately and retain their own

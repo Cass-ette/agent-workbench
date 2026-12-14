@@ -27,6 +27,7 @@ pub(crate) struct Snapshot {
     pub phase: String,
     pub messages: Vec<Message>,
     pub last_activity: Option<f64>,
+    pub received_inputs: Vec<String>,
 }
 
 impl Default for Snapshot {
@@ -35,6 +36,7 @@ impl Default for Snapshot {
             phase: "unknown".into(),
             messages: Vec::new(),
             last_activity: None,
+            received_inputs: Vec::new(),
         }
     }
 }
@@ -242,7 +244,26 @@ impl Reader {
                         self.last_source = None;
                     }
                 }
-                "user_message" | "agent_message" | "item_completed" => {}
+                "item_completed" => {
+                    let item = &payload["item"];
+                    if visible(item)
+                        && matches!(
+                            item["type"].as_str(),
+                            Some("user_message" | "UserMessage" | "userMessage")
+                        )
+                        && let Some(id) = item
+                            .get("client_id")
+                            .or_else(|| item.get("clientId"))
+                            .and_then(Value::as_str)
+                            .and_then(|id| Uuid::parse_str(id).ok())
+                    {
+                        self.snapshot.received_inputs.push(id.to_string());
+                        if self.snapshot.received_inputs.len() > MAX_MESSAGES {
+                            self.snapshot.received_inputs.remove(0);
+                        }
+                    }
+                }
+                "user_message" | "agent_message" => {}
                 _ => return Ok(()),
             }
         }
@@ -416,6 +437,22 @@ mod tests {
 
     fn texts(snapshot: &Snapshot) -> Vec<&str> {
         snapshot.messages.iter().map(|m| m.text.as_str()).collect()
+    }
+
+    #[test]
+    fn receipt_requires_a_visible_user_item_even_for_mirrored_rows() {
+        let log = Log::new();
+        let id = Uuid::new_v4().to_string();
+        for (kind, hidden) in [
+            ("AgentMessage", false),
+            ("UserMessage", true),
+            ("UserMessage", false),
+        ] {
+            let row = serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+                "type":kind,"hidden":hidden,"client_id":id,"content":[{"type":"text","text":"同一条"}]}}});
+            log.append(format!("{row}\n"));
+        }
+        assert_eq!(log.read(&mut Reader::default()).received_inputs, vec![id]);
     }
 
     #[test]

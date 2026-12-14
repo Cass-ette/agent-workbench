@@ -2,6 +2,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowDown, ArrowUp, Check, ChevronRight, Copy, FileDiff, ListChecks, ShieldCheck, Square } from "lucide-react";
 import icon from "./assets/harness_codex.png";
+import { ChatMarkdown } from "./ChatMarkdown";
 import "./ChatPane.css";
 
 type Action =
@@ -53,31 +54,10 @@ function Code({ language, text }: { language: string; text: string }) {
   </div>;
 }
 
-// Render only text elements. A partially streamed fence stays a code block.
-const Reply = memo(function Reply({ text }: { text: string }) {
-  const blocks: React.ReactNode[] = [];
-  let lines: string[] = [], language: string | undefined;
-  function flush() {
-    if (!lines.length) return;
-    const part = lines.join("\n");
-    blocks.push(language === undefined ? <div key={blocks.length} dir="auto">
-      {part.split(/(\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*)/g).map((s, i) => i % 2 === 0 ? s :
-        s.startsWith("**") ? <strong key={i}>{s.slice(2, -2)}</strong> : <code key={i}>{s.slice(1, -1)}</code>)}
-    </div> : <Code key={blocks.length} text={part} language={language} />);
-    lines = [];
-  }
-  for (const line of text.split("\n")) {
-    const marker = /^\s*\x60{3}(.*)$/.exec(line);
-    if (!marker) lines.push(line);
-    else {
-      flush();
-      language = language === undefined ? marker[1].trim() : undefined;
-    }
-  }
-  flush();
+export const Reply = memo(function Reply({ text }: { text: string }) {
   return <article className="chat-reply">
     <header><img alt="" width="18" src={icon} />Codex<CopyButton text={text} /></header>
-    {blocks}
+    <ChatMarkdown text={text} />
   </article>;
 });
 

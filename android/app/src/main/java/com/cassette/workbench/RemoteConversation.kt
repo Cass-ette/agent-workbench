@@ -1,10 +1,6 @@
 package com.cassette.workbench
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -14,7 +10,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
-internal fun awaitingApproval(phase: String) = phase == "awaitingApproval" || phase == "awaiting_approval"
+internal fun awaitingApproval(phase: String) = phase == "awaitingApproval" || phase == "awaiting_approval" || phase == "approval"
 
 internal fun remotePhaseLabel(phase: String): String? = when (phase) {
     "working" -> "处理中"
@@ -55,7 +51,13 @@ internal fun TerminalSession.acceptsDraft(from: TerminalSession, target: String?
         remoteTarget == from.remoteTarget && remoteId.isNotBlank() && remoteId == from.remoteId &&
         client == "codex" && bridgePort == from.bridgePort && input.epoch == from.input.epoch &&
         canWrite && from.canWrite && exitCode == null && error.isBlank() && conversationOpen &&
+        !confirmConversationDraft && !from.confirmConversationDraft &&
         conversationDraft == from.conversationDraft
+
+internal fun TerminalSession.sameLocalConversation(from: TerminalSession) =
+    localConversation && from.localConversation && id == from.id && bridgePort == from.bridgePort &&
+        client == "codex" && remoteTarget.isEmpty() && remoteId.isEmpty() && !isChat &&
+        conversationOpen && exitCode == null && error.isBlank()
 
 internal data class RemoteMessage(val role: String, val text: String)
 
@@ -66,6 +68,7 @@ internal data class RemoteConversation(
     val messages: List<RemoteMessage>,
     val truncated: Boolean,
     val replyId: String,
+    val canSend: Boolean = false,
 ) {
     companion object {
         fun resolve(id: String, responseId: String, available: Boolean, revision: String, unchanged: Boolean,
@@ -84,7 +87,7 @@ internal data class RemoteConversation(
             val revision = (value.opt("revision") as? String).orEmpty()
             return resolve(id, value.getString("session_id"), value.optBoolean("available"), revision, value.optBoolean("unchanged"), previous) {
                 decodeMessages(value, id, revision)
-            }
+            }?.copy(canSend = value.opt("can_send") == true)
         }
 
         private fun decodeMessages(value: JSONObject, id: String, revision: String): RemoteConversation {
@@ -101,38 +104,44 @@ internal data class RemoteConversation(
     }
 
     fun matches(id: String, version: String) = sessionId == id && revision == version
+
+    fun acceptsSend(tab: TerminalSession) = canSend && !awaitingApproval(phase) && revision.isNotBlank() &&
+        sessionId.isNotBlank() && sessionId == tab.remoteId && tab.remoteTarget.isNotBlank() &&
+        tab.client == "codex" && tab.canWrite && tab.conversationOpen && !tab.transferringDraft &&
+        !tab.confirmConversationDraft && validChatText(tab.conversationDraft)
 }
 
-@Composable internal fun RemoteConversationPane(
+@Composable internal fun TerminalConversationPane(
     model: WorkbenchModel,
     session: TerminalSession,
     terminal: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var conversation by remember(session.remoteTarget, session.remoteId) { mutableStateOf<RemoteConversation?>(null) }
-    var status by remember(session.remoteTarget, session.remoteId) { mutableStateOf("正在读取对话…") }
+    var conversation by remember(session.id, session.remoteTarget, session.remoteId) { mutableStateOf<RemoteConversation?>(null) }
+    var status by remember(session.id, session.remoteTarget, session.remoteId) { mutableStateOf("正在读取对话…") }
     val task = model.remoteWorkbench?.tasks?.firstOrNull { it.id == session.remoteId }
-    val list = rememberLazyListState()
-    val atBottom by remember { derivedStateOf { !list.canScrollBackward } }
-    val online = model.connected && task?.running == true &&
+    var atBottom by remember(session.id) { mutableStateOf(false) }
+    var jump by remember(session.id) { mutableIntStateOf(0) }
+    val online = model.connected && (if (session.localConversation) session.exitCode == null else task?.running == true) &&
         session.input.control !in listOf(RemoteControlState.Unavailable, RemoteControlState.Checking)
 
-    // This effect belongs to a visible pane. No RPCs for hidden tabs or local sessions.
-    LaunchedEffect(session.id, session.remoteTarget, session.remoteId, online) {
+    // This effect belongs to a visible pane. No RPCs for hidden tabs.
+    LaunchedEffect(session.id, session.remoteTarget, session.remoteId, online, session.transferringDraft) {
+        if (session.transferringDraft) return@LaunchedEffect
         if (!online) {
             status = "对话同步已暂停"
             return@LaunchedEffect
         }
         while (true) {
             try {
-                conversation = model.fetchRemoteConversation(session, conversation)
-                status = if (conversation == null) "电脑暂未确认对话归属，可切到终端查看。" else ""
+                conversation = model.fetchConversation(session, conversation)
+                status = if (conversation == null) "暂未确认对话归属。请先在终端发送消息。" else ""
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 status = "对话同步中断，正在重试"
             }
-            delay(if (status.isEmpty()) 2500 else 4000)
+            delay(if (status.isNotEmpty()) 3000 else if (session.localConversation) 600 else 900)
         }
     }
     val current = conversation
@@ -145,40 +154,51 @@ internal data class RemoteConversation(
         HorizontalDivider()
         if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(10.dp))
         else if (messages.isEmpty()) Text("这条会话还没有消息。", modifier = Modifier.padding(10.dp))
-        LazyColumn(
-            state = list, reverseLayout = true, modifier = Modifier.fillMaxWidth().weight(1f),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
-        ) {
-            items(messages.asReversed()) { message ->
-                Column {
-                    Text(if (message.role == "user") "你" else clientLabel(session.client),
-                        color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
-                    SelectionContainer { Text(message.text, style = MaterialTheme.typography.bodyMedium) }
-                }
-            }
-            if (current?.truncated == true) item {
-                Text("仅显示最近的消息", style = MaterialTheme.typography.labelSmall)
+        ChatTranscript(session, messages, current?.truncated == true, jump, { atBottom = it },
+            Modifier.fillMaxWidth().weight(1f).padding(horizontal = 12.dp))
+        if (session.conversationNotice.isNotBlank()) {
+            Row(Modifier.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(session.conversationNotice, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                    color = if (session.confirmConversationDraft) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant)
+                if (session.confirmConversationDraft) TextButton(onClick = { model.unlockConversationDraft(session.id) },
+                    enabled = online && session.canWrite && !session.transferringDraft) { Text("已核对，继续编辑") }
             }
         }
         val selected = model.selectedSession == session.id
         val approval = awaitingApproval(current?.phase.orEmpty()) || awaitingApproval(task?.phase.orEmpty())
-        val ready = online && status.isEmpty() && session.canWrite && selected && !approval
+        val ready = online && status.isEmpty() && current != null && session.canWrite && selected && !approval
         if (ready) {
             val draft = session.conversationDraft
-            val valid = draftPaste(draft) != null
+            val direct = current?.canSend == true
+            val valid = if (direct) validChatText(draft) else draftPaste(draft) != null
+            val editable = !session.transferringDraft && !session.confirmConversationDraft
             Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedTextField(value = draft, onValueChange = { model.editConversationDraft(session.id, it) },
-                    enabled = !session.transferringDraft, singleLine = true, modifier = Modifier.weight(1f),
-                    label = { Text("回复草稿") }, isError = draft.isNotBlank() && !valid)
-                Button(onClick = { model.transferConversationDraft(session) }, enabled = valid && !session.transferringDraft) {
-                    Text(if (session.transferringDraft) "填入中…" else "填入终端")
+                    enabled = editable, singleLine = !direct, maxLines = if (direct) 5 else 1, modifier = Modifier.weight(1f),
+                    label = { Text(if (direct) "继续对话…" else "回复草稿") }, isError = draft.isNotBlank() && !valid)
+                Button(onClick = {
+                    if (direct && current != null) {
+                        model.sendConversationDraft(session, current)
+                        jump++
+                    } else if (current != null) model.transferConversationDraft(session, current)
+                }, enabled = valid && editable) {
+                    Text(when {
+                        session.transferringDraft -> "处理中…"
+                        direct -> "发送"
+                        else -> "填入终端"
+                    })
                 }
             }
-            Text(if (draft.isNotBlank() && !valid) "请用单行纯文本，最多 4096 字，不能包含控制字符。"
-                else listOfNotNull(remotePhaseLabel(current?.phase.orEmpty()), "填入后请在终端核对，按回车发送").joinToString(" · "),
-                style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+            val hint = when {
+                draft.isNotBlank() && !valid && direct -> "消息不能含空字符，最多 16 KiB"
+                draft.isNotBlank() && !valid -> "请用单行纯文本，最多 4096 字，不能包含控制字符。"
+                direct -> remotePhaseLabel(current?.phase.orEmpty()).orEmpty()
+                else -> "填入后请在终端核对，按回车发送"
+            }
+            if (hint.isNotEmpty()) Text(hint, style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
         } else Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(when {
                 approval -> "等待审批，请在终端确认"

@@ -26,6 +26,10 @@ final class RemoteTerminalBuffer: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return !owner.isEmpty && expires > now()
     }
+    func controlsInput(_ client: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !client.isEmpty && owner == client && expires > now()
+    }
     var lastOutputAt: Date? {
         lock.lock(); defer { lock.unlock() }
         return lastOutput

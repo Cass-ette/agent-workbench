@@ -4,6 +4,48 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RemoteConversationTest {
+    @Test fun localTranscriptBelongsToOneRunningTerminalAndBridge() {
+        val active = TerminalSession("one", "Codex", "/p", "codex", localConversation = true,
+            bridgePort = 123, conversationOpen = true)
+        assertTrue(active.sameLocalConversation(active))
+        for (other in listOf(active.copy(id = "two"), active.copy(bridgePort = 321), active.copy(client = "agy"),
+            active.copy(remoteTarget = "pc"), active.copy(localConversation = false), active.copy(isChat = true),
+            active.copy(exitCode = 1), active.copy(conversationOpen = false))) {
+            assertFalse(other.sameLocalConversation(active))
+        }
+    }
+
+    @Test fun directSendRequiresHostCapabilityCurrentRevisionControlAndUnambiguousDraft() {
+        val tab = TerminalSession("tab", "task", "/p", "codex", remoteTarget = "pc",
+            remoteId = "session", conversationOpen = true, conversationDraft = "第一行\n第二行")
+        val page = RemoteConversation("session", "r1", "working", emptyList(), false, "", true)
+        assertTrue(page.acceptsSend(tab))
+        for (inactive in listOf(page.copy(canSend = false), page.copy(revision = ""),
+            page.copy(sessionId = "other"), page.copy(phase = "approval"))) {
+            assertFalse(inactive.acceptsSend(tab))
+        }
+        for (blocked in listOf(tab.copy(client = "claude"), tab.copy(remoteTarget = ""),
+            tab.copy(input = tab.input.copy(observing = true)), tab.copy(conversationOpen = false),
+            tab.copy(transferringDraft = true), tab.copy(confirmConversationDraft = true),
+            tab.copy(conversationDraft = "字".repeat(5462)))) {
+            assertFalse(page.acceptsSend(blocked))
+        }
+        assertFalse(tab.copy(confirmConversationDraft = true).acceptsDraft(tab, "pc", "tab", true))
+    }
+
+    @Test fun offlineRendererAllowsOnlyBundledResourcesAndReplacesStreamedTail() {
+        val base = "https://appassets.androidplatform.net/ChatMarkdown/"
+        assertEquals("application/javascript", chatAssetType(base + "math.js"))
+        assertEquals("font/woff2", chatAssetType(base + "vendor/fonts/KaTeX_Size1-Regular.woff2"))
+        for (url in listOf(base + "../a.js", base + "mobile.js?q", "file:///chat.js", "https://example.org/math.js")) {
+            assertNull(chatAssetType(url))
+        }
+        val history = listOf(RemoteMessage("user", "问"), RemoteMessage("assistant", "答"))
+        assertEquals(2, commonMessages(history, history))
+        assertEquals(1, commonMessages(history, history.take(1) + RemoteMessage("assistant", "答复")))
+        assertEquals(0, commonMessages(history, emptyList()))
+    }
+
     @Test fun attentionUsesReplyIdentityAndOnlyActiveTasks() {
         val running = RemoteTask("one", "task", "/project", running = true)
         assertFalse(running.needsAttention(null))

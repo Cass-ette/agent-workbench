@@ -73,6 +73,9 @@ data class TerminalSession(
     val conversationDraft: String = "",
     val transferringDraft: Boolean = false,
     val isChat: Boolean = false,
+    val conversationNotice: String = "",
+    val confirmConversationDraft: Boolean = false,
+    val localConversation: Boolean = false,
 ) {
     val canWrite get() = !isChat && input.canWrite
 }
@@ -114,17 +117,93 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun showConversation(id: String, visible: Boolean) {
-        sessions = sessions.map { if (it.id == id && it.remoteTarget.isNotEmpty()) it.copy(conversationOpen = visible) else it }
+        sessions = sessions.map { if (it.id == id && (it.remoteTarget.isNotEmpty() || it.localConversation)) it.copy(conversationOpen = visible) else it }
     }
 
     fun editConversationDraft(id: String, text: String) {
         sessions = sessions.map {
-            if (it.id == id && selectedSession == id && it.conversationOpen && !it.transferringDraft && it.canWrite)
-                it.copy(conversationDraft = text) else it
+            if (it.id == id && selectedSession == id && it.conversationOpen && !it.transferringDraft &&
+                !it.confirmConversationDraft && it.canWrite)
+                it.copy(conversationDraft = text, conversationNotice = "") else it
         }
     }
 
-    fun transferConversationDraft(from: TerminalSession) {
+    internal fun unlockConversationDraft(id: String) {
+        sessions = sessions.map {
+            if (it.id == id && selectedSession == id && it.conversationOpen && it.canWrite && !it.transferringDraft)
+                it.copy(confirmConversationDraft = false, conversationNotice = "") else it
+        }
+    }
+
+    internal fun sendConversationDraft(from: TerminalSession, page: RemoteConversation) {
+        if (!page.acceptsSend(from)) return
+        val epoch = remoteConnectionEpoch
+        fun active(): TerminalSession? {
+            val host = remoteWorkbench ?: return null
+            if ("conversation" !in host.capabilities ||
+                host.tasks.none { it.id == from.remoteId && it.running && !awaitingApproval(it.phase) }) return null
+            return sessions.firstOrNull { it.acceptsDraft(from, sshTarget?.id, selectedSession,
+                foreground && connected && remoteConnectionEpoch == epoch) }
+        }
+        if (active()?.transferringDraft != false) return
+        val inputId = java.util.UUID.randomUUID().toString()
+        sessions = sessions.map {
+            if (it.id == from.id) it.copy(transferringDraft = true, conversationNotice = "") else it
+        }
+        inputWorker.execute {
+            var attempted = false
+            val outcome = runCatching {
+                check(active()?.transferringDraft == true) { "输入权或会话已变化，消息未发送" }
+                val body = JSONObject().put("op", "conversation-send").put("session_id", from.remoteId)
+                    .put("revision", page.revision).put("input_id", inputId).put("text", from.conversationDraft)
+                attempted = true
+                val receipt = remoteRequest(from.remoteTarget, body)
+                check(receipt.opt("queued") == true && receipt.opt("input_id") == inputId &&
+                    receipt.opt("session_id") == from.remoteId) { "未收到匹配的消息回执" }
+                receipt.optString("notice").ifBlank { "电脑已确认收到提交" }
+            }
+            main.post {
+                sessions = sessions.map {
+                    if (it.id != from.id || it.remoteTarget != from.remoteTarget || it.remoteId != from.remoteId ||
+                        !it.transferringDraft) it
+                    else outcome.fold(
+                        onSuccess = { notice -> it.copy(transferringDraft = false, conversationNotice = notice,
+                            conversationDraft = if (it.conversationDraft == from.conversationDraft) "" else it.conversationDraft) },
+                        onFailure = { failure -> it.copy(transferringDraft = false, confirmConversationDraft = attempted,
+                            conversationNotice = (if (failure is Exception) safeError(failure) else "发送结果未知") +
+                                if (attempted) "。请核对电脑对话，避免重复发送。" else "") },
+                    )
+                }
+            }
+        }
+    }
+
+    internal fun transferConversationDraft(from: TerminalSession, page: RemoteConversation) {
+        if (from.localConversation) {
+            val data = draftPaste(from.conversationDraft)?.toByteArray(Charsets.UTF_8) ?: return
+            fun active() = foreground && connected && selectedSession == from.id && sessions.any {
+                it.sameLocalConversation(from) && it.conversationDraft == from.conversationDraft && it.canWrite
+            }
+            if (!active() || from.transferringDraft || from.id != page.sessionId) return
+            sessions = sessions.map { if (it.id == from.id) it.copy(transferringDraft = true) else it }
+            inputWorker.execute {
+                val result = runCatching {
+                    check(active() && localPage(from, page)?.revision == page.revision && active()) {
+                        "对话已变化，请核对后再填入"
+                    }
+                    writeTerminal(from, data)
+                }
+                main.post {
+                    sessions = sessions.map {
+                        if (it.id != from.id || it.bridgePort != from.bridgePort) it
+                        else if (result.isSuccess) it.copy(transferringDraft = false, conversationDraft = "",
+                            conversationOpen = false, conversationNotice = "")
+                        else it.copy(transferringDraft = false, conversationNotice = "未确认填入结果，请核对原终端。")
+                    }
+                }
+            }
+            return
+        }
         val data = draftPaste(from.conversationDraft)?.toByteArray(Charsets.UTF_8) ?: return
         val epoch = remoteConnectionEpoch
         fun current(): TerminalSession? {
@@ -152,7 +231,21 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    internal suspend fun fetchRemoteConversation(session: TerminalSession, previous: RemoteConversation?): RemoteConversation? {
+    private fun localPage(session: TerminalSession, previous: RemoteConversation?): RemoteConversation? {
+        val request = JSONObject().put("if_revision", previous?.revision.orEmpty())
+        val page = termux.request("/sessions/${session.id}/conversation", "POST", request, 4000, session.bridgePort)
+        return RemoteConversation.parse(page, session.id, previous)?.copy(canSend = false)
+    }
+
+    internal suspend fun fetchConversation(session: TerminalSession, previous: RemoteConversation?): RemoteConversation? {
+        if (session.localConversation) {
+            fun valid() = foreground && connected && selectedSession == session.id &&
+                sessions.any { it.sameLocalConversation(session) }
+            check(valid())
+            val next = withContext(Dispatchers.IO) { localPage(session, previous) }
+            check(valid())
+            return next
+        }
         val epoch = remoteConnectionEpoch
         fun current() = foreground && connected && remoteConnectionEpoch == epoch &&
             session.remoteTarget == sshTarget?.id && remoteWorkbench?.capabilities?.contains("conversation") == true &&
@@ -735,7 +828,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     init {
         sessions = store.sessionRows().let { rows -> (0 until rows.length()).mapNotNull { index ->
             runCatching { rows.getJSONObject(index).let { TerminalSession(it.getString("id"), it.getString("title"), it.getString("workspace"), it.getString("client"), bridgePort = it.optInt("bridge_port", termux.currentPort), restoredOutputPending = true,
-                isChat = it.optBoolean("chat"),
+                isChat = it.optBoolean("chat"), localConversation = it.optBoolean("conversation"),
                 remoteTarget = it.optString("remote_target"), remoteId = it.optString("remote_id"), sshTargetId = it.optString("ssh_target_id"),
                 input = TerminalInputState(if (it.optString("remote_target").isEmpty()) RemoteControlState.Controlled else RemoteControlState.Checking,
                     observing = it.optBoolean("observing", false))) } }.getOrNull()
@@ -1462,7 +1555,8 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                             else -> "项目内写入 · 限制联网"
                         }
                 }
-                val terminal = TerminalSession(result.getString("id"), title, remote?.destination ?: snapshot.workspace, client, bridgePort = termux.currentPort, isChat = chat)
+                val terminal = TerminalSession(result.getString("id"), title, remote?.destination ?: snapshot.workspace, client, bridgePort = termux.currentPort, isChat = chat,
+                    localConversation = !chat && remote == null && client == "codex" && result.optBoolean("conversation"))
                 main.post {
                     if (original == null && source != null && selectedHistory == source) updateOptions(options.copy(mode = "new"))
                     sessions = sessions + terminal; selectedSession = terminal.id; saveSessions(); busy = false
@@ -1553,7 +1647,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     private fun saveSessions() {
         store.saveSessions(JSONArray(sessions.map { JSONObject().put("id", it.id).put("title", it.title).put("workspace", it.workspace).put("client", it.client).put("bridge_port", it.bridgePort)
             .put("remote_target", it.remoteTarget).put("remote_id", it.remoteId).put("ssh_target_id", it.sshTargetId)
-            .put("observing", it.input.observing).put("chat", it.isChat) }))
+            .put("observing", it.input.observing).put("chat", it.isChat).put("conversation", it.localConversation) }))
     }
     private fun poll() {
         if (!foreground || polling || busy || !termux.configured) return

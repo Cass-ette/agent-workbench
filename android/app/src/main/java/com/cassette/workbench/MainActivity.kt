@@ -1000,7 +1000,7 @@ private fun usageCompact(value: UsageSummary): String = if (value.inputTokens ==
     var copyText by remember { mutableStateOf<TextFieldValue?>(null) }
     val currentRemote = session.remoteTarget.isNotBlank() && session.remoteTarget == model.sshTarget?.id
     val task = if (currentRemote) model.remoteWorkbench?.tasks?.firstOrNull { it.id == session.remoteId } else null
-    val supportsConversation = currentRemote && session.client == "codex" && (
+    val supportsConversation = session.localConversation || currentRemote && session.client == "codex" && (
         model.remoteWorkbench?.capabilities?.contains("conversation") ?: session.conversationOpen)
     val conversation = supportsConversation && session.conversationOpen
     fun switchView(show: Boolean, reply: Boolean = false) {
@@ -1055,10 +1055,16 @@ private fun usageCompact(value: UsageSummary): String = if (value.inputTokens ==
             }
         }
         if (conversation) {
-            RemoteConversationPane(model, session, { switchView(false) }, Modifier.weight(1f).fillMaxWidth())
+            if (session.localConversation) {
+                TextButton(onClick = { switchView(false) }, enabled = !session.transferringDraft) { Text("返回终端") }
+            }
+            TerminalConversationPane(model, session, { switchView(false) }, Modifier.weight(1f).fillMaxWidth())
             return@Column
         }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (session.localConversation && session.exitCode == null) {
+                TextButton(onClick = { switchView(true) }, modifier = Modifier.height(38.dp)) { Text("对话") }
+            }
             if (session.client in agentClients) ActionIcon(R.drawable.ic_tune, "思考强度", session.canWrite && session.exitCode == null) { model.selectedSession = session.id; reasoningOpen = true }
             ActionIcon(R.drawable.ic_copy, "复制文本") { copyRequest++ }
             ActionIcon(R.drawable.ic_paste, "粘贴", session.canWrite) { pasteRequest++ }

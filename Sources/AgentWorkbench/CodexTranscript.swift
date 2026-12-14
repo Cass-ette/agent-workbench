@@ -15,7 +15,12 @@ struct ConversationMessage: Identifiable, Equatable, Sendable {
 
 struct ConversationSnapshot: Equatable, Sendable {
     var messages: [ConversationMessage] = []
-    var phase: ConversationPhase = .unknown
+    var phase: ConversationPhase = .unknown {
+        didSet {
+            if phase != .interrupted { interruptedTurnID = nil }
+        }
+    }
+    var interruptedTurnID: String?
     var lastActivity: Date?
     // Acknowledgements are local-only. Capture them even if the matching
     // response_item already provided the visible text for this message.
@@ -131,7 +136,11 @@ struct CodexTranscriptReader: Sendable {
                 case "task_complete", "turn_complete":
                     snapshot.phase = payload["error"] is Record ? .failed : .completed
                     lastSource = nil
-                case "turn_aborted": snapshot.phase = .interrupted
+                case "turn_aborted":
+                    snapshot.phase = .interrupted
+                    // Older CLIs omit the turn ID. Bind the action to this
+                    // exact stop record so a later interruption cannot reuse it.
+                    snapshot.interruptedTurnID = turn.flatMap { $0.isEmpty ? nil : $0 } ?? "offset-\(position)"
                 case "turn_failed": snapshot.phase = .failed
                 case "thread_rolled_back":
                     if let count = payload["num_turns"] as? Int, count > 0 {

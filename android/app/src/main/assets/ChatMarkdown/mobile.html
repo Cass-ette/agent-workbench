@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'; connect-src 'none'">
+<meta name="referrer" content="no-referrer">
+<link rel="stylesheet" href="vendor/katex.min.css">
+<link rel="stylesheet" href="chat.css">
+<style>
+html,body { overflow: visible; }
+body { font: 16px/1.65 sans-serif; }
+main { padding: 12px 4px 20px; }
+.user { font-size: 15px; }
+.copy { padding: 12px; margin: -6px -6px -6px auto; }
+@supports not (-webkit-mask: url("data:,")) {
+    .mark { display: none; }
+    .copy::before { background: transparent; content: "复制"; width: auto; }
+    .copy.copied::before { content: "已复制"; }
+}
+@supports not (background-color: color-mix(in srgb, red 10%, white)) {
+    .user { background: var(--surface0); }
+}
+</style>
+<script defer src="vendor/markdown-it.min.js"></script>
+<script defer src="vendor/katex.min.js"></script>
+<script defer src="math.js"></script>
+<script defer src="chat.js"></script>
+<script defer src="mobile.js"></script>
+</head>
+<body><main id="messages"></main></body>
+</html>

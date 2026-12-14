@@ -2,6 +2,7 @@ mod chat;
 mod history;
 mod transcript;
 mod live_session;
+mod terminal_queue;
 #[cfg(any(windows, test))]
 mod conpty;
 mod agy;
@@ -1382,6 +1383,7 @@ pub fn run() {
             remote::terminal_activity,
             set_agy_protocol,
             live_session::codex_transcript,
+            terminal_queue::codex_queue_message,
             list_history,
             list_all_history,
             set_history_archived,

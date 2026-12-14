@@ -127,7 +127,7 @@ impl Uploads {
 #[derive(Default)]
 pub struct Replay {
     bytes: VecDeque<u8>,
-    last_activity: f64,
+    pub(super) last_activity: f64,
     base: u64,
     owner: String,
     expires: Option<Instant>,
@@ -172,13 +172,13 @@ impl Replay {
         self.expires = None;
         self.release_reason = "desktop";
     }
-    fn detach(&mut self, client: &str) {
+    pub(super) fn detach(&mut self, client: &str) {
         if self.owner == client {
             self.expires = None;
             self.release_reason = "read_only";
         }
     }
-    fn claim(&mut self, client: &str) {
+    pub(super) fn claim(&mut self, client: &str) {
         self.owner = client.into();
         self.expires = Some(Instant::now() + Duration::from_secs(30));
         self.release_reason = "";
@@ -192,7 +192,7 @@ impl Replay {
         }
         Ok(session.clone())
     }
-    fn require_control(&mut self, client: &str, input: Option<&str>) -> Result<bool, String> {
+    pub(super) fn require_control(&mut self, client: &str, input: Option<&str>) -> Result<bool, String> {
         if client.is_empty()
             || self.owner != client
             || self.expires.is_none_or(|t| t <= Instant::now())
@@ -219,7 +219,7 @@ impl Replay {
         let viewer = if request["read_only"] == true { "" } else { client };
         self.snapshot(request["after"].as_u64().unwrap_or(0), viewer)
     }
-    fn snapshot(&mut self, after: u64, client: &str) -> Value {
+    pub(super) fn snapshot(&mut self, after: u64, client: &str) -> Value {
         let control = !client.is_empty()
             && self.owner == client
             && self.expires.is_some_and(|t| t > Instant::now());
@@ -256,6 +256,9 @@ impl Service {
             let _ = fs::remove_file(path);
         }
         if !enabled {
+            for session in app.state::<AppState>().chats.lock().map_err(|_| "对话不可用")?.values() {
+                session.release();
+            }
             self.discovery.set(false, 22)?;
             return Ok(());
         }
@@ -398,7 +401,12 @@ fn session_rows(state: &AppState) -> Result<Vec<Value>, String> {
         .values().cloned().collect();
     let outputs = state.remote_output.lock().map_err(|_| "终端输出不可用")?.clone();
     let terminals = state.terminals.lock().map_err(|_| "终端会话不可用")?.clone();
+    let chats = state.chats.lock().map_err(|_| "对话不可用")?.clone();
     for row in &mut rows {
+        if let Some(chat) = row["id"].as_str().and_then(|id| chats.get(id)) {
+            chat.annotate(row);
+            continue;
+        }
         row["phase"] = json!("unknown");
         if let Some(output) = row["id"].as_str().and_then(|id| outputs.get(id)) {
             if let Ok(replay) = output.try_lock() {
@@ -453,7 +461,7 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
         let config = state.config.lock().map_err(|_| "配置不可用")?.clone();
         let sessions = session_rows(&state)?;
         return Ok(
-            json!({"schema":1,"platform":"windows","clients":["claude","codex","agy"],"capabilities":["sessions","observe","conversation","launch","system-cli","official-codex","history","history-archive","history-projects","history-project-archive","reasoning-effort","models","attachments"],
+            json!({"schema":1,"platform":"windows","clients":["claude","codex","agy"],"capabilities":["sessions","observe","conversation","chat-v1","launch","system-cli","official-codex","history","history-archive","history-projects","history-project-archive","reasoning-effort","models","attachments"],
             "profiles":config.profiles,"workspace":config.workspace,"workspaces":[],"profile_id":config.selected_profile_id,
             "client":config.client,"model":config.model,"permissions":config.remote_permissions,"sessions":sessions}),
         );
@@ -522,6 +530,12 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
         let client = text("client").to_string();
         let workspace = text("workspace").to_string();
         let official = official_launch(&request)?;
+        let chat = request.get("chat").map(|v| v.as_bool().ok_or("无效的对话模式")).transpose()?.unwrap_or(false);
+        if chat && (client != "codex" || !matches!(text("scope"), "workbench" | "official")
+            || !text("history_action").is_empty() || !text("history_id").is_empty() || !text("history_ref").is_empty()
+            || !matches!(text("session_mode"), "" | "new")) {
+            return Err("图形对话仅支持在工作台新建 Codex 会话。".into());
+        }
         let info = if text("scope") == "system" && text("history_action").is_empty() {
             crate::start_global_terminal(client, workspace, app.clone(), state)?
         } else {
@@ -540,6 +554,9 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
             }
             if let Some(row) = &source {
                 if matches!(action, "recent" | "original") {
+                    if let Some(info) = crate::chat::running(&state, row)? {
+                        return serde_json::to_value(info).map_err(|_| "对话不可用".into());
+                    }
                     let existing = state
                         .remote_sessions
                         .lock()
@@ -559,7 +576,7 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
                             r["running"] == true
                                 && r["workspace"].as_str() == Some(workspace.as_str())
                                 && r["client"].as_str() == Some(client.as_str())
-                                && r.get("history_ref").is_none()
+                                && r["chat"] != true && r.get("history_ref").is_none()
                         })
                     {
                         return Err("此项目有正在运行的会话，请从电脑运行列表接续；要恢复其他历史，请先确认原会话已结束".into());
@@ -591,6 +608,7 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
                 .map(|p| p.gateway.clone());
             let info = crate::start_terminal(
                 StartTerminalRequest {
+                    chat,
                     profile_id,
                     client,
                     model: text("model").into(),
@@ -617,6 +635,9 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
         return Ok(serde_json::to_value(info).map_err(|e| e.to_string())?);
     }
     let id = text("session_id");
+    if op == "chat" {
+        return crate::chat::action(&state, id, &request, Some(client_id));
+    }
     if op == "output" {
         let output = state
             .remote_output

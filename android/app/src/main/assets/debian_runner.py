@@ -29,13 +29,19 @@ def main():
     env.update(TERM="xterm-256color", COLORTERM="truecolor")
     env["PATH"] = "/usr/local/bin:/usr/bin:/bin:" + env.get("PATH", "")
     os.chdir(data["workspace"])
-    command = shlex.join(data["args"])
+    args = data["args"]
     tool_root = data.get("tools_root")
     if tool_root and (Path(tool_root) / "tools.json").exists():
         import tool_bridge
         client = data["client"]
         home = data["agent_home"]
-        command = shlex.join(data["args"] + tool_bridge.apply_tools(tool_root, home, client))
+        args += tool_bridge.apply_tools(tool_root, home, client)
+    if data.get("chat") is True:
+        if data["client"] != "codex":
+            raise SystemExit("该客户端暂不支持图形对话")
+        import chat_runtime
+        return chat_runtime.run(args, env, data["workspace"])
+    command = shlex.join(args)
     if data["client"] == "agy":
         command = "HOME=" + shlex.quote(data["agent_home"]) + " " + command
     seed = data.get("history_seed")
@@ -44,4 +50,4 @@ def main():
     os.execvpe("/bin/bash", ["/bin/bash", "--noprofile", "--norc", "-c", script], env)
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

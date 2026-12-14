@@ -1,4 +1,4 @@
-"""Loopback PTY host for the Android workbench. Python stdlib; no model calls here."""
+"""Loopback PTY and chat host for Android. Python stdlib, no model calls here."""
 import argparse
 import base64
 import fcntl
@@ -199,6 +199,12 @@ def launch_spec(payload, home=None, bundle=None):
     if client not in ("shell", "debian-shell", "vm-shell", "claude", "codex", "agy", "ssh"):
         raise ValueError("不支持的客户端")
     mode = payload.get("mode", "new")
+    chat = payload.get("chat", False)
+    if not isinstance(chat, bool):
+        raise ValueError("会话类型无效")
+    if chat and (client != "codex" or mode != "new" or any(
+            name in payload for name in ("history_action", "history_id", "history_ref"))):
+        raise HistoryUnavailable("图形对话仅支持新建 Codex 会话")
     if mode not in ("new", "continue", "resume"):
         raise ValueError("会话方式无效")
     source = None
@@ -317,15 +323,20 @@ def launch_spec(payload, home=None, bundle=None):
             "model": model, "gateway": gateway, "key": key, "agy_protocol": protocol,
             "workspace": str(workspace.resolve()), "codex_compatibility": payload.get("codex_compatibility") is True,
             "permission_mode": payload.get("permission_mode", "standard"),
-            "reasoning_effort": effort,
+            "reasoning_effort": effort, "chat": chat,
         }, ensure_ascii=False))
-        vm_script = shlex.join([sys.executable, str(Path(__file__).with_name("linux_vm.py")), "agent", str(launch_file)])
+        command = [sys.executable, str(Path(__file__).with_name("linux_vm.py")), "agent", str(launch_file)]
+        if chat:
+            return command, env, str(workspace)
+        vm_script = shlex.join(command)
         vm_script += "; result=$?; rm -f -- " + shlex.quote(str(launch_file))
         vm_script += "; printf '\\r\\n[VM Agent 已退出：%s；返回 Termux Shell]\\r\\n' \"$result\"; unset " + " ".join(SENSITIVE_ENV) + "; exec " + shlex.quote(bash) + " -l"
         return [bash, "--noprofile", "--norc", "-c", vm_script], env, str(workspace)
     proot = shutil.which("proot-distro", path=env["PATH"])
     runtime = Path(bundle) if bundle else home / ".local/share/agent-workbench/runtime"
     in_debian = bool(proot and (runtime / "debian_runner.py").is_file())
+    if chat and not in_debian:
+        raise HistoryUnavailable("请先在运行环境中安装 Debian 与 Codex")
     executable = None if in_debian else shutil.which(client, path=env["PATH"])
     if not executable and not in_debian:
         raise ValueError("未找到 " + client + "；请在 Debian 或 Termux 完成安装")
@@ -425,13 +436,16 @@ def launch_spec(payload, home=None, bundle=None):
         # A unique one-use file survives proot's environment clearing. The guest
         # reads and removes it before launching, so no key enters argv/profile.d.
         launch_file = config / ("launch-" + uuid.uuid4().hex + ".json")
-        private_write(launch_file, json.dumps({"args": args, "workspace": str(workspace),
+        private_write(launch_file, json.dumps({"args": args, "workspace": str(workspace), "chat": chat,
             "history_seed": str(seed) if seed else None,
             "tools_root": str(tool_root), "client": client, "agent_home": str(config),
             "environment": {k: v for k, v in env.items() if k in SENSITIVE_ENV or k in NETWORK_ENV}}, ensure_ascii=False))
         env = {k: v for k, v in env.items() if k not in SENSITIVE_ENV}
         args = [proot, "login", "debian", "--user", "workbench", "--bind", str(home) + ":" + str(home),
                 "--work-dir", str(workspace), "--", "/usr/bin/python3", str(runtime / "debian_runner.py"), str(launch_file)]
+        if chat:
+            # JSON stdin and stdout belong exclusively to the chat runtime.
+            return args, env, str(workspace)
         # debian_runner retains a Debian shell; if guest bootstrap fails the
         # fallback Termux shell still works and removes the unconsumed key file.
         cleanup = "; rm -f -- " + shlex.quote(str(launch_file))
@@ -520,6 +534,129 @@ class HistoryUnavailable(ValueError):
         super().__init__(message)
 
 
+class ChatSession:
+    """One guest chat runtime, separate from the PTY and its shell fallbacks."""
+    MAX_LINE = 2 * 1024 * 1024 - 4096
+    PHASES = ("starting", "idle", "working", "approval", "failed", "interrupted")
+
+    def __init__(self, payload, bundle):
+        if payload.get("chat") is not True:
+            raise ValueError("缺少图形对话标识")
+        args, env, workspace = launch_spec(payload, bundle=bundle)
+        # Both launch paths end in the one-use config. Also remove it when
+        # proot/VM setup fails before the guest reads it.
+        self.launch_file = Path(args[-1])
+        self.id = uuid.uuid4().hex
+        self.changed = threading.Condition()
+        self.writer = threading.Lock()
+        self.exit_code = None
+        self.stopped = False
+        self.state = dict(phase="starting", messages=[], activities=[], diff="", turn_id="", thread_id="",
+                          last_input_id="", error="", model=payload["model"], revision="initial", closed=False)
+        try:
+            self.process = subprocess.Popen(args, env=env, cwd=workspace, stdin=subprocess.PIPE,
+                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                            start_new_session=True)
+        except (ValueError, OSError):
+            self.launch_file.unlink(missing_ok=True)
+            raise
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        try:
+            with self.process.stdout as stream:
+                while line := stream.readline(self.MAX_LINE + 1):
+                    if len(line) > self.MAX_LINE:
+                        break
+                    try:
+                        value = json.loads(line)
+                    except ValueError:
+                        continue  # proot startup notices are never chat output.
+                    if not (isinstance(value, dict) and value.get("phase") in self.PHASES
+                            and isinstance(value.get("messages"), list)
+                            and isinstance(value.get("revision"), str)
+                            and isinstance(value.get("closed"), bool)):
+                        continue
+                    with self.changed:
+                        self.state = value
+                        self.changed.notify_all()
+        finally:
+            with self.changed:
+                if not self.state["closed"]:
+                    self.state = dict(self.state, phase="failed", turn_id="", closed=True, revision="closed",
+                                      error="图形对话已退出，请检查本地环境和 Codex 版本。")
+                    self.state.pop("approval", None)
+                self.changed.notify_all()
+            self.stop()
+            self.exit_code = self.process.wait()
+
+    def action(self, payload):
+        operation = payload.get("action")
+        if operation == "state":
+            with self.changed:
+                return dict(self.state, session_id=self.id)
+        # Never forward generic JSON-RPC, terminal bytes, or arbitrary fields.
+        with self.writer:
+            with self.changed:
+                state = self.state
+                if self.stopped or state["closed"]:
+                    raise HistoryUnavailable("该对话已经结束")
+                if operation == "send":
+                    text, identity = payload.get("text"), payload.get("input_id")
+                    if (not isinstance(text, str) or not text.strip() or len(text.encode()) > 16384
+                            or not isinstance(identity, str) or str(uuid.UUID(identity)) != identity.lower()):
+                        raise ValueError("消息无效")
+                    if identity == state["last_input_id"]:
+                        return dict(state, session_id=self.id)
+                    if state["phase"] not in ("idle", "failed", "interrupted") or state["turn_id"]:
+                        raise HistoryUnavailable("当前对话还未准备好，请等待本轮结束")
+                    request = dict(action=operation, text=text, input_id=identity)
+                    def accepted(): return self.state["last_input_id"] == identity
+                elif operation == "stop":
+                    turn = payload.get("turn_id")
+                    if not turn or turn != state["turn_id"] or state["phase"] not in ("working", "approval"):
+                        raise HistoryUnavailable("该轮已经结束，请刷新对话")
+                    request = dict(action=operation, turn_id=turn)
+                    def accepted(): return self.state["turn_id"] != turn
+                elif operation == "decision":
+                    identity, allow = payload.get("request_id"), payload.get("allow")
+                    if (not identity or not isinstance(allow, bool) or state["phase"] != "approval"
+                            or identity != (state.get("approval") or {}).get("id")):
+                        raise HistoryUnavailable("审批已失效或操作无效，请刷新对话")
+                    request = dict(action=operation, request_id=identity, allow=allow)
+                    def accepted(): return (self.state.get("approval") or {}).get("id") != identity
+                else:
+                    raise ValueError("不支持的对话操作")
+            self.process.stdin.write((json.dumps(request, ensure_ascii=False) + "\n").encode())
+            self.process.stdin.flush()
+            with self.changed:
+                # Never retry a write. A slow guest may acknowledge on a later poll.
+                self.changed.wait_for(lambda: self.stopped or self.state["closed"] or accepted(), timeout=.8)
+                return dict(self.state, session_id=self.id)
+
+    def stop(self):
+        with self.changed:
+            if self.stopped: return
+            self.stopped = True
+            self.changed.notify_all()
+        self.launch_file.unlink(missing_ok=True)
+        # EOF lets the guest reap its own children. Only the bridge's process
+        # group is terminated on timeout, never a shared VM or sibling sessions.
+        def reap():
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    self.process.wait(timeout=2)
+                    return
+                except subprocess.TimeoutExpired:
+                    try: os.killpg(self.process.pid, sig)
+                    except ProcessLookupError: return
+        threading.Thread(target=reap, daemon=True).start()
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
+
+
 class BridgeServer(ThreadingHTTPServer):
     daemon_threads = True
     def __init__(self, address, token, version="", build=0):
@@ -562,7 +699,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.command == "GET" and uri.path == "/health":
                 return self.reply(200, {"service": "agent-workbench-termux", "version": self.server.version,
-                                        "build": self.server.build, "capabilities": ["pty", "ssh", "ssh-pairing", "ssh-address-verification", "remote-workbench", "remote-connection-state", "remote-observe", "debian-runtime", "debian-shell", "linux-vm", "vm-agent", "versioned-runtime", "agy-client", "usage", "history", "history-actions", "history-archive", "history-projects", "history-project-archive", "tool-bridge"]})
+                                        "build": self.server.build, "capabilities": ["pty", "chat-v1", "ssh", "ssh-pairing", "ssh-address-verification", "remote-workbench", "remote-connection-state", "remote-observe", "debian-runtime", "debian-shell", "linux-vm", "vm-agent", "versioned-runtime", "agy-client", "usage", "history", "history-actions", "history-archive", "history-projects", "history-project-archive", "tool-bridge"]})
             if self.command == "GET" and uri.path == "/usage":
                 return self.reply(200, usage_snapshot())
             if self.command == "GET" and uri.path == "/tools":
@@ -727,9 +864,10 @@ class Handler(BaseHTTPRequestHandler):
                 with self.server.guard:
                     if sum(s.exit_code is None for s in self.server.sessions.values()) >= 8:
                         return self.reply(409, {"error": "最多同时运行 8 个终端"})
-                    session = Session(payload, bundle=self.server.bundle)
+                    session_class = ChatSession if payload.get("chat") is True else Session
+                    session = session_class(payload, bundle=self.server.bundle)
                     self.server.sessions[session.id] = session
-                return self.reply(201, {"id": session.id})
+                return self.reply(201, {"id": session.id, "chat": True} if isinstance(session, ChatSession) else {"id": session.id})
             pairing = re.fullmatch(r"/ssh-pairing/([0-9a-f-]{36})", uri.path)
             if self.command == "DELETE" and pairing:
                 pairing_id = str(uuid.UUID(pairing.group(1)))
@@ -740,10 +878,19 @@ class Handler(BaseHTTPRequestHandler):
                     if directory.is_dir() and not any(directory.iterdir()):
                         directory.rmdir()
                 return self.reply(200, {"ok": True})
-            match = re.fullmatch(r"/sessions/([0-9a-f]{32})(/input|/resize|/terminate)?", uri.path)
+            match = re.fullmatch(r"/sessions/([0-9a-f]{32})(/input|/resize|/terminate|/chat)?", uri.path)
             if not match: return self.reply(404, {"error": "接口不存在"})
             session = self.server.sessions.get(match.group(1))
             if session is None: return self.reply(404, {"error": "终端不存在，Termux 可能已重启"})
+            if isinstance(session, ChatSession):
+                if self.command == "POST" and match.group(2) == "/chat":
+                    return self.reply(200, session.action(payload))
+                if self.command == "DELETE" and not match.group(2):
+                    with self.server.guard:
+                        self.server.sessions.pop(session.id, None)
+                    session.stop()
+                    return self.reply(200, {"stopping": True})
+                return self.reply(405, {"error": "该操作仅用于终端"})
             if self.command == "GET" and not match.group(2):
                 return self.reply(200, session.snapshot(int(parse_qs(uri.query).get("after", [0])[0])))
             if self.command == "DELETE" and not match.group(2):

@@ -13,11 +13,11 @@ data class RemoteProfile(val id: String, val name: String)
 data class RemoteTask(
     val id: String, val title: String, val workspace: String, val running: Boolean, val client: String = "",
     val remoteControl: Boolean? = null, val lastActivity: Long? = null, val phase: String = "",
-    val replyId: String = "",
+    val replyId: String = "", val chat: Boolean = false,
 ) {
     fun unread(lastRead: String?) = running && replyId.isNotBlank() && replyId != lastRead
     fun needsAttention(lastRead: String?) = running &&
-        (unread(lastRead) || phase in listOf("failed", "awaitingReply", "awaiting_input", "awaiting_reply", "awaitingApproval", "awaiting_approval"))
+        (unread(lastRead) || phase in listOf("failed", "approval", "awaitingReply", "awaiting_input", "awaiting_reply", "awaitingApproval", "awaiting_approval"))
     fun status(): String = listOfNotNull(
         remotePhaseLabel(phase),
         remoteControl?.let { if (it) "移动端控制" else "电脑控制" },
@@ -45,7 +45,7 @@ data class RemoteWorkbench(
                 RemoteTask(row.getString("id"), row.getString("title"), row.getString("workspace"), row.optBoolean("running", true), row.optString("client"),
                     row.opt("remote_control") as? Boolean,
                     row.optDouble("last_activity").takeIf { it.isFinite() && it > 0 }?.let { (it * 1000).toLong() },
-                    row.optString("phase"), (row.opt("reply_id") as? String).orEmpty())
+                    row.optString("phase"), (row.opt("reply_id") as? String).orEmpty(), row.opt("chat") == true)
             }, value.optString("workspace"), value.optString("profile_id"), value.optString("client", "codex"), value.optString("model"),
                 value.optJSONObject("permissions")?.optString("codex", "unreviewed") ?: "unreviewed",
                 value.optJSONObject("permissions")?.optString("claude", "unreviewed") ?: "unreviewed",
@@ -100,8 +100,12 @@ data class RemoteWorkbench(
         modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) model.terminalFocusChanged("", true) }, singleLine = true)
     val directories = (remote.workspaces + remote.tasks.map { it.workspace } + remote.workspace).filter(String::isNotBlank).distinct()
     if (directories.isNotEmpty()) ChoiceField("选择电脑已有项目", model.remoteWorkspace, Modifier.fillMaxWidth(), directories.map { it to it }, { model.remoteWorkspace = it })
+    val supportsNewChat = supportsChat(model.remoteClient, scope = model.remoteScope, host = remote.capabilities)
+    if (supportsNewChat) ChatLaunchChoice(model.newRemoteChat) { model.newRemoteChat = it }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(onClick = { model.launchRemote() }, enabled = !model.busy) { Text("新建会话") }
+        Button(onClick = { model.launchRemote(chat = supportsNewChat && model.newRemoteChat) }, enabled = !model.busy) {
+            Text(if (supportsNewChat && model.newRemoteChat) "新建对话" else "新建会话")
+        }
         TextButton(onClick = { model.launchRemote("recent") }, enabled = !model.busy) { Text("恢复最近对话") }
         if (model.remoteScope == "workbench") TextButton(onClick = { history(false) }, enabled = !model.busy) { Text("从历史创建分支") }
     }
@@ -129,12 +133,13 @@ data class RemoteWorkbench(
         val tab = model.sessions.firstOrNull { it.remoteTarget == model.sshTarget?.id && it.remoteId == task.id }
         val action = RemoteTaskAction.forTask(tab != null, remote.capabilities)
         TextButton(onClick = {
-            when (action) {
+            if (task.chat && tab == null) model.openRemoteChat(task)
+            else when (action) {
                 RemoteTaskAction.ShowTab -> tab?.let { model.showRemoteTab(it.id) }
                 RemoteTaskAction.Observe -> model.attachRemote(task.id, observe = true)
                 RemoteTaskAction.LegacyAttach -> model.attachRemote(task.id)
             }
-        }, enabled = !model.busy, modifier = Modifier.fillMaxWidth()) {
+        }, enabled = !model.busy && (!task.chat || "chat-v1" in remote.capabilities), modifier = Modifier.fillMaxWidth()) {
             if (task.client in agentClients) {
                 ClientIcon(task.client, Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
@@ -147,7 +152,7 @@ data class RemoteWorkbench(
                 if (status.isNotBlank()) Text(status, style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Text(action.label)
+            Text(if (task.chat && tab == null) "打开对话" else action.label)
         }
     }
 }

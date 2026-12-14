@@ -23,7 +23,7 @@ static ACCOUNT: Mutex<()> = Mutex::new(());
 const BUSY: &str = "正在检查或更改 Codex 官方账号，请稍后重试";
 const UNKNOWN: &str = "无法确认工作台的 ChatGPT 登录状态，请在电脑上选择「官方账号」检查 Codex CLI";
 const LOGIN_REQUIRED: &str = "请在电脑上选择 Codex「官方账号」，先登录 ChatGPT";
-const FLAGS: &[&str] = &[
+pub(super) const FLAGS: &[&str] = &[
     "-c",
     "cli_auth_credentials_store=file",
     "-c",
@@ -82,14 +82,17 @@ fn cli_path(dirs: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf, String> 
     Err("找不到 Codex CLI，请先安装并将其添加到 PATH。".into())
 }
 
-struct Context {
-    home: PathBuf,
-    cli: PathBuf,
-    env: Vec<(&'static str, OsString)>,
+pub(super) struct Context {
+    pub(super) home: PathBuf,
+    pub(super) cli: PathBuf,
+    pub(super) env: Vec<(&'static str, OsString)>,
 }
 
 impl Context {
     fn new(root: &Path) -> Result<Self, String> {
+        Self::for_home(private_home(root)?)
+    }
+    pub(super) fn for_home(home: PathBuf) -> Result<Self, String> {
         let mut dirs: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
             .filter(|p| p.is_absolute())
             .collect();
@@ -100,7 +103,6 @@ impl Context {
             dirs.push(PathBuf::from(appdata).join("npm"));
         }
         let cli = cli_path(dirs.iter().cloned())?;
-        let home = private_home(root)?;
         let mut env: Vec<_> = [
             "SystemRoot",
             "WINDIR",
@@ -356,8 +358,12 @@ pub(super) fn launch(
     if context.status()? != Status::SignedIn {
         return Err(LOGIN_REQUIRED.into());
     }
+    if request.chat {
+        return crate::chat::launch(root, &workspace, request, context, None, app, state);
+    }
     let (shell, command) = context.terminal(&workspace, &request, source.as_ref(), root)?;
     let info = TerminalInfo {
+        chat: false,
         id: uuid::Uuid::new_v4().to_string(),
         title: "Codex · 官方账号".into(),
         client: "codex".into(),

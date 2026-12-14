@@ -194,8 +194,13 @@ class RemoteWorkbenchTests(unittest.TestCase):
                 self.assertEqual(response["sessions"][0]["id"], "desktop-task")
                 self.assertEqual(Handler.requests[-1]["client_id"], "test-phone")
                 self.assertNotIn("private-desktop-token", json.dumps(response))
+                chat = {"op": "chat", "action": "send", "session_id": "desktop-task",
+                        "input_id": "00000000-0000-0000-0000-000000000002", "text": "第一行\n第二行"}
+                self.assertEqual(connection.call({**chat, "client_id": "wrong-device"})["op"], "chat")
+                self.assertEqual(Handler.requests[-1], {**chat, "client_id": "test-phone"})
                 display = base64.b64decode(connection.snapshot(0)["data"]).decode()
                 self.assertNotIn("private-desktop-token", display)
+                self.assertNotIn(chat["text"], display)
             finally:
                 connection.stop()
                 deadline = time.monotonic() + 3

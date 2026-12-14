@@ -22,7 +22,7 @@ internal fun remotePhaseLabel(phase: String): String? = when (phase) {
     "interrupted" -> "已中断"
     "failed" -> "本轮失败"
     "awaitingReply", "awaiting_reply", "awaiting_input" -> "等待回答"
-    "awaitingApproval", "awaiting_approval" -> "等待审批"
+    "approval", "awaitingApproval", "awaiting_approval" -> "等待审批"
     else -> null
 }
 

@@ -119,7 +119,7 @@ try:
             result=request(req['body'])
         except Exception:
             result={'ok':False,'error':'电脑工作台请求失败，请检查电脑服务状态'}
-        print(marker+base64.b64encode(json.dumps({'id':req.get('id'),'result':result}).encode()).decode(),flush=True)
+        print(marker+base64.b64encode(json.dumps({'id':req.get('id'),'result':result},ensure_ascii=False).encode()).decode(),flush=True)
 except Exception:
     print(marker+base64.b64encode(json.dumps({'ready':False,'error':'请在电脑工作台的手机连接中启用接续，并保持工作台运行'}).encode()).decode(),flush=True)
 '''.replace("MARKER", repr(marker))

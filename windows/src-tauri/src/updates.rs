@@ -452,9 +452,11 @@ pub(crate) fn install_workbench_update(
         .lock()
         .map_err(|_| "终端状态不可用。")?
         .len();
+    let running = running + workbench.chats.lock().map_err(|_| "对话状态不可用。")?
+        .values().filter(|session| session.running()).count();
     if running != 0 {
         return Err(InstallError {
-            message: format!("还有 {running} 个终端正在运行。请在任务完成后回来安装。"),
+            message: format!("还有 {running} 个会话正在运行。请在任务完成后回来安装。"),
             redownload: false,
         });
     }

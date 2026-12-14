@@ -312,6 +312,7 @@ fn prepare_with_cli(
             .join(" ")
     );
     let info = TerminalInfo {
+        chat: false,
         id: Uuid::new_v4().to_string(),
         title: format!("Antigravity · {}", request.model),
         workspace: workspace.display().to_string(),
@@ -521,6 +522,7 @@ mod tests {
 
         fn request(&self) -> StartTerminalRequest {
             StartTerminalRequest {
+                chat: false,
                 profile_id: "p1".into(),
                 client: "agy".into(),
                 model: "models/test".into(),

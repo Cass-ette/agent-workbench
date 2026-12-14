@@ -353,12 +353,14 @@ final class TerminalSession: ObservableObject, Identifiable {
     let permissions: String
     let launchSpec: TerminalLaunchSpec
     let control = EmbeddedTerminalControl()
+    let chat: ChatSession?
     @Published private(set) var isRunning = true
     @Published private(set) var exitCode: Int32?
 
     init(client: ClientKind, profile: KeyProfile?, model: String, workspace: String,
          sessionMode: SessionMode, gateway: String, launchSpec: TerminalLaunchSpec,
-         isGlobal: Bool = false, sourceHistoryRef: String? = nil, forkSourceRef: String? = nil, customTitle: String? = nil, permissions: String = "系统 CLI 权限") {
+         isGlobal: Bool = false, sourceHistoryRef: String? = nil, forkSourceRef: String? = nil, customTitle: String? = nil, permissions: String = "系统 CLI 权限",
+         interactiveChat: Bool = false) {
         id = launchSpec.id
         self.client = client
         profileID = profile?.id ?? "global"
@@ -374,6 +376,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         self.customTitle = customTitle
         self.permissions = permissions
         self.launchSpec = launchSpec
+        chat = interactiveChat ? ChatSession(lease: control.replay) : nil
     }
 
     func setTitle(_ title: String, reference: String?) {
@@ -381,11 +384,18 @@ final class TerminalSession: ObservableObject, Identifiable {
         if let reference { namedHistoryRef = reference }
     }
 
-    var title: String { customTitle ?? "\(client.title) · \(isGlobal ? "系统全局" : model)" }
+    var title: String { customTitle ?? "\(client.title) · \(isGlobal ? "系统全局" : model)" + (chat == nil ? "" : " · 对话") }
     var workspaceName: String { URL(fileURLWithPath: workspace).lastPathComponent }
 
+    func owns(_ entry: LocalHistoryEntry) -> Bool {
+        guard isRunning else { return false }
+        if sourceHistoryRef == entry.history_ref { return true }
+        return chat?.snapshot.thread_id == entry.sessionID && !entry.sessionID.isEmpty &&
+            client == entry.clientKind && profileID == entry.profile_id && !entry.isGlobal
+    }
+
     func stop() {
-        control.stop()
+        if let chat { chat.close() } else { control.stop() }
     }
 
     func processDidExit(_ code: Int32?) {
@@ -772,6 +782,7 @@ final class ManagerModel: ObservableObject {
 
     func setRemoteEnabled(_ enabled: Bool) {
         if !enabled {
+            for session in terminalSessions { session.control.replay.release() }
             remoteDiscovery.stop(); remoteDiscoveryMessage = ""
             remoteServer?.stop(); remoteServer = nil; remoteEnabled = false
             UserDefaults.standard.set(false, forKey: "remote.enabled")
@@ -815,6 +826,11 @@ final class ManagerModel: ObservableObject {
          "running": session.isRunning, "remote_control": session.control.replay.hasRemoteControl,
          "phase": session.isRunning ? item.phase.rawValue : "unknown",
          "last_activity": (item.lastActivity ?? session.openedAt).timeIntervalSince1970]
+        if let chat = session.chat {
+            row["chat"] = true
+            row["phase"] = chat.snapshot.activityPhase.rawValue
+            row["last_activity"] = chat.lastUpdate.timeIntervalSince1970
+        }
         if session.isRunning, let reply = RemoteConversation.replyID(item.transcript, openedAt: session.openedAt) {
             row["reply_id"] = reply
         }
@@ -840,7 +856,7 @@ final class ManagerModel: ObservableObject {
         if op == "ping" { return ["schema": 1] }
         guard let backend else { throw RemoteWorkbenchError.invalid("电脑工作台正在读取配置") }
         if op == "state" {
-            return ["schema": 1, "platform": "macos", "clients": ClientKind.allCases.map(\.rawValue), "capabilities": ["sessions", "observe", "conversation", "launch", "system-cli", "official-codex", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
+            return ["schema": 1, "platform": "macos", "clients": ClientKind.allCases.map(\.rawValue), "capabilities": ["sessions", "observe", "conversation", "chat-v1", "launch", "system-cli", "official-codex", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
                     "profiles": profiles.map { ["id": $0.id, "name": $0.name, "gateway": $0.gateway ?? defaultGateway, "model_catalog_url": $0.model_catalog_url ?? ""] },
                     "workspace": workspace, "workspaces": workspaces, "client": activeClient.rawValue,
                     "profile_id": selectedProfileID, "model": selectedModel,
@@ -901,6 +917,15 @@ final class ManagerModel: ObservableObject {
             guard FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory), isDirectory.boolValue else { throw RemoteWorkbenchError.invalid("电脑项目目录不存在") }
             let action = text("history_action")
             let official = text("scope") == "official"
+            if let flag = request["chat"], CFGetTypeID(flag as CFTypeRef) != CFBooleanGetTypeID() {
+                throw RemoteWorkbenchError.invalid("图形对话启动参数无效。")
+            }
+            let chat = request["chat"] as? Bool == true
+            if chat && (client != .codex || !(official || text("scope") == "workbench") ||
+                        !(text("mode").isEmpty || text("mode") == "new") ||
+                        !action.isEmpty || !text("history_ref").isEmpty || !text("history_id").isEmpty) {
+                throw RemoteWorkbenchError.invalid("图形对话仅支持使用工作台配置或官方账号新建 Codex 会话。")
+            }
             if official {
                 guard client == .codex, (action.isEmpty || action == "recent"), text("profile_id").isEmpty,
                       text("model").isEmpty, text("history_ref").isEmpty, requestedEffort == nil else {
@@ -914,7 +939,7 @@ final class ManagerModel: ObservableObject {
             var previous = Set(terminalSessions.map(\.id))
             var originalReference: String?
             if official && action.isEmpty {
-                launchOfficialCodex(directory: directory)
+                launchOfficialCodex(directory: directory, chat: chat)
             } else if !action.isEmpty {
                 var historyArgs = ["history-list-global", "--workspace", directory]
                 if action != "recent" { historyArgs += ["--include-archived"] }
@@ -927,11 +952,11 @@ final class ManagerModel: ObservableObject {
                 }
                 if action == "original" || action == "recent" {
                     let running = terminalSessions.filter { $0.isRunning && $0.workspace == directory && $0.client == client }
-                    if !running.contains(where: { $0.sourceHistoryRef == entry.history_ref }), running.contains(where: { $0.sourceHistoryRef == nil }) {
+                    if let existing = running.first(where: { $0.owns(entry) }) { return remoteSessionRow(existing) }
+                    if running.contains(where: { $0.sourceHistoryRef == nil && $0.chat == nil }) {
                         throw RemoteWorkbenchError.invalid("此项目有正在运行的会话，请从电脑运行列表接续；要恢复其他历史，请先确认原会话已结束")
                     }
                     originalReference = entry.history_ref
-                    if let existing = running.first(where: { $0.sourceHistoryRef == entry.history_ref }) { return remoteSessionRow(existing) }
                     restoreOriginal(entry, reasoningEffort: requestedEffort)
                 }
                 else if action == "fork" {
@@ -941,7 +966,7 @@ final class ManagerModel: ObservableObject {
             } else if text("scope") == "system" { launchGlobal(client: client, directory: directory) }
             else {
                 guard ensureAgentPermissions(), let profile = profiles.first(where: { $0.id == text("profile_id") }), !text("model").isEmpty else { throw RemoteWorkbenchError.invalid("请先在电脑确认权限并选择调用配置、模型") }
-                launchWorkbench(client: client, profile: profile, model: text("model"), directory: directory, targetGateway: profile.gateway ?? defaultGateway, mode: .new, history: nil, effort: requestedEffort)
+                launchWorkbench(client: client, profile: profile, model: text("model"), directory: directory, targetGateway: profile.gateway ?? defaultGateway, mode: .new, history: nil, effort: requestedEffort, chat: chat)
             }
             guard let session = terminalSessions.first(where: {
                 !previous.contains($0.id) && $0.client == client && $0.workspace == directory &&
@@ -951,6 +976,10 @@ final class ManagerModel: ObservableObject {
         }
         guard let id = UUID(uuidString: text("session_id")), let session = terminalSessions.first(where: { $0.id == id }) else { throw RemoteWorkbenchError.invalid("电脑会话已结束或不存在，请刷新") }
         let clientID = text("client_id")
+        if let chat = session.chat {
+            guard op == "chat" else { throw RemoteWorkbenchError.invalid("请使用图形对话接续此会话。") }
+            return try await chat.remote(request, sessionID: id.uuidString, client: clientID)
+        }
         switch op {
         case "conversation":
             guard session.isRunning else { throw RemoteWorkbenchError.invalid("电脑会话已结束，请刷新") }
@@ -1030,7 +1059,7 @@ final class ManagerModel: ObservableObject {
     }
 
     func showConversation(_ visible: Bool, for session: TerminalSession) {
-        guard selectedTerminal === session, session.client == .codex else { return }
+        guard selectedTerminal === session, session.client == .codex, session.chat == nil else { return }
         session.control.setSelected(!visible)
         if visible { conversationTabs.insert(session.id) }
         else { conversationTabs.remove(session.id) }
@@ -1061,6 +1090,11 @@ final class ManagerModel: ObservableObject {
         for session in terminalSessions where session.isRunning {
             let key = session.id.uuidString
             var item = activity(session)
+            if let chat = session.chat {
+                item.update(chat, viewed: selectedTerminalID == session.id && NSApp?.isActive == true)
+                next[session.id] = item
+                continue
+            }
             let pid = requests.first { $0.instance == key }?.pid
             let verified = pid != nil && session.control.existingView?.process.shellPid == pid
             item.update(verified ? snapshots[key] : nil, openedAt: session.openedAt,
@@ -1094,6 +1128,8 @@ final class ManagerModel: ObservableObject {
     var runningSessionCount: Int { terminalSessions.filter(\.isRunning).count }
 
     @Published var installingApplicationUpdate = false
+
+    var supportsChat: Bool { activeClient == .codex && !usesSystemCLI && sessionMode == .new }
 
     var canLaunch: Bool {
         guard !installingApplicationUpdate, !isFindingRecentSession, !workspace.isEmpty, FileManager.default.fileExists(atPath: workspace) else { return false }
@@ -1647,7 +1683,7 @@ final class ManagerModel: ObservableObject {
         }
     }
 
-    func launchOfficialCodex(directory: String, history: LocalHistoryEntry? = nil) {
+    func launchOfficialCodex(directory: String, history: LocalHistoryEntry? = nil, chat: Bool = false) {
         guard !installingApplicationUpdate, let backend, ensureAgentPermissions(), let agentPermissions,
               screenToolReady(for: .codex) else { return }
         guard officialAction == nil, officialStatus != .signedOut else {
@@ -1664,7 +1700,9 @@ final class ManagerModel: ObservableObject {
         let session = TerminalSession(client: .codex, profile: OfficialCodex.profile, model: "ChatGPT",
                                      workspace: directory, sessionMode: history == nil ? .new : .resume,
                                      gateway: "", launchSpec: launch, sourceHistoryRef: history?.history_ref,
-                                     customTitle: history?.title, permissions: permissions.label(for: .codex))
+                                     customTitle: history?.title, permissions: permissions.label(for: .codex),
+                                     interactiveChat: chat)
+        if chat && !startChat(session) { return }
         terminalSessions.append(session)
         selectTerminal(session.id)
         reasoningDefaults.set(directory, forKey: "codex.official.workspace")
@@ -1672,8 +1710,25 @@ final class ManagerModel: ObservableObject {
         isStatusError = false
     }
 
-    func requestLaunch() {
+    private func startChat(_ session: TerminalSession) -> Bool {
+        guard let chat = session.chat, session.client == .codex, session.sessionMode == .new, !session.isGlobal else {
+            setError("请用工作台配置或官方账号新建 Codex 图形对话。")
+            return false
+        }
+        do {
+            try chat.start(process: session.launchSpec.chatProcess()) { [weak self, id = session.id] code in
+                self?.processDidExit(sessionID: id, exitCode: code)
+            }
+            return true
+        } catch {
+            setError("无法启动图形对话，请检查后端和项目目录。")
+            return false
+        }
+    }
+
+    func requestLaunch(chat: Bool = false) {
         guard !installingApplicationUpdate else { return }
+        guard !chat || (supportsChat && canLaunch) else { return }
         if usesSystemCLI {
             launchGlobal(client: activeClient)
             return
@@ -1686,7 +1741,7 @@ final class ManagerModel: ObservableObject {
         }
         if launchScope == .official {
             guard usesOfficialCodex else { return }
-            launchOfficialCodex(directory: workspace)
+            launchOfficialCodex(directory: workspace, chat: chat)
             return
         }
         guard !selectedProfileID.isEmpty, !selectedModel.isEmpty, !workspace.isEmpty else {
@@ -1702,7 +1757,7 @@ final class ManagerModel: ObservableObject {
             isRestoreConfirmationPresented = true
             return
         }
-        launchConfirmed()
+        launchConfirmed(chat: chat)
     }
 
     func selectSessionMode(_ mode: SessionMode) {
@@ -1822,7 +1877,7 @@ final class ManagerModel: ObservableObject {
                 delay = min(60, delay * 2)
                 do {
                     let refs = try await openHistoryReferences(session)
-                    guard !Task.isCancelled, !refs.isEmpty else { continue }
+                    guard !Task.isCancelled, !refs.isEmpty || session.chat != nil else { continue }
                     let result = try await terminalRenameChoices(session, openRefs: refs)
                     guard !Task.isCancelled, let ref = result.matched else { continue }
                     pendingTerminalNames[session.id] = nil
@@ -1842,6 +1897,10 @@ final class ManagerModel: ObservableObject {
         let candidates = rows.filter {
             $0.isGlobal == session.isGlobal && (session.isGlobal || $0.profile_id == session.profileID)
                 && $0.history_ref != session.forkSourceRef && !claimed.contains($0.history_ref)
+        }
+        if session.chat != nil {
+            let matches = candidates.filter(session.owns)
+            return (matches, matches.count == 1 ? matches[0].history_ref : nil)
         }
         let refs: [String]
         if let openRefs { refs = openRefs } else { refs = try await openHistoryReferences(session) }
@@ -1977,7 +2036,7 @@ final class ManagerModel: ObservableObject {
             setError("原项目目录不存在或无法访问。")
             return
         }
-        if let existing = terminalSessions.first(where: { $0.isRunning && $0.sourceHistoryRef == entry.history_ref }) {
+        if let existing = terminalSessions.first(where: { $0.owns(entry) }) {
             selectTerminal(existing.id)
             return
         }
@@ -2010,14 +2069,14 @@ final class ManagerModel: ObservableObject {
                         targetGateway: entry.gateway, mode: .resume, history: entry, original: true, effort: reasoningEffort)
     }
 
-    func launchConfirmed() {
+    func launchConfirmed(chat: Bool = false) {
         guard !installingApplicationUpdate, let selectedProfile else { return }
         let mode = pendingSessionMode
         let history = mode == .resume ? selectedHistory : nil
         guard mode != .resume || history != nil else { return }
         guard ensureAgentPermissions(), history == nil || history?.clientKind == activeClient else { return }
         launchWorkbench(client: activeClient, profile: selectedProfile, model: selectedModel, directory: workspace,
-                        targetGateway: gateway, mode: mode, history: history)
+                        targetGateway: gateway, mode: mode, history: history, chat: chat)
         pendingSessionMode = .new
         selectedHistory = nil
         sessionMode = .new
@@ -2025,7 +2084,7 @@ final class ManagerModel: ObservableObject {
 
     private func launchWorkbench(client: ClientKind, profile: KeyProfile, model: String, directory: String,
                                  targetGateway: String, mode: SessionMode, history: LocalHistoryEntry?,
-                                 original: Bool = false, effort: String? = nil) {
+                                 original: Bool = false, effort: String? = nil, chat: Bool = false) {
         if client == .agy {
             launchPrivateAgy(original ? history : nil, forkFrom: original ? nil : history, targetProfile: profile,
                              targetModel: model, targetDirectory: directory, requestedEffort: effort)
@@ -2058,8 +2117,8 @@ final class ManagerModel: ObservableObject {
         let terminalPath = "\(NSHomeDirectory())/.local/bin:\(inheritedPath)"
         let backendStatus = "backend_status=$?; if [ \"$backend_status\" -ne 0 ]; then exit \"$backend_status\"; fi"
         let launch = TerminalLaunchSpec(
-            executable: shellPath,
-            arguments: ["-l", "-i", "-c", "trap ':' INT; printf '%s\\n' \(shellQuote("权限：" + permissions.label(for: client))); \(backendCommand); \(backendStatus); exec \(shellQuote(shellPath)) -l -i"],
+            executable: chat ? backend.pythonPath : shellPath,
+            arguments: chat ? backendArguments : ["-l", "-i", "-c", "trap ':' INT; printf '%s\\n' \(shellQuote("权限：" + permissions.label(for: client))); \(backendCommand); \(backendStatus); exec \(shellQuote(shellPath)) -l -i"],
             workspace: directory,
             environment: [
                 "HOME=\(NSHomeDirectory())",
@@ -2074,13 +2133,14 @@ final class ManagerModel: ObservableObject {
                                       workspace: directory, sessionMode: mode, gateway: targetGateway,
                                       launchSpec: launch, sourceHistoryRef: original ? history?.history_ref : nil,
                                       forkSourceRef: original ? nil : history?.history_ref, customTitle: original ? history?.title : nil,
-                                      permissions: permissions.label(for: client))
+                                      permissions: permissions.label(for: client), interactiveChat: chat)
+        if chat && !startChat(session) { return }
         terminalSessions.append(session)
         selectTerminal(session.id)
         if let history {
             statusMessage = original ? "正在用原配置恢复「\(history.title)」。" : "正在从「\(history.title)」创建分支。"
         } else {
-            statusMessage = "已创建独立的 \(client.title) 终端会话。"
+            statusMessage = chat ? "已创建 \(client.title) 图形对话。" : "已创建独立的 \(client.title) 终端会话。"
         }
         isStatusError = false
     }

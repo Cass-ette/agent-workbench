@@ -1,3 +1,4 @@
+mod chat;
 mod history;
 mod transcript;
 mod live_session;
@@ -121,6 +122,8 @@ struct SavePreferencesRequest {
 
 #[derive(Deserialize)]
 struct StartTerminalRequest {
+    #[serde(default)]
+    chat: bool,
     profile_id: String,
     client: String,
     model: String,
@@ -183,6 +186,7 @@ fn local_network_bypass(upper: Option<&str>, lower: Option<&str>) -> String {
 
 #[derive(Clone, Serialize)]
 struct TerminalInfo {
+    chat: bool,
     id: String,
     title: String,
     workspace: String,
@@ -227,6 +231,7 @@ impl TerminalHandle {
 }
 
 struct AppState {
+    chats: Mutex<HashMap<String, Arc<chat::Session>>>,
     remote: remote::Service,
     remote_sessions: Mutex<HashMap<String, Value>>,
     remote_output: Mutex<HashMap<String, Arc<Mutex<remote::Replay>>>>,
@@ -241,6 +246,7 @@ impl AppState {
     fn new(config_path: PathBuf) -> Self {
         let config = read_config(&config_path).unwrap_or_default();
         Self {
+            chats: Mutex::new(HashMap::new()),
             remote: remote::Service::default(),
             remote_sessions: Mutex::new(HashMap::new()),
             remote_output: Mutex::new(HashMap::new()),
@@ -771,6 +777,10 @@ fn start_terminal(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<TerminalInfo, String> {
+    if request.chat && (request.client != "codex" || request.session_mode != "new" ||
+        request.history_ref.is_some() || request.history_id.is_some() || request.history_action.is_some()) {
+        return Err("图形对话仅支持在工作台新建 Codex 会话。".into());
+    }
     let effort = reasoning::normalize(request.reasoning_effort.as_deref())?.map(str::to_owned);
     let closing = state.closing_for_update.lock().map_err(|_| "终端状态不可用。")?;
     if *closing { return Err("正在安装更新。".into()); }
@@ -796,6 +806,9 @@ fn start_terminal(
         }
         _ => return Err("历史会话标识无效".into()),
     };
+    if let Some(entry) = source.as_ref().filter(|_| original) {
+        if let Some(info) = chat::running(&state, entry)? { return Ok(info); }
+    }
     if original {
         let entry = source.as_ref().ok_or("缺少原对话")?;
         if entry.scope == "global" {
@@ -870,6 +883,10 @@ fn start_terminal(
         if source.is_none() || branch.is_some() {
             fs::write(codex_home.join("config.toml"), config_text)
                 .map_err(|error| format!("写入隔离 Codex 配置失败：{error}"))?;
+        }
+        if request.chat {
+            let context = official::Context::for_home(selected_home)?;
+            return chat::launch(&config_root, &workspace, request, context, Some(key), app, &state);
         }
         let mut args = vec![
             "--model".to_string(),
@@ -1007,6 +1024,7 @@ fn start_terminal(
         shell.env_remove("CCH_API_KEY");
     }
     let info = TerminalInfo {
+        chat: false,
         id: Uuid::new_v4().to_string(),
         title: format!("{} · {}", request.client, request.model),
         workspace: workspace.display().to_string(),
@@ -1061,6 +1079,7 @@ fn launch_system_terminal(
     );
     shell.cwd(&workspace);
     let info = TerminalInfo {
+        chat: false,
         id: Uuid::new_v4().to_string(),
         title: format!("{} · 系统全局", client),
         workspace: workspace.display().to_string(),
@@ -1303,6 +1322,13 @@ fn resize_terminal(
 
 #[tauri::command]
 async fn stop_terminal(session_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let chat = state.chats.lock().map_err(|_| "对话不可用")?.get(&session_id).cloned();
+    if let Some(chat) = chat {
+        tauri::async_runtime::spawn_blocking(move || chat.stop())
+            .await.map_err(|_| "无法结束对话")??;
+        state.chats.lock().map_err(|_| "对话不可用")?.remove(&session_id);
+        return Ok(());
+    }
     let handle = state
         .terminals
         .lock()
@@ -1346,6 +1372,7 @@ pub fn run() {
             save_preferences,
             remove_profile,
             start_terminal,
+            chat::chat_action,
             official::official_codex_account,
             start_global_terminal,
             ssh_connection_info,

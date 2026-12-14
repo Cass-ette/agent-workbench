@@ -11,7 +11,7 @@ struct TranscriptRequest: Encodable {
     let fork: String?
 
     @MainActor init?(_ session: TerminalSession) {
-        guard session.isRunning, session.client == .codex,
+        guard session.isRunning, session.client == .codex, session.chat == nil,
               let pid = session.control.existingView?.process.shellPid, pid > 1 else { return nil }
         instance = session.id.uuidString
         self.pid = pid
@@ -52,11 +52,13 @@ actor TranscriptMonitor {
 
 struct SessionActivity: Equatable {
     private(set) var transcript: VerifiedTranscript?
+    private var chatPhase: ConversationPhase?
+    private var completedInput = ""
     var remote = false
     var unread = false
     var output: Date?
     var lastActivity: Date? { transcript?.snapshot.lastActivity ?? output }
-    var phase: ConversationPhase { transcript?.snapshot.phase ?? .unknown }
+    var phase: ConversationPhase { chatPhase ?? transcript?.snapshot.phase ?? .unknown }
     var needsAttention: Bool { unread || phase == .awaitingApproval || phase == .awaitingReply }
 
     mutating func update(_ current: VerifiedTranscript?, openedAt: Date, viewed: Bool) {
@@ -73,10 +75,22 @@ struct SessionActivity: Equatable {
         }
     }
 
+    @MainActor mutating func update(_ chat: ChatSession, viewed: Bool) {
+        let state = chat.snapshot
+        chatPhase = state.activityPhase
+        if chatPhase == .completed && completedInput != state.last_input_id {
+            completedInput = state.last_input_id
+            unread = true
+        }
+        if viewed { unread = false }
+        remote = chat.lease.hasRemoteControl
+        output = chat.lastUpdate
+    }
+
     func label(running: Bool) -> String {
-        guard running else { return "终端已退出" }
+        guard running else { return chatPhase == nil ? "终端已退出" : "对话已结束" }
         switch phase {
-        case .unknown: return "终端已打开"
+        case .unknown: return chatPhase == nil ? "终端已打开" : "图形对话"
         case .working: return "处理中"
         case .awaitingApproval: return "待审批"
         case .awaitingReply: return "等你回复"

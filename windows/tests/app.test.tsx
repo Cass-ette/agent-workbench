@@ -310,6 +310,88 @@ describe("工作会话配置", () => {
     expect(screen.getByRole("tab", { selected: true }).textContent).toContain("Antigravity");
   });
 
+  it("图形对话按标签保留草稿，发送、审批和停止均绑定原会话", async () => {
+    const normal = invoke.getMockImplementation()!;
+    let n = 0;
+    const state = { phase: "idle", revision: "0", messages: [] as any[], activities: [] as string[],
+      diff: "", thread_id: "thread", turn_id: "", last_input_id: "", approval: undefined as any };
+    invoke.mockImplementation(async (command: string, args: any) => {
+      if (command === "start_terminal") return { id: "chat-" + ++n, title: "Codex", workspace: "C:\\work", chat: true };
+      if (command === "terminal_activity") return [];
+      if (command !== "chat_action") return normal(command, args);
+      const { request, sessionId } = args;
+      if (request.action === "send") Object.assign(state, {
+        revision: "1", phase: "approval", turn_id: "turn", last_input_id: request.input_id,
+        approval: { id: "request", command: "echo hello", reason: "检查输出" },
+        messages: [{ role: "user", text: request.text }], activities: ["准备检查"],
+      });
+      if (request.action === "decision") Object.assign(state, {
+        revision: "2", phase: "working", approval: undefined, diff: "+已写入",
+        messages: [...state.messages, { role: "assistant", text: "**已收到**" }],
+      });
+      if (request.action === "stop") Object.assign(state, { revision: "3", phase: "interrupted", turn_id: "" });
+      return { session_id: sessionId, ...state };
+    });
+    await openApp();
+    expect(screen.queryByRole("button", { name: "图形对话" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Codex" }));
+    fireEvent.click(screen.getByRole("button", { name: "图形对话" }));
+    const input = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "对话输入框" });
+    await screen.findByText(/Enter 发送/);
+    expect(invoke.mock.calls.find(([c]) => c === "start_terminal")?.[1].request)
+      .toMatchObject({ client: "codex", chat: true, session_mode: "new", profile_id: "fixture-profile", model: models[0] });
+    fireEvent.change(input, { target: { value: "中文\n草稿" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    fireEvent.click(screen.getByRole("button", { name: "新建对话" }));
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(2));
+    const second = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "对话输入框" });
+    expect(second.value).toBe("");
+    fireEvent.change(second, { target: { value: "甲".repeat(5462) } });
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "发送消息" }).disabled).toBe(true);
+    fireEvent.click(screen.getAllByRole("tab")[0]);
+    expect(input.value).toBe("中文\n草稿");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await screen.findByText("echo hello");
+    expect(input.value).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "仅允许这一次" }));
+    await screen.findByText("已收到");
+    expect(screen.getByText("本轮文件改动").closest("details")?.open).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "停止本轮" }));
+    await screen.findByText("已停止");
+    expect(invoke.mock.calls.filter(([command, args]) => command === "chat_action" && args.request.action !== "state")).toEqual([
+      ["chat_action", { sessionId: "chat-1", request: { action: "send", input_id: expect.any(String), text: "中文\n草稿" } }],
+      ["chat_action", { sessionId: "chat-1", request: { action: "decision", request_id: "request", allow: true } }],
+      ["chat_action", { sessionId: "chat-1", request: { action: "stop", turn_id: "turn" } }],
+    ]);
+    expect(terminalOptions).toHaveLength(0);
+    expect(invoke.mock.calls.some(([c]) => ["write_terminal", "resize_terminal", "codex_transcript"].includes(c))).toBe(false);
+  });
+
+  it("图形对话遇到不确定的发送结果保留草稿，状态刷新不重试提交", async () => {
+    const normal = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (command: string, args: any) => {
+      if (command === "start_terminal") return { id: "single", title: "Codex", workspace: "C:\\project", chat: true };
+      if (command === "chat_action") {
+        if (args.request.action === "send") throw "offline";
+        return { session_id: "single", messages: [], thread_id: "thread", phase: "idle", turn_id: "", revision: "0" };
+      }
+      return normal(command, args);
+    });
+    await openApp();
+    fireEvent.click(screen.getByRole("button", { name: "Codex" }));
+    fireEvent.click(screen.getByRole("button", { name: "图形对话" }));
+    await screen.findByText(/Enter 发送/);
+    const editor = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "对话输入框" });
+    fireEvent.change(editor, { target: { value: "请保留草稿" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
+    await screen.findByText(/未能确认操作结果/);
+    expect(editor.value).toBe("请保留草稿");
+    expect(invoke.mock.calls.filter(([c, a]) => c === "chat_action" && a.request.action === "send")).toHaveLength(1);
+    fireEvent.click(screen.getByTitle("关闭会话标签"));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("stop_terminal", { sessionId: "single" }));
+  });
+
   it("Codex 可以在同一标签切换为只读对话，隐藏终端不接收输入", async () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
     const normalInvoke = invoke.getMockImplementation()!;

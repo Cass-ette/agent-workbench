@@ -836,7 +836,7 @@ def official_codex_auth(action):
 
 
 def launch_official_codex(workspace_value, history_ref=None, session_id=None,
-                          permission_mode="restricted", reasoning_effort=None):
+                          permission_mode="restricted", reasoning_effort=None, chat=False):
     home, environment, command = official_codex_context()
     if not workspace_value or not Path(workspace_value).is_dir():
         raise RuntimeError("请选择存在的项目目录。")
@@ -853,6 +853,9 @@ def launch_official_codex(workspace_value, history_ref=None, session_id=None,
                 *agent_reasoning.arguments("codex", reasoning_effort)]
     command += tool_args(home, "codex") or []
     remember_workspace(workspace)
+    if chat:
+        import chat_runtime
+        return chat_runtime.run(command, environment, str(workspace))
     os.chdir(workspace)
     os.execve(command[0], command, environment)
 
@@ -1196,7 +1199,7 @@ def launch_history(history_ref, session_id, client, profile_id, model, workspace
             seed.unlink(missing_ok=True)
 
 
-def launch_codex_profile(profile_id, model, workspace_value, session_mode, gateway_value=None, permission_mode="restricted", reasoning_effort=None):
+def launch_codex_profile(profile_id, model, workspace_value, session_mode, gateway_value=None, permission_mode="restricted", reasoning_effort=None, chat=False):
     agent_reasoning.normalize(reasoning_effort)
     profile = next((item for item in load_profiles() if item["id"] == profile_id), None)
     if profile is None:
@@ -1222,6 +1225,9 @@ def launch_codex_profile(profile_id, model, workspace_value, session_mode, gatew
     environment = codex_environment(codex_home, key)
     command = build_codex_command(model, workspace, session_mode, permission_mode=permission_mode, reasoning_effort=reasoning_effort)
     command += tool_args(codex_home, "codex") or []
+    if chat:
+        import chat_runtime
+        return chat_runtime.run(command, environment, str(workspace))
     os.chdir(workspace)
     os.execve(CODEX, command, environment)
 
@@ -1625,6 +1631,7 @@ def main():
         "codex-official-login", "codex-official-logout", "codex-official-launch",
     ])
     parser.add_argument("--terminal-pid", type=int, default=0)
+    parser.add_argument("--chat", action="store_true")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--profile-id")
     parser.add_argument("--workspace")
@@ -1642,13 +1649,18 @@ def main():
     parser.add_argument("--agy-permission", choices=["standard", "restricted", "dangerous"], default="standard")
     parser.add_argument("--agy-protocol", choices=["openai", "genai"], default="openai")
     arguments = parser.parse_args()
+    if arguments.chat and (arguments.action not in {"codex-launch", "codex-official-launch"}
+                           or arguments.session_mode != "new" or arguments.history_ref
+                           or arguments.session_id or arguments.fork_history
+                           or arguments.client not in (None, "codex")):
+        parser.error("图形对话目前只支持在工作台新建 Codex 会话。")
     if arguments.action == "codex-transcripts-stdin":
         print(json.dumps(codex_transcript_targets(json.load(sys.stdin))))
         return 0
     migrate_legacy_layout()
     if arguments.action == "codex-official-launch":
         return launch_official_codex(arguments.workspace, arguments.history_ref, arguments.session_id,
-                                     arguments.permission_mode, arguments.reasoning_effort)
+                                     arguments.permission_mode, arguments.reasoning_effort, chat=arguments.chat)
     if arguments.action.startswith("codex-official-"):
         return official_codex_auth(arguments.action.removeprefix("codex-official-"))
     if arguments.action.startswith("tools-"):
@@ -1741,7 +1753,7 @@ def main():
         if not arguments.profile_id or not arguments.workspace:
             raise RuntimeError("启动 Codex 时必须指定 profile-id 和工作目录。")
         return launch_codex_profile(arguments.profile_id, arguments.model, arguments.workspace, arguments.session_mode, arguments.gateway_url,
-                                    permission_mode=arguments.permission_mode, reasoning_effort=arguments.reasoning_effort)
+                                    permission_mode=arguments.permission_mode, reasoning_effort=arguments.reasoning_effort, chat=arguments.chat)
     if arguments.action == "models": print("\n".join(fetch_models(read_key()))); return 0
     return launch(arguments.model, arguments.action == "smoke")
 

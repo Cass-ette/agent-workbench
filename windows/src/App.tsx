@@ -15,6 +15,7 @@ import {
   KeyRound,
   List,
   Maximize2,
+  MessageSquare,
   Minimize2,
   Plus,
   RefreshCw,
@@ -39,6 +40,7 @@ import { ToolBridge } from "./ToolBridge";
 import { installImagePaste } from "./TerminalClipboard";
 import { reorderSessions, tabDropTarget } from "./SessionOrder";
 import { ConversationPane, phaseLabel, useSessionActivity } from "./SessionActivity";
+import { ChatPane } from "./ChatPane";
 import { ClientPicker, clients, clientName, type ClientKind } from "./ClientPicker";
 import { AppearancePicker, terminalTheme, useAppearance } from "./Appearance";
 import type { ResolvedTheme } from "./Appearance";
@@ -77,6 +79,7 @@ interface TerminalInfo {
   title: string;
   workspace: string;
   history_ref?: string;
+  chat?: boolean;
 }
 
 interface LocalConversation {
@@ -197,6 +200,7 @@ function App() {
   const [showProfileDialog, setShowProfileDialog] = useState(false);
   const [editingConnection, setEditingConnection] = useState<KeyProfile | null>(null);
   const [terminalFullscreen, setTerminalFullscreen] = useState(false);
+  const [configureChat, setConfigureChat] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [usage, setUsage] = useState<UsageSnapshot | null>(null);
@@ -245,12 +249,14 @@ function App() {
   }, [modelQuery, models]);
 
   const selectedModelOutsideFilter = !!config.model && !filteredModels.includes(config.model);
+  const supportsChat = config.client === "codex" && launchScope !== "system" && sessionMode === "new";
   const canStart = !!config.workspace && !isStarting
     && (official ? config.client === "codex" && account.ready
       : launchScope === "system" || (!!selectedProfile && !!config.model));
 
   function selectSession(id: string) {
     currentSessionId.current = id;
+    setConfigureChat(false);
     setSelectedSessionId(id);
   }
 
@@ -262,7 +268,7 @@ function App() {
 
   const canReceiveInput = useCallback((id: string) =>
     currentSessionId.current === id && !closing.current.has(id) &&
-    sessionsRef.current.some(tab => tab.id === id && tab.exitCode === null && !tab.conversation), []);
+    sessionsRef.current.some(tab => tab.id === id && tab.exitCode === null && !tab.chat && !tab.conversation), []);
 
   useEffect(() => {
     window.localStorage.setItem("launchScope", launchScope);
@@ -487,8 +493,9 @@ function App() {
     }
   }
 
-  async function startSession(mode: SessionMode = sessionMode, original?: LocalConversation) {
+  async function startSession(mode: SessionMode = sessionMode, original?: LocalConversation, chat = false) {
     if (starting.current) return;
+    if (chat && (!supportsChat || mode !== "new" || original)) return;
     if (!original && !canStart) return;
     if (!original && launchScope === "system") {
       return startGlobalSession(config.client);
@@ -536,6 +543,7 @@ function App() {
           model: useOfficial || original ? "" : model,
           workspace: original?.workspace ?? config.workspace,
           session_mode: mode,
+          ...(chat ? { chat: true } : {}),
           history_ref: source?.history_ref,
           history_id: source?.id,
           confirmed_gateway: source && !original ? selectedProfile?.gateway : undefined,
@@ -546,6 +554,7 @@ function App() {
             original?.configured_model ?? original?.model ?? model)] ?? "default",
         },
       });
+      if (chat && info.chat !== true) throw new Error("工作台未确认图形对话，请检查版本。");
       const session: Session = {
         ...info,
         client,
@@ -557,11 +566,11 @@ function App() {
         originalHistoryRef: original?.history_ref,
         permissions: original?.scope === "global" ? "系统 CLI 权限" : permissionLabel(client, agentPermissions![client]),
       };
-      setSessions((current) => [...current, session]);
+      setSessions((current) => current.some(tab => tab.id === info.id) ? current : [...current, session]);
       selectSession(info.id);
       if (session.exitCode === null) setNotice(source
         ? original ? `已用原配置恢复「${source.title}」。` : `已从「${source.title}」创建分支。`
-        : `${clientName[client]} 已在独立终端中启动。`);
+        : chat ? "已新建 Codex 图形对话。" : `${clientName[client]} 已在独立终端中启动。`);
       if (source && !original) {
         setSelectedHistory(null);
         setSessionMode("new");
@@ -732,7 +741,7 @@ function App() {
     setClosingIds((ids) => [...ids, session.id]);
     const completion = (async () => {
       try {
-        if (isTauri() && session.exitCode === null) {
+        if (isTauri() && (session.exitCode === null || session.chat)) {
           await invoke("stop_terminal", { sessionId: session.id });
         }
         const closingWasSelected = currentSessionId.current === session.id;
@@ -842,7 +851,7 @@ function App() {
         </aside>
 
         <main className="main-pane">
-          <section className="setup-panel">
+          <section className="setup-panel" hidden={!!activeSession?.chat && !configureChat}>
             <div className="section-heading">
               <div>
                 <h1>启动工作会话</h1>
@@ -935,10 +944,19 @@ function App() {
                 </div>
               )}
 
-              <button className="launch-button" disabled={!canStart} onClick={() => startSession()}>
-                <Zap size={16} fill="currentColor" />
-                {isStarting ? "正在启动" : sessionMode === "resume" && launchScope === "workbench" ? "启动分支" : "启动"}
-              </button>
+              <div className="chat-launch">
+                <button className={supportsChat ? "secondary-button" : "launch-button"}
+                  title={supportsChat ? "启动 Codex 终端" : undefined} aria-label={supportsChat ? "启动" : undefined}
+                  disabled={!canStart} onClick={() => startSession()}>
+                  {supportsChat ? <TerminalSquare size={16} /> : <>
+                    <Zap size={16} fill="currentColor" />
+                    {isStarting ? "正在启动" : sessionMode === "resume" && launchScope === "workbench" ? "启动分支" : "启动"}
+                  </>}
+                </button>
+                {supportsChat && <button className="launch-button" disabled={!canStart} onClick={() => startSession("new", undefined, true)}>
+                  <MessageSquare size={15} />图形对话
+                </button>}
+              </div>
             </div>
             {launchScope === "workbench" && <details className="advanced-launch">
               <summary>更多启动设置{config.client === "agy" && (agyProtocol === "genai" ? " · Gemini GenerateContent" : " · OpenAI Chat Completions")} · 思考强度 {startupEffort === "default" ? "客户端默认" : startupEffort}</summary>
@@ -963,7 +981,7 @@ function App() {
               </div>
             </details>}
             <div className="setup-footnote">
-              <span><CircleHelp size={13} />{official ? "登录信息由 Codex 保存在工作台独立目录，与系统 CLI 分开。启动后用 /model 选择模型。" : launchScope === "system" ? "沿用系统已有命令、Key 和配置" : "每个标签使用独立终端进程"}</span>
+              <span><CircleHelp size={13} />{official ? "工作台独立保存登录。图形对话使用官方默认模型，终端可用 /model 切换。" : launchScope === "system" ? "沿用系统已有命令、Key 和配置" : supportsChat ? "图形对话可直接发送、停止和审批。也可用旁边的终端按钮启动。" : "每个标签使用独立终端进程"}</span>
               {launchScope === "workbench" && selectedProfile && <span className="gateway-address">{selectedProfile.gateway}</span>}
             </div>
           </section>
@@ -971,8 +989,8 @@ function App() {
           <section className="terminal-panel">
             <div className="terminal-toolbar">
               <div className="terminal-heading">
-                <TerminalSquare size={16} />
-                <strong>终端工作区</strong>
+                {activeSession?.chat ? <MessageSquare size={16} /> : <TerminalSquare size={16} />}
+                <strong>{activeSession?.chat ? "图形对话" : "终端工作区"}</strong>
                 <button className="session-list-trigger" title="运行列表" aria-label="运行列表"
                   aria-haspopup="dialog" aria-expanded={showSessions} disabled={!sessions.length}
                   onClick={() => setShowSessions(true)}>
@@ -982,22 +1000,28 @@ function App() {
                 {activeSession?.permissions && <small>{activeSession.permissions}</small>}
               </div>
               <div className="terminal-toolbar-actions">
-                {activeSession?.client === "codex" && <div className="segmented-control view-switch" role="group" aria-label="会话视图">
+                {activeSession?.chat && !terminalFullscreen &&
+                  <button className="new-terminal-button" aria-expanded={configureChat} onClick={() => setConfigureChat(!configureChat)}>
+                    <Settings2 size={14} />{configureChat ? "收起配置" : "配置任务"}
+                  </button>}
+                {activeSession?.client === "codex" && !activeSession.chat && <div className="segmented-control view-switch" role="group" aria-label="会话视图">
                   <button aria-pressed={!activeSession.conversation} onClick={() => showConversation(activeSession.id, false)}>终端</button>
                   <button aria-pressed={!!activeSession.conversation} title="只读对话" onClick={() => showConversation(activeSession.id, true)}>对话</button>
                 </div>}
                 {activeSession?.conversation && <small>只读</small>}
-                {activeSession && activeSession.client !== "agy" && !activeSession.conversation && activeSession.exitCode === null &&
+                {activeSession && activeSession.client !== "agy" && !activeSession.chat && !activeSession.conversation && activeSession.exitCode === null &&
                   <button className="secondary-button" onClick={() => {
                     if (activeSession.client !== "agy") setReasoningTarget({ id: activeSession.id, client: activeSession.client });
                   }}>思考强度</button>}
-                {activeSession && activeSession.exitCode === null && (
+                {activeSession && !activeSession.chat && activeSession.exitCode === null && (
                   <button className="icon-button stop-button" title="停止并关闭此终端" disabled={closingIds.includes(activeSession.id)} onClick={() => closeSession(activeSession)}><Square size={13} fill="currentColor" /></button>
                 )}
                 <button className="icon-button fullscreen-button" title={terminalFullscreen ? "退出终端全屏" : "终端全屏"} onClick={() => setTerminalFullscreen((value) => !value)}>
                   {terminalFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
                 </button>
-                <button className="new-terminal-button" disabled={!canStart} onClick={() => startSession("new")}><Plus size={14} />新建会话</button>
+                <button className="new-terminal-button" disabled={!canStart} onClick={() => startSession("new", undefined, !!activeSession?.chat && supportsChat)}>
+                  <Plus size={14} />{activeSession?.chat && supportsChat ? "新建对话" : "新建会话"}
+                </button>
               </div>
             </div>
 
@@ -1049,7 +1073,7 @@ function App() {
                     }}>
                       <span className={`tab-state ${session.exitCode === null ? "running" : "ended"}`} />
                       <span className="tab-label" title={`${session.title}\n${session.workspace}\n配置：${session.profileName}`}>
-                        {clientName[session.client]} · {modeLabel(session.mode)}
+                        {clientName[session.client]} · {session.chat ? "图形对话" : modeLabel(session.mode)}
                         {activity.unread.has(session.id) && <b className="unread-label">新回复</b>}
                         <small>{pathBasename(session.workspace)} · {session.model}</small>
                       </span>
@@ -1069,7 +1093,11 @@ function App() {
                   {launchScope === "workbench" && !selectedProfile && <button onClick={() => setShowProfileDialog(true)}><Plus size={14} />添加调用配置</button>}
                 </div>
               )}
-              {sessions.map((session) => (
+              {sessions.map((session) => session.chat ? (
+                <ChatPane key={session.id} sessionId={session.id} project={pathBasename(session.workspace)}
+                  model={session.model} active={session.id === selectedSessionId}
+                  running={session.exitCode === null && !closingIds.includes(session.id)} />
+              ) : (
                 <TerminalPane
                   key={session.id}
                   session={session}
@@ -1353,7 +1381,7 @@ function SessionList({ sessions, selected, close, select, activity, unread, unav
               <small title={session.id}>{session.profileName} · {session.model} · #{session.id.slice(0, 8)}</small>
             </span>
             <span className="session-activity">
-              <span>{ended ? "终端已退出" : !unavailable && phaseLabel(state?.phase) || "终端已打开"}</span>
+              <span>{ended ? (session.chat ? "对话已结束" : "终端已退出") : !unavailable && phaseLabel(state?.phase) || (session.chat ? "图形对话" : "终端已打开")}</span>
               {!ended && <small>{control === undefined ? "输入方未知" : control ? "移动端控制" : "本机控制"}</small>}
               {when && <time dateTime={when.toISOString()}>最近活动 {when.toLocaleString("zh-CN", { hour12: false })}</time>}
             </span>

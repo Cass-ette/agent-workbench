@@ -120,6 +120,10 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
     MaterialTheme(colorScheme = palette.scheme()) {
         var page by rememberSaveable { mutableIntStateOf(0) }
         var fullscreen by rememberSaveable { mutableStateOf(false) }
+        var chatOverview by rememberSaveable { mutableStateOf(false) }
+        val selectedChat = model.sessions.firstOrNull { it.id == model.selectedSession && it.isChat }
+        LaunchedEffect(model.selectedSession, model.terminalRevealVersion) { chatOverview = false }
+        val focusedChat = selectedChat.takeIf { page == 0 && !chatOverview }
         val activity = LocalContext.current as? MainActivity
         SideEffect {
             activity?.let {
@@ -136,10 +140,11 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
         val terminalInput = page == 0 && model.terminalInputSession.isNotBlank() &&
             WindowInsets.ime.getBottom(LocalDensity.current) > 0
         BackHandler(fullscreen) { fullscreen = false }
+        BackHandler(focusedChat != null) { fullscreen = false; chatOverview = true }
         Scaffold(
             modifier = Modifier.fillMaxSize().imePadding(),
             contentWindowInsets = if (fullscreen && page == 0) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
-            topBar = { if (!fullscreen && !terminalInput) TopAppBar(title = { Column {
+            topBar = { if (!fullscreen && !terminalInput && focusedChat == null) TopAppBar(title = { Column {
                 Text("Agent 工作台", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val connection = if (model.bridgeReconnecting) "正在重连" else if (model.connected) "本地已连接" else "环境未连接"
                 Text(if (BuildConfig.DEBUG) "开发预览 · $connection" else connection,
@@ -151,7 +156,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                 ActionIcon(R.drawable.ic_update, updates.nextVersion?.let { "可更新至 $it" } ?: "检查更新",
                     hasUpdate = updates.nextVersion != null, onClick = updates::open)
             }) },
-            bottomBar = { if (!fullscreen && !terminalInput) NavigationBar {
+            bottomBar = { if (!fullscreen && !terminalInput && focusedChat == null) NavigationBar {
                 listOf("工作区", "调用配置", "运行环境").forEachIndexed { index, label ->
                     NavigationBarItem(selected = page == index, onClick = { page = index }, label = { Text(label) }, icon = {
                         Icon(when (index) { 0 -> Icons.Outlined.Home; 1 -> Icons.Outlined.AccountCircle; else -> Icons.Outlined.Settings }, label)
@@ -159,11 +164,16 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                 }
             } },
         ) { padding ->
-            Column(Modifier.fillMaxSize().padding(padding)) {
+            if (focusedChat != null) {
+                ChatWorkspace(model, focusedChat, Modifier.fillMaxSize().padding(padding)) {
+                    fullscreen = false
+                    chatOverview = true
+                }
+            } else Column(Modifier.fillMaxSize().padding(padding)) {
                 if (model.error.isNotBlank()) Notice(model.error, true)
                 else if (model.notice.isNotBlank() && !fullscreen && !terminalInput) Notice(model.notice, false)
                 when (page) {
-                    0 -> WorkspaceScreen(model, fullscreen, terminalInput, { fullscreen = !fullscreen }, { fullscreen = false; page = it })
+                    0 -> WorkspaceScreen(model, fullscreen, terminalInput, { fullscreen = !fullscreen }, { fullscreen = false; page = it }, { chatOverview = false })
                     1 -> ProfilesScreen(model)
                     else -> EnvironmentScreen(model, requestTermuxPermission) { page = 0 }
                 }
@@ -183,7 +193,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
             .padding(horizontal = 18.dp, vertical = 9.dp))
 }
 
-@Composable private fun WorkspaceScreen(model: WorkbenchModel, fullscreen: Boolean, terminalInput: Boolean, toggleFullscreen: () -> Unit, changePage: (Int) -> Unit) {
+@Composable private fun WorkspaceScreen(model: WorkbenchModel, fullscreen: Boolean, terminalInput: Boolean, toggleFullscreen: () -> Unit, changePage: (Int) -> Unit, showChat: () -> Unit) {
     // TabRow subcomposes its contents later. Capture one immutable list so
     // removing the selected last tab cannot mix its old index with new tabs.
     val sessions = model.sessions
@@ -202,10 +212,10 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
     val tablet = screen.smallestScreenWidthDp >= 600
     val configHeight = minOf(370.dp, screen.screenHeightDp.dp / 3)
     val taskScroll = rememberScrollState()
-    LaunchedEffect(sessions.size) { if (sessions.isNotEmpty()) expanded = false }
-    LaunchedEffect(model.terminalRevealVersion) { if (model.terminalRevealVersion > 0) expanded = false }
+    LaunchedEffect(sessions.size) { if (sessions.isNotEmpty()) expanded = selectedSession?.isChat == true }
+    LaunchedEffect(model.terminalRevealVersion) { if (model.terminalRevealVersion > 0 && selectedSession?.isChat != true) expanded = false }
     LaunchedEffect(sessions.map { it.id }, model.selectedSession) {
-        val available = sessions.map { it.id }.filter { it != model.selectedSession }
+        val available = sessions.filterNot { it.isChat }.map { it.id }.filter { it != model.selectedSession }
         if (splitOtherSessionId !in available) splitOtherSessionId = available.firstOrNull().orEmpty()
         if (available.isEmpty()) splitEnabled = false
     }
@@ -264,6 +274,8 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                     Text("Codex 命令兼容模式（关闭 Linux 沙箱，保留按需审批）", style = MaterialTheme.typography.labelSmall)
                 }
                 Spacer(Modifier.height(8.dp))
+                val supportsNewChat = supportsChat(model.options.client, model.options.mode)
+                if (supportsNewChat) ChatLaunchChoice(model.newLocalChat) { model.newLocalChat = it }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     val inVm = model.runtimeEnvironment == "vm"
                     val modes = if (inVm) listOf("new" to "新会话", "continue" to "恢复 VM 当前配置的最近对话",
@@ -281,10 +293,10 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                                 }
                             }
                         })
-                    Button(onClick = { if (model.options.mode == "new") model.launch() else confirmResume = true },
+                    Button(onClick = { if (model.options.mode == "new") model.launch(chat = supportsNewChat && model.newLocalChat) else confirmResume = true },
                         enabled = model.connected && !model.busy && model.localAgentSupported,
                         modifier = Modifier.height(56.dp)) {
-                        Text(if (!inVm && model.options.mode == "resume") "启动分支" else "启动 Agent")
+                        Text(if (supportsNewChat && model.newLocalChat) "新建对话" else if (!inVm && model.options.mode == "resume") "启动分支" else "启动 Agent")
                     }
                 }
                 Text(if (model.runtimeEnvironment == "vm") "Agent 在完整 Linux VM 中执行，模型请求发往所选网关；VM 内可运行 Docker 和系统级任务。首次启动可能需要等待虚拟机就绪。"
@@ -317,10 +329,10 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
         } else {
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 // IME height changes must not tear down the second terminal.
-                val canSplit = tablet && maxWidth >= 760.dp && sessions.size >= 2
+                val canSplit = tablet && maxWidth >= 760.dp && sessions.count { !it.isChat } >= 2 && selectedSession?.isChat != true
                 Column(Modifier.fillMaxSize()) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("终端", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+                        Text(if (selectedSession?.isChat == true) "会话" else "终端", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
                         Text(if (model.localExecution) usageCompact(model.usage) else "电脑用量见桌面工作台", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                         if (model.localExecution) {
                             Box {
@@ -356,7 +368,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                         }
                         if (canSplit) TextButton(onClick = {
                             if (!splitEnabled && splitOtherSessionId.isBlank()) {
-                                splitOtherSessionId = sessions.firstOrNull { it.id != model.selectedSession }?.id.orEmpty()
+                                splitOtherSessionId = sessions.firstOrNull { !it.isChat && it.id != model.selectedSession }?.id.orEmpty()
                             }
                             splitEnabled = !splitEnabled
                         }) { Text(if (splitEnabled) "退出分屏" else "分屏") }
@@ -373,7 +385,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                                     Text("右侧：${sessions.firstOrNull { it.id == splitOtherSessionId }?.title ?: "选择终端"}", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 DropdownMenu(expanded = otherMenu, onDismissRequest = { otherMenu = false }) {
-                                    sessions.filter { it.id != model.selectedSession }.forEach { candidate ->
+                                    sessions.filter { !it.isChat && it.id != model.selectedSession }.forEach { candidate ->
                                         DropdownMenuItem(text = { Text(candidate.title, maxLines = 1, overflow = TextOverflow.Ellipsis) }, onClick = {
                                             splitOtherSessionId = candidate.id
                                             otherMenu = false
@@ -386,11 +398,20 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                     TerminalSessionTabs(sessions, selectedSession?.id.orEmpty(), onSelect = { id ->
                         val previous = model.selectedSession
                         model.selectedSession = id
+                        if (sessions.any { it.id == id && it.isChat }) showChat()
                         if (splitEnabled && splitOtherSessionId == id) splitOtherSessionId = previous
                     }, onClose = { closeTabPending = it }, onMove = model::moveSession)
                     val primary = selectedSession ?: sessions.first()
-                    val secondary = sessions.firstOrNull { it.id == splitOtherSessionId && it.id != primary.id }
-                    if (splitEnabled && canSplit && secondary != null) {
+                    val secondary = sessions.firstOrNull { !it.isChat && it.id == splitOtherSessionId && it.id != primary.id }
+                    if (primary.isChat) {
+                        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            OutlinedButton(onClick = showChat) {
+                                ClientIcon(primary.client, Modifier.size(20.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("返回对话")
+                            }
+                        }
+                    } else if (splitEnabled && canSplit && secondary != null) {
                         Row(Modifier.weight(1f).fillMaxWidth()) {
                             key(primary.id) {
                                 TerminalPanel(model, primary, Modifier.weight(1f), showTitle = true)
@@ -411,13 +432,14 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
         val login = session.client == "ssh-login"
         AlertDialog(
             onDismissRequest = { closeTabPending = null },
-            title = { Text(if (login) "断开这台电脑？" else if (session.remoteTarget.isNotEmpty()) "断开此会话？" else "关闭此终端？") },
+            title = { Text(if (login) "断开这台电脑？" else if (session.remoteTarget.isNotEmpty()) "断开此会话？" else if (session.isChat) "关闭此对话？" else "关闭此终端？") },
             text = { Text(when {
                 login -> "将关闭平板上的电脑登录通道和此标签；电脑上运行中的任务会继续。"
                 session.remoteTarget.isNotEmpty() -> "将移除平板上的会话标签；电脑上的任务会继续运行。"
+                session.isChat -> "将停止本地 Agent，未发送的草稿不会保留。"
                 else -> "该标签中的 Agent 与 Shell 将停止。"
             }) },
-            confirmButton = { TextButton(onClick = { closeTabPending = null; model.close(session.id) }) { Text(if (login || session.remoteTarget.isNotEmpty()) "断开" else "关闭终端") } },
+            confirmButton = { TextButton(onClick = { closeTabPending = null; model.close(session.id) }) { Text(if (login || session.remoteTarget.isNotEmpty()) "断开" else if (session.isChat) "关闭对话" else "关闭终端") } },
             dismissButton = { TextButton(onClick = { closeTabPending = null }) { Text("取消") } },
         )
     }

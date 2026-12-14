@@ -7,13 +7,14 @@ export interface TerminalActivity {
   running: boolean;
   last_activity?: number;
   remote_control?: boolean;
-  phase?: "unknown" | "working" | "completed" | "interrupted" | "failed";
+  phase?: "unknown" | "working" | "completed" | "interrupted" | "failed" | "awaiting_approval";
   reply_id?: string;
 }
 
 export function phaseLabel(phase: TerminalActivity["phase"]) {
   switch (phase) {
     case "working": return "处理中";
+    case "awaiting_approval": return "待审批";
     case "completed": return "本轮结束";
     case "failed": return "本轮失败";
     case "interrupted": return "已中断";

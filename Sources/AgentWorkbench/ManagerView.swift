@@ -348,10 +348,10 @@ struct ManagerView: View {
 
     private var taskContextBar: some View {
         HStack(spacing: 12) {
-            Image(systemName: model.selectedTerminal?.client == .codex ? "terminal.fill" : "bubble.left.and.bubble.right.fill")
+            Image(systemName: model.selectedTerminal?.chat == nil ? "terminal.fill" : "bubble.left.and.bubble.right.fill")
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 2) {
-                Text("当前终端")
+                Text(model.selectedTerminal?.chat == nil ? "当前终端" : "图形对话")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Text("\(model.selectedTerminal?.client.title ?? "Agent") · \(model.selectedTerminal?.model ?? "") · \(model.selectedTerminal?.workspaceName ?? "") · \(model.runningSessionCount) 个运行中")
@@ -370,15 +370,19 @@ struct ManagerView: View {
             }
             .buttonStyle(.borderless)
             .help("展开模型、项目和会话配置")
-            Button {
-                model.requestLaunch()
-            } label: {
-                Label("新建任务", systemImage: "plus")
+            if model.supportsChat {
+                chatButton.controlSize(.small)
+            } else {
+                Button {
+                    model.requestLaunch()
+                } label: {
+                    Label("新建任务", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(!model.canLaunch)
+                .help(model.usesSystemCLI ? "使用所选客户端的系统配置新增终端" : "使用当前工作台配置新增一个独立终端")
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .disabled(!model.canLaunch)
-            .help(model.usesSystemCLI ? "使用所选客户端的系统配置新增终端" : "使用当前工作台配置新增一个独立终端")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
@@ -386,6 +390,15 @@ struct ManagerView: View {
     }
 
     @State private var reasoningPresented = false
+    private var chatButton: some View {
+        Button { model.requestLaunch(chat: true) } label: {
+            Label("图形对话", systemImage: "bubble.left.and.text.bubble.right")
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(!model.canLaunch)
+        .help("在 \(model.workspace) 新建可直接发送、停止和审批的 Codex 对话")
+    }
+
     private var configuration: some View {
         HStack(spacing: 10) {
             HStack(spacing: 2) {
@@ -501,14 +514,24 @@ struct ManagerView: View {
             .help(model.selectedHistory.map { "分支来源：\($0.title)" } ??
                   "恢复使用对话的原配置，范围为当前项目目录。")
 
-            Button {
-                model.requestLaunch()
-            } label: {
-                Label(model.sessionMode == .resume && !model.usesSystemCLI ? "启动分支" : "启动", systemImage: "play.fill")
+            if model.supportsChat {
+                Button { model.requestLaunch() } label: {
+                    Image(systemName: "terminal")
+                }
+                .help("新建 Codex 终端会话")
+                .accessibilityLabel("新建终端")
+                .disabled(!model.canLaunch)
+                chatButton
+            } else {
+                Button {
+                    model.requestLaunch()
+                } label: {
+                    Label(model.sessionMode == .resume && !model.usesSystemCLI ? "启动分支" : "启动", systemImage: "play.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!model.canLaunch)
+                .keyboardShortcut(model.selectedTerminal?.chat == nil ? KeyboardShortcut(.return, modifiers: .command) : nil)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(!model.canLaunch)
-            .keyboardShortcut(.return, modifiers: [.command])
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -962,7 +985,7 @@ private struct RunningSessionsList: View {
     }
 }
 
-private struct HarnessIcon: View {
+struct HarnessIcon: View {
     let client: ClientKind
     var body: some View {
         if let url = Bundle.main.url(forResource: client.rawValue, withExtension: "pdf", subdirectory: "Harness"),

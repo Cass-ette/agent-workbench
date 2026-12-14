@@ -280,7 +280,7 @@ struct TerminalPanel: View {
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                if let session = model.selectedTerminal, session.isRunning {
+                if let session = model.selectedTerminal, session.isRunning, session.chat == nil {
                     Button(role: .destructive) {
                         session.stop()
                     } label: {
@@ -326,7 +326,7 @@ struct TerminalPanel: View {
                 .background(palette.color("mantle"))
                 .overlay(alignment: .bottom) { Divider() }
 
-            if let session = model.selectedTerminal, session.client != .agy {
+            if let session = model.selectedTerminal, session.client != .agy, session.chat == nil {
                 HStack {
                     if session.client == .codex {
                         Picker("会话视图", selection: Binding(
@@ -334,7 +334,7 @@ struct TerminalPanel: View {
                             set: { model.showConversation($0, for: session) }
                         )) {
                             Text("终端").tag(false)
-                            Text("对话").tag(true)
+                            Text("回顾").tag(true)
                         }
                         .labelsHidden().pickerStyle(.segmented).frame(width: 118).controlSize(.small)
                     }
@@ -369,14 +369,17 @@ struct TerminalPanel: View {
                         }
                     }
                 }
-                ForEach(model.terminalSessions) { [model] session in
+                ForEach(model.terminalSessions.filter { $0.chat == nil }) { [model] session in
                     TerminalSessionPane(session: session, style: style,
                                         isSelected: model.selectedTerminalID == session.id && !model.conversationTabs.contains(session.id),
                                         onExit: { [weak model, weak session] code in
                                             if let session { model?.processDidExit(sessionID: session.id, exitCode: code) }
                                         })
                 }
-                if let session = model.selectedTerminal, model.conversationTabs.contains(session.id) {
+                if let session = model.selectedTerminal, let chat = session.chat {
+                    ChatPane(chat: chat, client: session.client, model: session.model, project: session.workspaceName)
+                        .id(session.id)
+                } else if let session = model.selectedTerminal, model.conversationTabs.contains(session.id) {
                     ConversationPane(transcript: model.activity(session).transcript) {
                         model.showConversation(false, for: session)
                     }

@@ -107,6 +107,9 @@ model = data["model"]
 gateway = data["gateway"].rstrip("/")
 key = data["key"]
 mode = data.get("mode", "new")
+chat = data.get("chat") is True
+if chat and (client != "codex" or mode != "new"):
+    raise SystemExit("图形对话仅支持新建 Codex 会话")
 effort = data.get("reasoning_effort") or ""
 if effort not in ("", "default", "low", "medium", "high", "xhigh", "max"):
     raise SystemExit("思考强度无效")
@@ -217,6 +220,9 @@ if (tools_root / "tools.json").exists():
     sys.path.insert(0, "/usr/local/lib")
     import wb_tool_bridge
     args += wb_tool_bridge.apply_tools(tools_root, config, client)
+if chat:
+    import chat_runtime
+    raise SystemExit(chat_runtime.run(args, env, str(workspace)))
 os.execvpe(args[0], args, env)
 '''
 
@@ -316,8 +322,7 @@ class LinuxVM:
                 "-o", "UserKnownHostsFile=" + str(self.root / "known_hosts"),
                 "-o", "StrictHostKeyChecking=yes", "-o", "IdentitiesOnly=yes",
                 "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=30"]
-        if terminal:
-            args.append("-tt")
+        args.append("-tt" if terminal else "-T")
         args.append("root@127.0.0.1")
         if command:
             args.append(command)
@@ -609,6 +614,9 @@ class LinuxVM:
         key = str(payload.get("key") or "")
         gateway = str(payload.get("gateway") or "").rstrip("/")
         mode = payload.get("mode", "new")
+        chat = payload.get("chat") is True
+        if chat and (client != "codex" or mode != "new"):
+            raise ValueError("图形对话仅支持新建 Codex 会话")
         import agent_reasoning
         effort = agent_reasoning.normalize(payload.get("reasoning_effort"))
         if payload.get("permission_mode", "standard") not in {"restricted", "standard", "full", "dangerous"}:
@@ -624,14 +632,18 @@ class LinuxVM:
             scope = scope_id(payload.get("profile_id"), gateway_base(gateway, protocol), protocol, model,
                              guest_workspace, hashlib.sha256(key.encode()).hexdigest())[:24]
         data = {"client": client, "agy_protocol": protocol, "model": model, "key": key, "gateway": gateway,
-                "workspace": str(guest_workspace), "scope": scope, "mode": mode,
+                "workspace": str(guest_workspace), "scope": scope, "mode": mode, "chat": chat,
                 "codex_compatibility": payload.get("codex_compatibility") is True,
                 "permission_mode": payload.get("permission_mode", "standard"), "reasoning_effort": effort}
         self.start()
         self.wait_ready()
         # Update only the guest launcher and bridge for new sessions; do not
         # reinstall agents or interrupt terminals already running in the VM.
-        self.sync_tool_bridge()
+        if chat:
+            runner = self.sync_tool_bridge(chat=True)
+        else:
+            self.sync_tool_bridge()
+            runner = "/usr/local/bin/wb-agent-runner.py"
         shared_workspace = self.ssh("test -d " + shlex.quote(str(guest_workspace)) +
                                     " && test -w " + shlex.quote(str(guest_workspace)),
                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
@@ -642,28 +654,43 @@ class LinuxVM:
         if check.returncode:
             raise ValueError("VM 中尚未安装 " + client + "；请到运行环境页安装 / 检查 Linux VM")
         remote = "/tmp/wb-agent-" + uuid.uuid4().hex + ".json"
-        transfer = self.ssh("umask 077; cat > " + shlex.quote(remote),
-                            input=json.dumps(data, ensure_ascii=False).encode(),
-                            capture_output=True, timeout=30)
-        if transfer.returncode:
-            raise ValueError("未能安全传递 VM Agent 启动配置")
         try:
-            result = self.ssh("exec python3 /usr/local/bin/wb-agent-runner.py " + shlex.quote(remote), terminal=True)
+            transfer = self.ssh("umask 077; cat > " + shlex.quote(remote),
+                                input=json.dumps(data, ensure_ascii=False).encode(),
+                                capture_output=True, timeout=30)
+            if transfer.returncode:
+                raise ValueError("未能安全传递 VM Agent 启动配置")
+            result = self.ssh("exec python3 " + shlex.quote(runner) + " " + shlex.quote(remote), terminal=not chat)
             return result.returncode
         finally:
             self.ssh("rm -f -- " + shlex.quote(remote), stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
 
-    def sync_tool_bridge(self):
+    def sync_tool_bridge(self, chat=False):
         import tool_bridge
         module = Path(tool_bridge.__file__).read_bytes()
-        script = "umask 077; mkdir -p /usr/local/lib /usr/local/bin\n"
+        script = "set -eu\numask 077; mkdir -p /usr/local/lib /usr/local/bin\n"
         import agy_client
-        for path, content in (("/usr/local/lib/agy_client.py", Path(agy_client.__file__).read_bytes()),
-                              ("/usr/local/lib/wb_tool_bridge.py", module),
-                              ("/usr/local/bin/wb-agent-runner.py", AGENT_RUNNER.encode())):
-            script += "printf '%s' " + shlex.quote(base64.b64encode(content).decode()) + " | base64 -d > " + path + "\n"
-        self.ssh(script, stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=True)
+        files = {"/usr/local/lib/agy_client.py": Path(agy_client.__file__).read_bytes(),
+                 "/usr/local/lib/wb_tool_bridge.py": module}
+        runner = "/usr/local/bin/wb-agent-runner.py"
+        if chat:
+            # A concurrent launch from an older bridge may refresh the original
+            # PTY runner. Keep the pipe protocol and its matching runtime together.
+            from chat_runtime import __file__ as runtime_path
+            runtime = Path(runtime_path).read_bytes()
+            version = hashlib.sha256(AGENT_RUNNER.encode() + runtime).hexdigest()[:16]
+            directory = "/usr/local/lib/wb-chat-" + version
+            script += "mkdir -p " + directory + "\n"
+            files[directory + "/chat_runtime.py"] = runtime
+            runner = directory + "/runner.py"
+        files[runner] = AGENT_RUNNER.encode()
+        for path, content in files.items():
+            script += "printf '%s' " + shlex.quote(base64.b64encode(content).decode()) + " | base64 -d > " + path + ".$$\n"
+            script += "mv " + path + ".$$ " + path + "\n"
+        # Stream the package on stdin so no single argv exceeds Android's limit.
+        self.ssh("sh -s", input=script.encode(), capture_output=True, timeout=30, check=True)
+        return runner
 
     def manage_tools(self, action, client, payload):
         if client not in SUPPORTED_CLIENTS or action not in ("get", "save", "import"):

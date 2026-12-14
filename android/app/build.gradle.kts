@@ -5,6 +5,7 @@ plugins {
 
 val historyAssetsDirectory = layout.buildDirectory.dir("generated/historyAssets")
 val historyAssets = tasks.register<Sync>("prepareHistoryAssets") {
+    from(rootProject.file("../backend/chat_runtime.py"))
     from(rootProject.file("../shared/CATPPUCCIN-LICENSE"))
     from(rootProject.file("../Resources/Harness/LICENSE")) { rename { "HARNESS-ICONS-LICENSE" } }
     from(rootProject.file("../backend/agent_reasoning.py"), rootProject.file("../backend/agy_client.py"), rootProject.file("../backend/agy_history.py"))

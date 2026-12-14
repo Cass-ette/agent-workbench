@@ -465,7 +465,15 @@ fn scan_matching(root: &Path, workspace: Option<&Path>) -> Vec<Conversation> {
     }
     found.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.3.cmp(&b.3)));
     let mut rows: Vec<_> = found.into_iter().filter_map(|(updated, client, home, path, profile)| {
-        let row = read(client, home, &path, updated, &profile.to_string_lossy(), "workbench")?;
+        let official = client == "codex" && profile == crate::official::PROFILE;
+        let mut row = read(client, home, &path, updated, &profile.to_string_lossy(), "workbench")?;
+        if official {
+            row.scope = "official".into();
+            row.profile_id = crate::official::PROFILE.into();
+            row.profile_name = "Codex 官方账号".into();
+            row.gateway.clear();
+            row.key_fingerprint.clear();
+        }
         let matches = target.as_ref().map_or(true, |target| {
             fs::canonicalize(&row.workspace).is_ok_and(|path| canonical_paths_equal(&path, target))
         });

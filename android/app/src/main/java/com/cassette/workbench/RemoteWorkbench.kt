@@ -6,21 +6,20 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.text.style.TextOverflow
 import org.json.JSONObject
 
 data class RemoteProfile(val id: String, val name: String)
 data class RemoteTask(
     val id: String, val title: String, val workspace: String, val running: Boolean, val client: String = "",
     val remoteControl: Boolean? = null, val lastActivity: Long? = null, val phase: String = "",
+    val replyId: String = "",
 ) {
+    fun unread(lastRead: String?) = running && replyId.isNotBlank() && replyId != lastRead
+    fun needsAttention(lastRead: String?) = running &&
+        (unread(lastRead) || phase in listOf("failed", "awaitingReply", "awaiting_input", "awaiting_reply", "awaitingApproval", "awaiting_approval"))
     fun status(): String = listOfNotNull(
-        when (phase) {
-            "working" -> "处理中"
-            "completed" -> "本轮结束"
-            "interrupted" -> "已中断"
-            "failed" -> "本轮失败"
-            else -> null
-        },
+        remotePhaseLabel(phase),
         remoteControl?.let { if (it) "移动端控制" else "电脑控制" },
         lastActivity?.let { "最近活动 " + remoteTime(it) },
     ).joinToString(" · ")
@@ -46,7 +45,7 @@ data class RemoteWorkbench(
                 RemoteTask(row.getString("id"), row.getString("title"), row.getString("workspace"), row.optBoolean("running", true), row.optString("client"),
                     row.opt("remote_control") as? Boolean,
                     row.optDouble("last_activity").takeIf { it.isFinite() && it > 0 }?.let { (it * 1000).toLong() },
-                    row.optString("phase"))
+                    row.optString("phase"), (row.opt("reply_id") as? String).orEmpty())
             }, value.optString("workspace"), value.optString("profile_id"), value.optString("client", "codex"), value.optString("model"),
                 value.optJSONObject("permissions")?.optString("codex", "unreviewed") ?: "unreviewed",
                 value.optJSONObject("permissions")?.optString("claude", "unreviewed") ?: "unreviewed",
@@ -59,7 +58,7 @@ data class RemoteWorkbench(
 
 @Composable internal fun RemoteWorkbenchPanel(model: WorkbenchModel, history: (Boolean) -> Unit) {
     val remote = model.remoteWorkbench
-    Text("使用电脑上的客户端、Key、项目和对话历史，手机无需安装对应 Agent。断开手机不结束电脑任务。", style = MaterialTheme.typography.bodySmall)
+    if (remote == null) Text("使用电脑上的客户端、项目和对话历史。断开手机不结束电脑任务。", style = MaterialTheme.typography.bodySmall)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Button(onClick = model::connectRemote, enabled = !model.busy) {
             Text(if (model.remoteConnecting) "打开电脑登录终端" else if (remote == null) "连接电脑工作台" else "重新连接")
@@ -72,14 +71,21 @@ data class RemoteWorkbench(
         Text("首次登录请在下方终端输入电脑密码；电脑工作台须在“手机连接”中允许接续。", style = MaterialTheme.typography.bodySmall)
         return
     }
-    Text("工具和权限沿用电脑会话；本轮请在电脑端修改工具与权限。系统授权仍在电脑上完成。", style = MaterialTheme.typography.bodySmall)
-    ChoiceField("启动方式", if (model.remoteScope == "system") "系统 CLI（电脑）" else "工作台配置（电脑）", Modifier.fillMaxWidth(),
-        listOf("workbench" to "工作台配置（电脑）", "system" to "系统 CLI（电脑）"), { model.remoteScope = it })
+    RemoteRunningTasks(model, remote)
+    HorizontalDivider(Modifier.padding(vertical = 8.dp))
+    Text("在电脑上启动", style = MaterialTheme.typography.titleSmall)
+    val scopes = remoteLaunchScopes(model.remoteClient, remote.capabilities)
+    ChoiceField("启动方式", scopes.firstOrNull { it.first == model.remoteScope }?.second ?: "请选择启动方式", Modifier.fillMaxWidth(),
+        scopes, { model.remoteScope = it })
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
         if (model.remoteScope == "workbench") ChoiceField("电脑调用配置", remote.profiles.firstOrNull { it.id == model.remoteProfile }?.name ?: "选择电脑配置",
             Modifier.weight(1f), remote.profiles.map { it.id to it.name }, model::selectRemoteProfile)
-        ClientSelector(model.remoteClient, remote.clients) { model.remoteClient = it }
+        ClientSelector(model.remoteClient, remote.clients) {
+            model.remoteClient = it
+            if (it != "codex" && model.remoteScope == "official") model.remoteScope = "workbench"
+        }
     }
+    if (model.remoteScope == "official") Text("沿用电脑工作台已登录的 ChatGPT 账号。需要登录时请在电脑上完成。", style = MaterialTheme.typography.bodySmall)
     if (model.remoteScope == "workbench") {
         if(remote.capabilities.contains("reasoning-effort")) ReasoningEffortSlider(model.remoteStartupReasoningEffort, model::setRemoteStartupReasoningEffort, "电脑启动默认思考强度")
         OutlinedTextField(value = model.remoteModel, onValueChange = { model.remoteModel = it }, label = { Text("电脑模型 ID") },
@@ -97,15 +103,29 @@ data class RemoteWorkbench(
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Button(onClick = { model.launchRemote() }, enabled = !model.busy) { Text("新建会话") }
         TextButton(onClick = { model.launchRemote("recent") }, enabled = !model.busy) { Text("恢复最近对话") }
-        TextButton(onClick = { history(false) }, enabled = !model.busy && model.remoteScope == "workbench") { Text("从历史创建分支") }
+        if (model.remoteScope == "workbench") TextButton(onClick = { history(false) }, enabled = !model.busy) { Text("从历史创建分支") }
     }
-    model.selectedHistory?.let { row ->
+    if (model.remoteScope == "workbench") model.selectedHistory?.let { row ->
         Text("分支来源：${row.title}", style = MaterialTheme.typography.bodySmall)
         TextButton(onClick = { model.launchRemote("fork", row) }, enabled = !model.busy) { Text("用当前配置创建分支") }
     }
     TextButton(onClick = { history(true) }, enabled = !model.busy) { Text("电脑全部项目历史") }
-    Text("电脑运行中的会话", style = MaterialTheme.typography.titleSmall)
-    remote.tasks.filter { it.running }.forEach { task ->
+}
+
+@Composable private fun RemoteRunningTasks(model: WorkbenchModel, remote: RemoteWorkbench) {
+    val target = model.sshTarget?.id ?: return
+    var attentionOnly by remember(target) { mutableStateOf(false) }
+    val running = remote.tasks.filter { it.running }.sortedByDescending { it.lastActivity }
+    val pending = running.filter { it.needsAttention(model.readReply(target, it.id)) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Text("电脑会话 · ${running.size}", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+        FilterChip(selected = attentionOnly, onClick = { attentionOnly = !attentionOnly },
+            label = { Text("需我处理 · ${pending.size}") })
+    }
+    if (running.isEmpty() || (attentionOnly && pending.isEmpty())) {
+        Text(if (running.isEmpty()) "电脑上暂无运行中的会话" else "暂无需要处理的会话", style = MaterialTheme.typography.bodySmall)
+    }
+    (if (attentionOnly) pending else running).forEach { task ->
         val tab = model.sessions.firstOrNull { it.remoteTarget == model.sshTarget?.id && it.remoteId == task.id }
         val action = RemoteTaskAction.forTask(tab != null, remote.capabilities)
         TextButton(onClick = {
@@ -120,8 +140,9 @@ data class RemoteWorkbench(
                 Spacer(Modifier.width(8.dp))
             }
             Column(Modifier.weight(1f)) {
-                Text(task.title)
-                Text(task.workspace, style = MaterialTheme.typography.labelSmall)
+                Text(task.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(task.workspace, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (task.unread(model.readReply(target, task.id))) Text("新回复", style = MaterialTheme.typography.labelSmall)
                 val status = task.status()
                 if (status.isNotBlank()) Text(status, style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)

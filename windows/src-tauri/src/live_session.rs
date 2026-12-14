@@ -4,6 +4,7 @@
 use crate::{AppState, TerminalHandle, history, transcript};
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -22,6 +23,43 @@ pub(crate) struct Conversation {
 pub(crate) struct View(Mutex<Option<(Conversation, Option<String>)>>);
 
 impl View {
+    // Mobile readers may request a bounded public projection of the same
+    // verified tab. They cannot choose a rollout path or modify input control.
+    pub(super) fn remote(&self, tab: &str, if_revision: &str) -> Result<Value, String> {
+        let guard = self.0.lock().map_err(|_| "对话状态不可用")?;
+        let Some((conversation, reply)) = guard.as_ref() else {
+            return Ok(json!({"session_id":tab, "available":false}));
+        };
+        let snapshot = &conversation.snapshot;
+        let mut remaining = 48 * 1024;
+        let mut messages = Vec::new();
+        for msg in snapshot.messages.iter().rev().take(64) {
+            if msg.text.len() > remaining {
+                break;
+            }
+            remaining -= msg.text.len();
+            messages.push(json!({"role":msg.role, "text":msg.text}));
+        }
+        messages.reverse();
+        let mut value = json!({
+            "session_id":tab, "available":true, "phase":snapshot.phase,
+            "truncated":messages.len()<snapshot.messages.len(), "messages":messages
+        });
+        if let Some(reply) = reply {
+            value["reply_id"] = json!(reply);
+        }
+        drop(guard);
+        let revision = format!("{:x}", Sha256::digest(value.to_string().as_bytes()));
+        if revision == if_revision {
+            if let Some(fields) = value.as_object_mut() {
+                fields.remove("messages");
+            }
+            value["unchanged"] = json!(true);
+        }
+        value["revision"] = json!(revision);
+        Ok(value)
+    }
+
     pub fn annotate(&self, row: &mut Value) {
         if row["running"] != true {
             return;
@@ -52,7 +90,7 @@ impl View {
                 .iter()
                 .rev()
                 .find(|m| m.role == "assistant" && m.timestamp.is_some_and(|time| time >= opened))
-                .map(|m| m.id.clone());
+                .map(|m| format!("{:x}", Sha256::digest(m.id.as_bytes())));
             (c, reply)
         });
         if let Ok(mut view) = self.0.lock() {
@@ -329,6 +367,58 @@ mod tests {
             .unwrap();
             (path, id)
         }
+    }
+
+    #[test]
+    fn remote_conversation_is_bounded_and_revision_belongs_to_one_tab() {
+        let view = View::default();
+        assert_eq!(
+            view.remote("one", "").unwrap(),
+            json!({"session_id":"one","available":false})
+        );
+        let mut conversation = Conversation {
+            id: "private-rollout".into(),
+            snapshot: transcript::Snapshot::default(),
+        };
+        for i in 0..80 {
+            conversation.snapshot.messages.push(transcript::Message {
+                id: format!("private-rollout:{i}"),
+                role: "assistant".into(),
+                text: i.to_string(),
+                timestamp: Some(10.0),
+            });
+        }
+        view.publish(Some(conversation.clone()), UNIX_EPOCH);
+        let page = view.remote("one", "").unwrap();
+        let revision = page["revision"].as_str().unwrap();
+        assert_eq!(page["messages"].as_array().unwrap().len(), 64);
+        assert_eq!(page["messages"][0], json!({"role":"assistant","text":"16"}));
+        assert_eq!(page["messages"][63]["text"], "79");
+        assert_eq!(page["truncated"], true);
+        assert!(!page.to_string().contains("private-rollout"));
+        let mut row = json!({"running":true});
+        view.annotate(&mut row);
+        assert_eq!(row["reply_id"], page["reply_id"]);
+        let unchanged = view.remote("one", revision).unwrap();
+        assert_eq!(unchanged["unchanged"], true);
+        assert!(unchanged.get("messages").is_none());
+        assert_ne!(view.remote("two", revision).unwrap()["revision"], revision);
+        conversation.snapshot.phase = "completed".into();
+        view.publish(Some(conversation.clone()), UNIX_EPOCH);
+        assert_ne!(view.remote("one", revision).unwrap()["revision"], revision);
+        for msg in &mut conversation.snapshot.messages {
+            msg.text = "中文".repeat(2_500);
+        }
+        view.publish(Some(conversation), UNIX_EPOCH);
+        assert_eq!(
+            view.remote("one", revision).unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        view.publish(None, UNIX_EPOCH);
+        assert_eq!(view.remote("one", revision).unwrap()["available"], false);
     }
 
     #[test]

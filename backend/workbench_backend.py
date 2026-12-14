@@ -41,6 +41,8 @@ MANAGER_LAST_LAUNCH = TEST_ROOT / "manager-last-launch.json"
 SETTINGS = CONFIG_DIR / "settings.json"
 EMPTY_MCP = TEST_ROOT / "empty-mcp.json"
 CODEX_HOME_ROOT = TEST_ROOT / "codex"
+OFFICIAL_CODEX = "official-codex"
+OFFICIAL_CODEX_LABEL = "Codex 官方账号"
 CLAUDE_BRANCH_ROOT = TEST_ROOT / "claude-branches"
 CLAUDE = USER_ROOT / ".local/bin/claude"
 CODEX = USER_ROOT / ".local/bin/codex"
@@ -774,6 +776,87 @@ def codex_environment(home, key):
     return environment
 
 
+def official_codex_context():
+    """Use one private native profile across projects, never the gateway or system home."""
+    home = CODEX_HOME_ROOT / OFFICIAL_CODEX
+    for path in (TEST_ROOT, CODEX_HOME_ROOT, home, home / "config.toml", home / "auth.json",
+                 home / "sessions", home / "skills"):
+        if path.is_symlink():
+            raise RuntimeError("官方账号配置目录含符号链接，已停止。")
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    home.chmod(0o700)
+    # Deliberately do not source the user's shell profile. Use the same CLI for
+    # sign-in, status, logout and PTY launches. Never read its credential files.
+    search = [USER_ROOT / ".local/bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
+    search += [Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(p)]
+    search += [Path("/usr/bin"), Path("/bin"), Path("/usr/sbin"), Path("/sbin")]
+    executable = next((p for p in [CODEX, *(d / "codex" for d in search)]
+                       if p.is_file() and os.access(p, os.X_OK)), None)
+    if executable is None:
+        raise RuntimeError("找不到 Codex CLI，请先安装并检查 PATH。")
+    allowed = ("USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "TERM", "COLORTERM",
+               "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
+               "SSL_CERT_FILE", "SSL_CERT_DIR", "SSH_AUTH_SOCK")
+    environment = {name: os.environ[name] for name in allowed if name in os.environ}
+    bypass = local_network_bypass(os.environ)
+    environment.update(HOME=str(USER_ROOT), CODEX_HOME=str(home), NO_PROXY=bypass, no_proxy=bypass,
+                       PATH=os.pathsep.join(dict.fromkeys(str(d) for d in search)))
+    command = [str(executable), "-c", 'cli_auth_credentials_store="file"',
+               "-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"']
+    return home, environment, command
+
+
+def official_codex_status(home, environment, command):
+    try:
+        result = subprocess.run([*command, "login", "status"], cwd=home, env=environment,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=12)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    # Status may be written to stderr and can mention a key. Only expose an enum.
+    messages = {line.strip().lower() for line in result.stdout.splitlines()}
+    if result.returncode == 0 and b"logged in using chatgpt" in messages:
+        return "signedIn"
+    if result.returncode != 0 and b"not logged in" in messages:
+        return "signedOut"
+    return "unknown"
+
+
+def official_codex_auth(action):
+    home, environment, command = official_codex_context()
+    if action == "status":
+        print(json.dumps({"status": official_codex_status(home, environment, command)}))
+        return
+    if action not in {"login", "logout"}:
+        raise RuntimeError("无效的账号操作。")
+    # The GUI launches this as a separate local process with null stdio. Replacing
+    # it rather than spawning a child lets cancellation stop the login listener.
+    os.chdir(home)
+    os.execve(command[0], [*command, action], environment)
+
+
+def launch_official_codex(workspace_value, history_ref=None, session_id=None,
+                          permission_mode="restricted", reasoning_effort=None):
+    home, environment, command = official_codex_context()
+    if not workspace_value or not Path(workspace_value).is_dir():
+        raise RuntimeError("请选择存在的项目目录。")
+    workspace = Path(workspace_value).resolve(strict=True)
+    if history_ref or session_id:
+        history_module().resolve_history(history_ref, session_id, "codex",
+            [(home, OFFICIAL_CODEX, OFFICIAL_CODEX_LABEL)], [], workspace=workspace)
+    if official_codex_status(home, environment, command) != "signedIn":
+        raise RuntimeError("未能确认工作台的 ChatGPT 登录状态，请在电脑上打开「官方账号」检查。")
+    if session_id:
+        command += ["resume", session_id]
+    command += ["--cd", str(workspace), "--no-alt-screen", "--no-daemon",
+                *agent_permission_args("codex", permission_mode),
+                *agent_reasoning.arguments("codex", reasoning_effort)]
+    command += tool_args(home, "codex") or []
+    remember_workspace(workspace)
+    os.chdir(workspace)
+    os.execve(command[0], command, environment)
+
+
 def build_codex_command(model, workspace, session_mode, history_id=None, fork_history=True, permission_mode="restricted", reasoning_effort=None):
     options = ["--model", model, "--cd", str(workspace), "--no-alt-screen", "--no-daemon",
                *agent_permission_args("codex", permission_mode), *agent_reasoning.arguments("codex", reasoning_effort)]
@@ -799,6 +882,7 @@ def history_module():
 
 def history_roots():
     profiles = {item["id"]: item["name"] for item in load_profiles()}
+    profiles[OFFICIAL_CODEX] = OFFICIAL_CODEX_LABEL
     codex_roots = []
     try:
         parents = [] if CODEX_HOME_ROOT.is_symlink() else list(CODEX_HOME_ROOT.iterdir())
@@ -809,6 +893,8 @@ def history_roots():
             continue
         label = profiles.get(profile_dir.name, "已移除的调用配置")
         codex_roots.append((profile_dir, profile_dir.name, label))
+        if profile_dir.name == OFFICIAL_CODEX:
+            continue
         try:
             homes = [p for p in profile_dir.iterdir()
                      if p.name.startswith("branch-") or (len(p.name) == 16
@@ -1535,7 +1621,8 @@ def main():
         "profile-models", "add-profile-stdin", "remove-profile", "set-gateway-stdin",
         "set-profile-gateway-stdin", "launch", "codex-launch", "agy-launch", "agy-history",
         "tools-get", "tools-save", "tools-import",
-        "screen-probe", "codex-transcripts-stdin",
+        "screen-probe", "codex-transcripts-stdin", "codex-official-status",
+        "codex-official-login", "codex-official-logout", "codex-official-launch",
     ])
     parser.add_argument("--terminal-pid", type=int, default=0)
     parser.add_argument("--model", default=DEFAULT_MODEL)
@@ -1559,6 +1646,11 @@ def main():
         print(json.dumps(codex_transcript_targets(json.load(sys.stdin))))
         return 0
     migrate_legacy_layout()
+    if arguments.action == "codex-official-launch":
+        return launch_official_codex(arguments.workspace, arguments.history_ref, arguments.session_id,
+                                     arguments.permission_mode, arguments.reasoning_effort)
+    if arguments.action.startswith("codex-official-"):
+        return official_codex_auth(arguments.action.removeprefix("codex-official-"))
     if arguments.action.startswith("tools-"):
         if arguments.client not in ("codex", "claude", "agy"):
             raise RuntimeError("请选择客户端")

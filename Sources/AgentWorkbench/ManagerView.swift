@@ -53,7 +53,14 @@ struct ManagerView: View {
             }
         }
         .sheet(isPresented: $isAddProfilePresented) {
-            AddProfileSheet(model: model)
+            AddProfileSheet(model: model, official: model.usesOfficialCodex)
+        }
+        .onChange(of: model.launchScope) { _, current in
+            if current == .official {
+                Task { await model.manageOfficialCodex(.status) }
+            } else if current == .workbench && model.models.isEmpty && model.selectedProfile != nil && !model.isLoadingModels {
+                Task { await model.loadModels(for: model.selectedProfileID) }
+            }
         }
         .sheet(isPresented: $updates.show) {
             WorkbenchUpdateSheet(updates: updates, manager: model)
@@ -178,7 +185,7 @@ struct ManagerView: View {
                 }
                 .buttonStyle(.borderless)
                 .disabled(model.usesSystemCLI)
-                .help("添加当前网关签发的调用 Key")
+                .help("添加 API 网关配置或登录 Codex 官方账号")
                 #endif
             }
             .padding(.horizontal, 16)
@@ -188,6 +195,15 @@ struct ManagerView: View {
                 ProgressView()
                     .controlSize(.small)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.usesOfficialCodex {
+                Button {
+                    isAddProfilePresented = true
+                } label: {
+                    Label("Codex 官方账号", systemImage: "person.crop.circle")
+                }
+                .buttonStyle(.borderless)
+                Text(model.officialStatus.label).font(.caption).foregroundStyle(.secondary)
+                Spacer()
             } else if model.profiles.isEmpty {
                 #if WORKBENCH_LOCAL_UPDATE_TEST
                 ContentUnavailableView {
@@ -198,11 +214,11 @@ struct ManagerView: View {
                 .padding(12)
                 #else
                 ContentUnavailableView {
-                    Label("还没有 Key", systemImage: "key")
+                    Label("添加配置", systemImage: "key")
                 } description: {
-                    Text("添加一把本机调用 Key")
+                    Text("添加 API 网关或登录 Codex 官方账号")
                 } actions: {
-                    Button("添加 Key") { isAddProfilePresented = true }
+                    Button("添加配置") { isAddProfilePresented = true }
                         .buttonStyle(.borderedProminent)
                 }
                 .padding(12)
@@ -267,28 +283,30 @@ struct ManagerView: View {
 
             Spacer(minLength: 12)
             Divider().opacity(0.35)
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(model.isStatusError ? Color.orange : Color.accentColor)
-                    .frame(width: 6, height: 6)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("本机网关")
-                        .font(.system(size: 10, weight: .medium))
-                    Text(URL(string: model.gateway)?.host ?? "127.0.0.1")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
+            if !model.usesOfficialCodex {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(model.isStatusError ? Color.orange : Color.accentColor)
+                        .frame(width: 6, height: 6)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("本机网关")
+                            .font(.system(size: 10, weight: .medium))
+                        Text(URL(string: model.gateway)?.host ?? "127.0.0.1")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        model.showGatewaySettings()
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("设置本机或远程网关地址")
                 }
-                Spacer(minLength: 0)
-                Button {
-                    model.showGatewaySettings()
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                }
-                .buttonStyle(.borderless)
-                .help("设置本机或远程网关地址")
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
         }
     }
 
@@ -387,14 +405,20 @@ struct ManagerView: View {
             }
 
             Picker("启动方式", selection: $model.launchScope) {
-                ForEach(LaunchScope.allCases) { scope in Text(scope.title).tag(scope) }
+                ForEach(model.availableScopes) { scope in Text(scope.title).tag(scope) }
             }
             .labelsHidden()
             .pickerStyle(.menu)
             .fixedSize()
-            .help("工作台配置使用这里选的 Key 和模型。系统 CLI 沿用终端配置。")
+            .help("工作台配置使用所选 Key 和模型。Codex 官方账号使用独立的 ChatGPT 登录。系统 CLI 沿用终端配置。")
 
-            if !model.usesSystemCLI {
+            if model.usesOfficialCodex {
+                Button { isAddProfilePresented = true } label: {
+                    Label(model.officialAction != nil ? "正在检查账号" :
+                            model.officialStatus == .signedIn ? "ChatGPT 已登录" : "登录 ChatGPT",
+                          systemImage: "person.crop.circle")
+                }.help("管理工作台的 Codex 官方账号。模型在 Codex 内选择。")
+            } else if !model.usesSystemCLI {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 4) {
                         Button {
@@ -465,7 +489,7 @@ struct ManagerView: View {
                 Button("新会话") { model.selectSessionMode(.new) }
                 Button("恢复最近对话") { model.selectSessionMode(.continue) }
                 Button("选择对话恢复") { Task { await model.showHistory(restore: true) } }
-                if !model.usesSystemCLI {
+                if model.launchScope == .workbench {
                     Button("从历史创建分支") { model.selectSessionMode(.resume) }
                 }
             } label: {
@@ -501,12 +525,14 @@ struct ManagerView: View {
                 .foregroundStyle(model.isStatusError ? Color.orange : Color.secondary)
                 .lineLimit(1)
             Spacer()
-            Button { isUsagePresented.toggle() } label: {
-                Text(model.gatewayAccount?.balanceLabel ?? "网关余额 · 未获取")
-                    .font(.system(size: 10)).monospacedDigit().lineLimit(1)
+            if !model.usesOfficialCodex {
+                Button { isUsagePresented.toggle() } label: {
+                    Text(model.gatewayAccount?.balanceLabel ?? "网关余额 · 未获取")
+                        .font(.system(size: 10)).monospacedDigit().lineLimit(1)
+                }
+                .buttonStyle(.borderless)
+                .help("查看当前配置的账户余额和网关账单")
             }
-            .buttonStyle(.borderless)
-            .help("查看当前配置的账户余额和网关账单")
             Button { isUsagePresented.toggle() } label: {
                 Text(!model.usageError.isEmpty ? model.usageError : model.usage.sessions.isEmpty ? "Token · 尚无本地记录" :
                         "历史累计 · 输入 \(usageCount(model.usage.inputTokens)) · 输出 \(usageCount(model.usage.outputTokens)) · \(model.usage.costLabel)")
@@ -527,7 +553,7 @@ struct ManagerView: View {
             .buttonStyle(.borderless)
             .disabled(model.isLoadingUsage)
             .help("刷新 Token 用量")
-            Text(URL(string: model.gateway)?.port.map(String.init) ?? "网关")
+            Text(model.usesOfficialCodex ? "官方账号" : (URL(string: model.gateway)?.port.map(String.init) ?? "网关"))
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(.tertiary)
         }
@@ -833,11 +859,13 @@ private struct UsageDetailsView: View {
     @State private var page = 0
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Picker("统计内容", selection: $page) {
-                Text("用量与费用").tag(0)
-                Text("账户账单（可选）").tag(1)
-            }.pickerStyle(.segmented)
-            if page == 0 { ScrollView { UsageAnalyticsView(model: model) }.frame(maxHeight: 640) }
+            if !model.usesOfficialCodex {
+                Picker("统计内容", selection: $page) {
+                    Text("用量与费用").tag(0)
+                    Text("账户账单（可选）").tag(1)
+                }.pickerStyle(.segmented)
+            }
+            if page == 0 || model.usesOfficialCodex { ScrollView { UsageAnalyticsView(model: model) }.frame(maxHeight: 640) }
             else { GatewayBillingPanel(model: model) }
         }.padding(18).frame(width: 620)
     }
@@ -1225,6 +1253,7 @@ private struct ModelCatalogAddressFields: View {
 
 private struct AddProfileSheet: View {
     @ObservedObject var model: ManagerModel
+    @State var official: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var key = ""
@@ -1236,17 +1265,40 @@ private struct AddProfileSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Image(systemName: "key.horizontal")
+                Image(systemName: official ? "person.crop.circle" : "key.horizontal")
                     .font(.system(size: 18))
                     .foregroundStyle(Color.accentColor)
-                Text("添加本机调用 Key")
+                Text(official ? "Codex 官方账号" : "添加调用配置")
                     .font(.system(size: 17, weight: .semibold))
                 Spacer()
                 Button { dismiss() } label: { Image(systemName: "xmark") }
                     .buttonStyle(.borderless)
                     .help("关闭")
+                    .disabled(model.officialAction == .login || model.officialAction == .logout)
             }
 
+            Picker("配置类型", selection: $official) {
+                Text("API 网关").tag(false)
+                Text("官方账号").tag(true)
+            }.labelsHidden().pickerStyle(.segmented)
+                .disabled(model.isAddingProfile || model.officialAction != nil)
+            if official {
+                OfficialAccountSettings(model: model)
+            } else {
+                gatewayFields
+            }
+        }
+        .onAppear {
+            if gateway.isEmpty { gateway = model.gateway }
+        }
+        .padding(22)
+        .frame(width: 440)
+        .background(.regularMaterial)
+        .interactiveDismissDisabled(model.officialAction == .login || model.officialAction == .logout)
+    }
+
+    private var gatewayFields: some View {
+        Group {
             VStack(alignment: .leading, spacing: 6) {
                 Text("名称")
                     .font(.system(size: 11, weight: .medium))
@@ -1301,6 +1353,7 @@ private struct AddProfileSheet: View {
                     Task {
                         if await model.addProfile(name: name, key: key, gateway: gateway, readModels: readModels, modelCatalogURL: sharedCatalog ? "" : catalogURL) {
                             key = ""
+                            model.launchScope = .workbench
                             dismiss()
                         }
                     }
@@ -1316,11 +1369,64 @@ private struct AddProfileSheet: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .onAppear {
-            if gateway.isEmpty { gateway = model.gateway }
+    }
+}
+
+private struct OfficialAccountSettings: View {
+    @ObservedObject var model: ManagerModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmLogout = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                HarnessIcon(client: .codex).frame(width: 22, height: 22)
+                Text(model.officialStatus.label).font(.headline)
+                Spacer()
+                Button("检查登录状态") { Task { await model.manageOfficialCodex(.status) } }
+                    .disabled(model.officialAction != nil)
+            }
+            Text("在浏览器完成 ChatGPT 授权。此电脑上的工作台共用一个官方账号，模型与额度由 Codex 提供。系统 CLI 和 API 网关配置保持原样。")
+                .font(.callout).fixedSize(horizontal: false, vertical: true)
+            if model.officialRunning {
+                Text("切换或退出账号前，请先结束使用此账号的会话。").foregroundStyle(.secondary)
+            }
+            if !model.officialNotice.isEmpty {
+                Text(model.officialNotice).font(.callout).foregroundStyle(.orange)
+            }
+            HStack {
+                if let action = model.officialAction {
+                    ProgressView().controlSize(.small)
+                    if action == .login {
+                        Text("请在浏览器中完成授权")
+                        Spacer()
+                        Button("取消登录") { model.cancelOfficialLogin() }
+                    } else {
+                        Text(action == .status ? "正在检查登录状态…" : "正在退出…")
+                    }
+                } else if model.officialStatus == .signedIn {
+                    Button("退出登录", role: .destructive) { confirmLogout = true }
+                        .disabled(model.officialRunning)
+                    Spacer()
+                    Button("使用此账号") {
+                        model.activeClient = .codex
+                        model.launchScope = .official
+                        dismiss()
+                    }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                } else {
+                    Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Spacer()
+                    Button("登录 ChatGPT") { Task { await model.manageOfficialCodex(.login) } }
+                        .disabled(model.officialRunning)
+                        .buttonStyle(.borderedProminent)
+                }
+            }
         }
-        .padding(22)
-        .frame(width: 440)
-        .background(.regularMaterial)
+        .task { await model.manageOfficialCodex(.status) }
+        .confirmationDialog("退出工作台的 ChatGPT 账号？", isPresented: $confirmLogout, titleVisibility: .visible) {
+            Button("退出登录", role: .destructive) { Task { await model.manageOfficialCodex(.logout) } }
+        } message: {
+            Text("本机的对话历史会保留，下次恢复需要先登录。不会退出系统 CLI。")
+        }
     }
 }

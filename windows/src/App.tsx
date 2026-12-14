@@ -33,6 +33,7 @@ import type { Effort } from "./ReasoningEffort";
 import { UsageStatus } from "./UsagePanel";
 import { WorkbenchUpdate } from "./WorkbenchUpdate";
 import { SSHConnection } from "./SSHConnection";
+import { OfficialCodexField, officialProfile, useOfficialCodex } from "./OfficialCodex";
 import { AgentPermissionDialog, permissionLabel, permissionStorageKey, readAgentPermissions } from "./AgentPermissions";
 import { ToolBridge } from "./ToolBridge";
 import { installImagePaste } from "./TerminalClipboard";
@@ -46,7 +47,7 @@ import type { UsageSnapshot } from "./UsagePanel";
 
 type AgyProtocol = "openai" | "genai";
 type SessionMode = "new" | "continue" | "resume";
-type LaunchScope = "workbench" | "system";
+type LaunchScope = "workbench" | "system" | "official";
 
 interface KeyProfile {
   id: string;
@@ -91,12 +92,16 @@ interface LocalConversation {
   profile_id: string;
   profile_name: string;
   updated_at: number;
-  scope?: "local" | "workbench" | "global";
+  scope?: "local" | "workbench" | "global" | "official";
   archived?: boolean;
   project_id?: string;
   project_path?: string;
   custom_title?: boolean;
   gateway?: string;
+}
+
+function officialHistory(row: LocalConversation) {
+  return row.client === "codex" && (row.scope === "official" || row.profile_id === officialProfile);
 }
 
 interface HistoryProject {
@@ -114,6 +119,7 @@ interface Session extends TerminalInfo {
   mode: SessionMode;
   exitCode: number | null;
   originalHistoryRef?: string;
+  official?: boolean;
   permissions?: string;
   conversation?: boolean;
 }
@@ -154,9 +160,12 @@ function App() {
   const [catalogNotice, setCatalogNotice] = useState("");
   const [modelReload, setModelReload] = useState(0);
   const [sessionMode, setSessionMode] = useState<SessionMode>("new");
-  const [launchScope, setLaunchScope] = useState<LaunchScope>(() =>
-    window.localStorage.getItem("launchScope") === "system" ? "system" : "workbench",
-  );
+  const [launchScope, setLaunchScope] = useState<LaunchScope>(() => {
+    const saved = window.localStorage.getItem("launchScope");
+    return saved === "system" || saved === "official" ? saved : "workbench";
+  });
+  const official = launchScope === "official";
+  const account = useOfficialCodex(loaded && official && config.client === "codex");
   const [history, setHistory] = useState<LocalConversation[]>([]);
   const [showSSHConnection, setShowSSHConnection] = useState(false);
   const [historyByDirectory, setHistoryByDirectory] = useState(false);
@@ -223,7 +232,8 @@ function App() {
     catch { setError("无法保存思考强度设置，请重试。"); }
   }
 
-  const matchingHistory = history.filter((entry) => (historyScope === "global" || entry.client === config.client)
+  const matchingHistory = history.filter((entry) => (historyScope === "global" ||
+    (entry.client === config.client && (!official || officialHistory(entry))))
     && Boolean(entry.archived) === historyArchived && [entry.title, entry.preview ?? "", entry.workspace, entry.client, clientName[entry.client], entry.model, entry.profile_name, entry.project_path ?? ""].some(
     (value) => value.toLocaleLowerCase().includes(historyQuery.trim().toLocaleLowerCase()),
   ));
@@ -236,7 +246,8 @@ function App() {
 
   const selectedModelOutsideFilter = !!config.model && !filteredModels.includes(config.model);
   const canStart = !!config.workspace && !isStarting
-    && (launchScope === "system" || (!!selectedProfile && !!config.model));
+    && (official ? config.client === "codex" && account.ready
+      : launchScope === "system" || (!!selectedProfile && !!config.model));
 
   function selectSession(id: string) {
     currentSessionId.current = id;
@@ -269,7 +280,7 @@ function App() {
         setConfig({
           ...emptyConfig,
           ...response.config,
-          client: clients.includes(response.config.client) ? response.config.client : "claude",
+          client: official ? "codex" : clients.includes(response.config.client) ? response.config.client : "claude",
         });
         setAgyProtocols((response.config as AppConfig & { agy_protocols?: Record<string, AgyProtocol> }).agy_protocols ?? {});
         setConfigPath(response.config_path);
@@ -291,7 +302,8 @@ function App() {
       const info = event.payload;
       setSessions(current => current.some(s => s.id === info.id) ? current : [...current, {
         ...info, mode: info.history_ref ? "resume" : "new", originalHistoryRef: info.history_ref,
-        exitCode: null, profileName: info.scope === "system" ? "系统 CLI" : "电脑工作台配置",
+        exitCode: null, official: info.scope === "official",
+        profileName: info.scope === "system" ? "系统 CLI" : info.scope === "official" ? "Codex 官方账号" : "电脑工作台配置",
       }]);
     }).then(unlisten => { if (cancelled) unlisten(); else unlisteners.push(unlisten); });
     listen<TerminalOutput>("terminal-output", (event) => {
@@ -396,7 +408,7 @@ function App() {
   }, [config.client, config.model, config.workspace, loaded]);
 
   useEffect(() => {
-    if (!loaded || launchScope === "system" || !selectedProfile || !isTauri()) {
+    if (!loaded || launchScope !== "workbench" || !selectedProfile || !isTauri()) {
       setModels([]);
       setIsLoadingModels(false);
       setModelLoadError(""); setCatalogNotice("");
@@ -449,6 +461,7 @@ function App() {
   }, []);
 
   async function selectProfile(profile: KeyProfile) {
+    if (official) setLaunchScope("workbench");
     if (profile.id === config.selected_profile_id) return;
     setError("");
     setModelQuery("");
@@ -480,7 +493,9 @@ function App() {
     if (!original && launchScope === "system") {
       return startGlobalSession(config.client);
     }
-    if (!original && (!selectedProfile || !config.model || !config.workspace)) return;
+    const useOfficial = original ? officialHistory(original) : official;
+    if (!original && useOfficial && mode !== "new") return;
+    if (!original && !useOfficial && (!selectedProfile || !config.model || !config.workspace)) return;
     const source = original ?? (mode === "resume" ? selectedHistory : null);
     if (mode === "resume" && !source) return openHistory();
     if (!original && source && !window.confirm(
@@ -489,8 +504,8 @@ function App() {
       "\n历史上下文会发往该网关，原对话保留。"
     )) return;
     const client = source?.client ?? config.client;
-    const model = original ? (original.configured_model || original.model) : config.model;
-    const profileName = original
+    const model = useOfficial ? original?.model || "官方默认" : original ? (original.configured_model || original.model) : config.model;
+    const profileName = useOfficial ? "Codex 官方账号" : original
       ? (original.scope === "global" ? "系统 CLI" : config.profiles.find((profile) => profile.id === original.profile_id)?.name ?? original.profile_name)
       : selectedProfile?.name ?? "";
     const existing = original && sessions.find((session) =>
@@ -516,9 +531,9 @@ function App() {
     try {
       const info = await invoke<TerminalInfo>("start_terminal", {
         request: {
-          profile_id: original ? "" : selectedProfile?.id,
+          profile_id: useOfficial ? officialProfile : original ? "" : selectedProfile?.id,
           client,
-          model: original ? "" : model,
+          model: useOfficial || original ? "" : model,
           workspace: original?.workspace ?? config.workspace,
           session_mode: mode,
           history_ref: source?.history_ref,
@@ -527,7 +542,7 @@ function App() {
           history_action: original ? "original" : source ? "fork" : undefined,
           permission_mode: agentPermissions?.[client] ?? "restricted",
           agy_protocol: client === "agy" ? (original ? original.agy_protocol : agyProtocol) : undefined,
-          reasoning_effort: effortPreferences[effortKey(client, original?.profile_id ?? config.selected_profile_id,
+          reasoning_effort: useOfficial ? "default" : effortPreferences[effortKey(client, original?.profile_id ?? config.selected_profile_id,
             original?.configured_model ?? original?.model ?? model)] ?? "default",
         },
       });
@@ -536,6 +551,7 @@ function App() {
         client,
         model,
         profileName,
+        official: useOfficial,
         mode,
         exitCode: pendingExits.current.get(info.id) ?? null,
         originalHistoryRef: original?.history_ref,
@@ -619,8 +635,8 @@ function App() {
     if (isStarting || !config.workspace.trim()) { setError("请先选择项目目录。"); return; }
     try {
       const rows = await invoke<LocalConversation[]>("list_history", { workspace: config.workspace });
-      const latest = rows.find((entry) => entry.client === config.client && !entry.archived);
-      if (!latest) { setError("当前项目暂无该客户端的对话可恢复。"); return; }
+      const latest = rows.find((entry) => entry.client === config.client && !entry.archived && (!official || officialHistory(entry)));
+      if (!latest) { setError(official ? "当前项目暂无 Codex 官方账号对话可恢复。" : "当前项目暂无该客户端的对话可恢复。"); return; }
       await startSession("resume", latest);
     } catch (cause) {
       setError(errorMessage(cause));
@@ -682,7 +698,7 @@ function App() {
 
   function selectHistory(entry: LocalConversation) {
     setHistoryOpen(false);
-    if (historyScope === "global") {
+    if (historyScope === "global" || official) {
       void startSession("resume", entry);
       return;
     }
@@ -692,11 +708,22 @@ function App() {
   }
 
   function selectClient(client: ClientKind) {
+    if (official && client !== "codex") setLaunchScope("workbench");
     if (selectedHistory && selectedHistory.client !== client) {
       setSelectedHistory(null);
       setSessionMode("new");
     }
     setConfig((current) => ({ ...current, client }));
+  }
+
+  function selectOfficial() {
+    setSelectedHistory(null);
+    setSessionMode("new");
+    selectClient("codex");
+    setLaunchScope("official");
+    setShowProfileDialog(false);
+    setError("");
+    setNotice("");
   }
 
   async function closeSession(session: Session) {
@@ -778,14 +805,14 @@ function App() {
 
           <div className="profile-list">
             {config.profiles.map((profile) => (
-              <div key={profile.id} className={`profile-row ${profile.id === config.selected_profile_id ? "selected" : ""}`}>
+              <div key={profile.id} className={`profile-row ${launchScope === "workbench" && profile.id === config.selected_profile_id ? "selected" : ""}`}>
                 <button className="profile-select" onClick={() => selectProfile(profile)}>
                   <span className="profile-indicator"><KeyRound size={14} /></span>
                   <span className="profile-copy">
                     <strong>{profile.name}</strong>
                     <small>{gatewayLabel(profile.gateway)}</small>
                   </span>
-                  {profile.id === config.selected_profile_id && <Check size={14} className="profile-check" />}
+                  {launchScope === "workbench" && profile.id === config.selected_profile_id && <Check size={14} className="profile-check" />}
                 </button>
                 <button className="icon-button" title={`连接设置 ${profile.name}`} onClick={() => setEditingConnection(profile)}><Settings2 size={13} /></button>
                 <button className="profile-remove" title={`删除 ${profile.name}`} onClick={() => removeProfile(profile)}>
@@ -807,7 +834,7 @@ function App() {
             <button className="sidebar-link" onClick={() => setShowTools(true)}>工具与插件</button>
             <button className="sidebar-link" onClick={() => void openHistory("global")}>恢复最近对话</button>
             <button className="sidebar-link" onClick={() => setShowSSHConnection(true)}>手机连接</button>
-            <div className="security-note"><span className="security-dot" />密钥保存在 Windows 凭据管理器</div>
+            <div className="security-note"><span className="security-dot" />网关密钥保存在 Windows 凭据管理器</div>
             <button className="sidebar-link" onClick={() => setShowProfileDialog(true)}>
               <Settings2 size={15} />管理调用配置
             </button>
@@ -822,7 +849,7 @@ function App() {
               </div>
               <div className="profile-current">
                 <span>当前配置</span>
-                <strong>{launchScope === "system" ? "系统配置" : (selectedProfile?.name ?? "尚未配置")}</strong>
+                <strong>{official ? "Codex 官方账号" : launchScope === "system" ? "系统配置" : (selectedProfile?.name ?? "尚未配置")}</strong>
               </div>
             </div>
 
@@ -836,6 +863,7 @@ function App() {
                 <label>启动方式</label>
                 <div className="segmented-control" role="group" aria-label="选择启动方式">
                   <button aria-pressed={launchScope === "workbench"} onClick={() => setLaunchScope("workbench")}>工作台配置</button>
+                  {config.client === "codex" && <button aria-pressed={official} onClick={selectOfficial}>官方账号</button>}
                   <button aria-pressed={launchScope === "system"} onClick={() => setLaunchScope("system")}>系统 CLI</button>
                 </div>
               </div>
@@ -887,19 +915,20 @@ function App() {
                 </div>
               )}
 
-              {launchScope === "workbench" && (
+              {official && <OfficialCodexField account={account} running={sessions.some(s => s.official && s.exitCode === null)} />}
+              {launchScope !== "system" && (
                 <div className="field mode-field">
                   <label htmlFor="session-mode">会话</label>
                   <div className="mode-select-wrap">
-                    <select id="session-mode" value={sessionMode} onChange={(event) => {
+                    <select id="session-mode" disabled={official && !account.ready} value={sessionMode} onChange={(event) => {
                       const mode = event.currentTarget.value as SessionMode;
                       if (mode === "resume") void openHistory("workspace");
                       else if (mode === "continue") void restoreRecentInProject();
                       else { setSelectedHistory(null); setSessionMode(mode); }
                     }}>
                       <option value="new">新会话</option>
-                      <option value="continue" title="使用原 Key、模型与项目目录续接">恢复最近对话</option>
-                      <option value="resume">{selectedHistory ? "分支 · " + selectedHistory.title : "从历史创建分支"}</option>
+                      <option value="continue" title={official ? "恢复本项目最近的官方账号对话" : "使用原 Key、模型与项目目录续接"}>恢复最近对话</option>
+                      <option value="resume">{official ? "选择历史对话" : selectedHistory ? "分支 · " + selectedHistory.title : "从历史创建分支"}</option>
                     </select>
                     <ChevronDown size={14} className="select-chevron" />
                   </div>
@@ -934,7 +963,7 @@ function App() {
               </div>
             </details>}
             <div className="setup-footnote">
-              <span><CircleHelp size={13} />{launchScope === "system" ? "沿用系统已有命令、Key 和配置" : "每个标签使用独立终端进程"}</span>
+              <span><CircleHelp size={13} />{official ? "登录信息由 Codex 保存在工作台独立目录，与系统 CLI 分开。启动后用 /model 选择模型。" : launchScope === "system" ? "沿用系统已有命令、Key 和配置" : "每个标签使用独立终端进程"}</span>
               {launchScope === "workbench" && selectedProfile && <span className="gateway-address">{selectedProfile.gateway}</span>}
             </div>
           </section>
@@ -1036,7 +1065,7 @@ function App() {
                 <div className="terminal-empty">
                   <div className="empty-icon"><TerminalSquare size={22} /></div>
                   <strong>准备运行</strong>
-                  <span>{launchScope === "system" ? "选择项目目录，使用系统配置启动。" : "选择模型和项目目录，启动一个终端工作会话。"}</span>
+                  <span>{official ? "登录 ChatGPT 后，选择项目目录启动 Codex。" : launchScope === "system" ? "选择项目目录，使用系统配置启动。" : "选择模型和项目目录，启动一个终端工作会话。"}</span>
                   {launchScope === "workbench" && !selectedProfile && <button onClick={() => setShowProfileDialog(true)}><Plus size={14} />添加调用配置</button>}
                 </div>
               )}
@@ -1103,8 +1132,8 @@ function App() {
           <section className="profile-dialog history-dialog" role="dialog" aria-label="本地对话历史" aria-modal="true">
             <div className="history-heading-row">
               <div>
-                <h2>{historyScope === "global" ? "恢复最近对话" : "从当前项目的历史创建分支"}</h2>
-                <small>{historyScope === "workspace" ? config.workspace + " · 分支使用当前调用配置与模型" : "点击任意对话，用原配置恢复。"}</small>
+                <h2>{historyScope === "global" ? "恢复最近对话" : official ? "恢复当前项目的官方账号对话" : "从当前项目的历史创建分支"}</h2>
+                <small>{historyScope === "workspace" ? config.workspace + (official ? " · 使用 Codex 官方账号原地恢复" : " · 分支使用当前调用配置与模型") : "点击任意对话，用原配置恢复。"}</small>
               </div>
             </div>
             <div className="segmented-control history-view-switch" role="group" aria-label="归档状态">
@@ -1166,9 +1195,11 @@ function App() {
       {showProfileDialog && (
         <ProfileDialog
           onClose={() => setShowProfileDialog(false)}
+          onOfficial={selectOfficial}
           onSave={async (name, gateway, key, read_models, model_catalog_url) => {
             setError("");
             const response = await invoke<AddProfileResponse>("add_profile", { request: { name, gateway, key, read_models, model_catalog_url } });
+            if (official) setLaunchScope("workbench");
             addedCatalog.current = { id: response.profile.id, reload: modelReload, catalog: response };
             setConfig((current) => ({
               ...current,
@@ -1440,11 +1471,13 @@ function isNativeTauri(): boolean {
 
 function ProfileDialog({
   initial,
+  onOfficial,
   onClose,
   onSave,
   onError,
 }: {
   initial?: KeyProfile;
+  onOfficial?: () => void;
   onClose: () => void;
   onSave: (name: string, gateway: string, key: string, readModels: boolean, modelCatalogURL: string) => Promise<void>;
   onError: (message: string) => void;
@@ -1481,6 +1514,7 @@ function ProfileDialog({
           <div><h2>{initial ? "连接设置" : "添加调用配置"}</h2><p>{initial ? initial.name + " · 保留已有 Key 和历史" : "使用兼容网关创建可复用的调用配置。"}</p></div>
           <button type="button" className="icon-button" title="关闭" onClick={onClose} disabled={busy}><X size={17} /></button>
         </div>
+        {onOfficial && <button className="secondary-button" type="button" onClick={onOfficial} disabled={busy}>使用 Codex 官方账号 · 无需 API Key</button>}
         {!initial && <label className="dialog-field">配置名称<input autoFocus value={name} onChange={(event) => setName(event.currentTarget.value)} placeholder="例如：AutoBits 免费" maxLength={80} required /></label>}
         <label className="dialog-field">调用 API 基础地址（可含路径）<input value={gateway} onChange={(event) => setGateway(event.currentTarget.value)} placeholder="http://127.0.0.1:8081" required /></label>
         <label><input type="checkbox" checked={sharedCatalog} onChange={(event) => setSharedCatalog(event.currentTarget.checked)} />模型目录与调用共用地址</label>

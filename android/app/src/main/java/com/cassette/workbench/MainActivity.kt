@@ -71,6 +71,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.util.Locale
@@ -342,7 +343,16 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                                 }
                             }
                         } else {
-                            TextButton(onClick = { expanded = true }, enabled = model.connected && !model.busy) { Text("电脑会话") }
+                            val attention = model.remoteWorkbench?.tasks?.count {
+                                it.needsAttention(model.readReply(model.sshTarget?.id.orEmpty(), it.id))
+                            } ?: 0
+                            val scope = rememberCoroutineScope()
+                            TextButton(onClick = {
+                                expanded = true
+                                scope.launch { taskScroll.scrollTo(0) }
+                            }, enabled = model.connected && !model.busy) {
+                                Text(if (attention == 0) "电脑会话" else "需我处理 · $attention")
+                            }
                         }
                         if (canSplit) TextButton(onClick = {
                             if (!splitEnabled && splitOtherSessionId.isBlank()) {
@@ -579,7 +589,11 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                     }
                     items(rows, key = { it.reference }) { row ->
                         val profile = if (model.localExecution) model.profiles.firstOrNull { it.id == row.profileId }?.name ?: "来源配置未知"
-                            else if (row.profileId == "global") "系统 CLI" else model.remoteWorkbench?.profiles?.firstOrNull { it.id == row.profileId }?.name ?: "电脑原配置"
+                            else when (row.profileId) {
+                                "global" -> "系统 CLI"
+                                "official-codex" -> "Codex 官方账号"
+                                else -> model.remoteWorkbench?.profiles?.firstOrNull { it.id == row.profileId }?.name ?: "电脑原配置"
+                            }
                         var actionsOpen by remember { mutableStateOf(false) }
                         var projectsOpen by remember { mutableStateOf(false) }
                         Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(10.dp)).padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -962,6 +976,17 @@ private fun usageCompact(value: UsageSummary): String = if (value.inputTokens ==
     var copyRequest by remember { mutableIntStateOf(0) }
     var pasteRequest by remember { mutableIntStateOf(0) }
     var copyText by remember { mutableStateOf<TextFieldValue?>(null) }
+    val currentRemote = session.remoteTarget.isNotBlank() && session.remoteTarget == model.sshTarget?.id
+    val task = if (currentRemote) model.remoteWorkbench?.tasks?.firstOrNull { it.id == session.remoteId } else null
+    val supportsConversation = currentRemote && session.client == "codex" && (
+        model.remoteWorkbench?.capabilities?.contains("conversation") ?: session.conversationOpen)
+    val conversation = supportsConversation && session.conversationOpen
+    fun switchView(show: Boolean, reply: Boolean = false) {
+        // Remounting the terminal must not repeat an earlier paste or shortcut.
+        pasteRequest = 0; copyRequest = 0; bottomRequest = 0; scrollRequest = 0
+        keyboardRequest = if (reply && session.canWrite) 1 else 0
+        model.showConversation(session.id, show)
+    }
     val clipboard = LocalClipboardManager.current
     if(reasoningOpen) AlertDialog(onDismissRequest = { reasoningOpen = false }, title = { Text("当前会话思考强度") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -974,25 +999,42 @@ private fun usageCompact(value: UsageSummary): String = if (value.inputTokens ==
     }, confirmButton = { TextButton(onClick = { if(model.insertReasoningCommand(session.id, effort)) { reasoningOpen = false; keyboardRequest++ } }) { Text("填入当前终端") } },
         dismissButton = { TextButton(onClick = { reasoningOpen = false }) { Text("取消") } })
     Column(modifier.fillMaxSize()) {
-        if (session.remoteTarget.isNotEmpty()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (session.remoteTarget.isNotEmpty()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(session.input.statusLabel, style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
+            if (supportsConversation) TextButton(onClick = { switchView(!conversation) }, enabled = !session.transferringDraft) {
+                Text(if (conversation) "终端" else if (task?.unread(model.readReply(session.remoteTarget, session.remoteId)) == true) "对话 · 新" else "对话")
+            }
             if (!session.canWrite) {
                 TextButton(onClick = { model.attachRemote(session.remoteId, session.remoteTarget) },
                     enabled = !model.busy && session.input.control !in listOf(RemoteControlState.Checking, RemoteControlState.Unavailable)) { Text("接管输入") }
-            } else {
-                TextButton(onClick = { attachmentTarget = session.id; attachmentPicker.launch(arrayOf("*/*")) }, enabled = !model.busy) { Text("传文件/图片") }
-                TextButton(onClick = { terminating = true }) { Text("结束电脑任务") }
+            } else if (!conversation) Box {
+                var menuOpen by remember { mutableStateOf(false) }
+                IconButton(onClick = { menuOpen = true }) { Icon(Icons.Outlined.MoreVert, "电脑任务操作") }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(text = { Text("传文件/图片") }, enabled = !model.busy, onClick = {
+                        menuOpen = false
+                        attachmentTarget = session.id
+                        attachmentPicker.launch(arrayOf("*/*"))
+                    })
+                    DropdownMenuItem(text = { Text("结束电脑任务") }, onClick = { menuOpen = false; terminating = true })
+                }
             }
         }
         if (session.input.error.isNotBlank()) Notice(session.input.error, true)
         if (session.error.isNotBlank()) Notice(session.error, true)
         if (showTitle) {
-            TextButton(onClick = { keyboardRequest++ }, enabled = session.canWrite, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)) {
+            TextButton(onClick = {
+                if (conversation) switchView(false, reply = true) else keyboardRequest++
+            }, enabled = session.canWrite && !session.transferringDraft, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)) {
                 Column(Modifier.fillMaxWidth()) {
                     Text(session.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(session.workspace, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
                 }
             }
+        }
+        if (conversation) {
+            RemoteConversationPane(model, session, { switchView(false) }, Modifier.weight(1f).fillMaxWidth())
+            return@Column
         }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (session.client in agentClients) ActionIcon(R.drawable.ic_tune, "思考强度", session.canWrite && session.exitCode == null) { model.selectedSession = session.id; reasoningOpen = true }
@@ -1111,8 +1153,8 @@ private class TerminalCursor(var serial: Long = 0, var fontDelta: Int = 0, var s
             context.getSystemService(android.view.inputmethod.InputMethodManager::class.java).restartInput(browser)
         }
     }
-    LaunchedEffect(keyboardRequest) {
-        if (keyboardRequest > 0 && session.canWrite) browser.showTerminalKeyboard()
+    LaunchedEffect(keyboardRequest, ready) {
+        if (ready && keyboardRequest > 0 && session.canWrite) browser.showTerminalKeyboard()
     }
     LaunchedEffect(copyRequest) {
         if (copyRequest > 0) browser.requestCopyText()

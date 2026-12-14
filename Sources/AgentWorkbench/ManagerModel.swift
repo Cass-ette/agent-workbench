@@ -271,6 +271,7 @@ enum ClientKind: String, CaseIterable, Identifiable {
 
 enum LaunchScope: String, CaseIterable, Identifiable {
     case workbench
+    case official
     case system
 
     var id: String { rawValue }
@@ -278,7 +279,9 @@ enum LaunchScope: String, CaseIterable, Identifiable {
     static let sharedKey = "launch.scope.shared"
 
     static func restore(from defaults: UserDefaults, client: ClientKind) -> Self {
-        if let value = defaults.string(forKey: sharedKey).flatMap(Self.init(rawValue:)) { return value }
+        if let value = defaults.string(forKey: sharedKey).flatMap(Self.init(rawValue:)) {
+            return value == .official && client != .codex ? .workbench : value
+        }
         let legacyKey = client == .agy ? "agy.scope" : "launch.scope"
         let value = defaults.string(forKey: legacyKey).flatMap(Self.init(rawValue:)) ?? (client == .agy ? .system : .workbench)
         defaults.set(value.rawValue, forKey: sharedKey)
@@ -288,6 +291,7 @@ enum LaunchScope: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .workbench: "工作台配置"
+        case .official: "官方账号"
         case .system: "系统 CLI"
         }
     }
@@ -633,6 +637,7 @@ final class ManagerModel: ObservableObject {
     }
     @Published var activeClient: ClientKind = .claude {
         didSet {
+            if activeClient != .codex && launchScope == .official { launchScope = .workbench }
             if let history = selectedHistory, history.clientKind != activeClient {
                 selectedHistory = nil
                 sessionMode = .new
@@ -653,9 +658,19 @@ final class ManagerModel: ObservableObject {
         }
     }
     var usesSystemCLI: Bool { launchScope == .system }
+    var usesOfficialCodex: Bool { launchScope == .official && activeClient == .codex }
+    var availableScopes: [LaunchScope] { LaunchScope.allCases.filter { $0 != .official || activeClient == .codex } }
     @Published var launchScope: LaunchScope = .workbench {
-        didSet { reasoningDefaults.set(launchScope.rawValue, forKey: LaunchScope.sharedKey) }
+        didSet {
+            reasoningDefaults.set(launchScope.rawValue, forKey: LaunchScope.sharedKey)
+            if launchScope != .workbench { selectedHistory = nil; sessionMode = .new }
+        }
     }
+    @Published private(set) var officialStatus: OfficialCodex.Status = .unknown
+    @Published private(set) var officialAction: OfficialCodex.Action?
+    @Published private(set) var officialNotice = ""
+    private var officialProcess: Process?
+    var officialRunning: Bool { terminalSessions.contains { $0.isRunning && $0.profileID == OfficialCodex.profile.id } }
     @Published var profiles: [KeyProfile] = []
     @Published var selectedProfileID = ""
     @Published var models: [String] = []
@@ -793,12 +808,17 @@ final class ManagerModel: ObservableObject {
     }
 
     private func remoteSessionRow(_ session: TerminalSession) -> [String: Any] {
-        ["id": session.id.uuidString, "title": session.title, "client": session.client.rawValue,
+        let item = activity(session)
+        var row: [String: Any] = ["id": session.id.uuidString, "title": session.title, "client": session.client.rawValue,
          "workspace": session.workspace, "profile_id": session.profileID, "model": session.model,
-         "scope": session.isGlobal ? "system" : "workbench", "permissions": session.permissions,
+         "scope": session.isGlobal ? "system" : session.profileID == OfficialCodex.profile.id ? "official" : "workbench", "permissions": session.permissions,
          "running": session.isRunning, "remote_control": session.control.replay.hasRemoteControl,
-         "phase": session.isRunning ? activity(session).phase.rawValue : "unknown",
-         "last_activity": (activity(session).lastActivity ?? session.openedAt).timeIntervalSince1970]
+         "phase": session.isRunning ? item.phase.rawValue : "unknown",
+         "last_activity": (item.lastActivity ?? session.openedAt).timeIntervalSince1970]
+        if session.isRunning, let reply = RemoteConversation.replyID(item.transcript, openedAt: session.openedAt) {
+            row["reply_id"] = reply
+        }
+        return row
     }
 
     private func handleRemoteRequest(_ data: Data) async -> Data {
@@ -820,7 +840,7 @@ final class ManagerModel: ObservableObject {
         if op == "ping" { return ["schema": 1] }
         guard let backend else { throw RemoteWorkbenchError.invalid("电脑工作台正在读取配置") }
         if op == "state" {
-            return ["schema": 1, "platform": "macos", "clients": ClientKind.allCases.map(\.rawValue), "capabilities": ["sessions", "observe", "launch", "system-cli", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
+            return ["schema": 1, "platform": "macos", "clients": ClientKind.allCases.map(\.rawValue), "capabilities": ["sessions", "observe", "conversation", "launch", "system-cli", "official-codex", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
                     "profiles": profiles.map { ["id": $0.id, "name": $0.name, "gateway": $0.gateway ?? defaultGateway, "model_catalog_url": $0.model_catalog_url ?? ""] },
                     "workspace": workspace, "workspaces": workspaces, "client": activeClient.rawValue,
                     "profile_id": selectedProfileID, "model": selectedModel,
@@ -880,15 +900,31 @@ final class ManagerModel: ObservableObject {
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory), isDirectory.boolValue else { throw RemoteWorkbenchError.invalid("电脑项目目录不存在") }
             let action = text("history_action")
+            let official = text("scope") == "official"
+            if official {
+                guard client == .codex, (action.isEmpty || action == "recent"), text("profile_id").isEmpty,
+                      text("model").isEmpty, text("history_ref").isEmpty, requestedEffort == nil else {
+                    throw RemoteWorkbenchError.invalid("官方账号仅支持新建或恢复原 Codex 对话。")
+                }
+                await manageOfficialCodex(.status)
+                guard officialStatus == .signedIn, officialAction == nil, remoteEnabled else {
+                    throw RemoteWorkbenchError.invalid("请先在电脑工作台的「官方账号」完成 ChatGPT 登录")
+                }
+            }
             var previous = Set(terminalSessions.map(\.id))
             var originalReference: String?
-            if !action.isEmpty {
+            if official && action.isEmpty {
+                launchOfficialCodex(directory: directory)
+            } else if !action.isEmpty {
                 var historyArgs = ["history-list-global", "--workspace", directory]
                 if action != "recent" { historyArgs += ["--include-archived"] }
                 let rows = try await readDesktopHistory(historyArgs, client: client)
                 previous = Set(terminalSessions.map(\.id))
-                let entry = action == "recent" ? rows.first : rows.first(where: { $0.history_ref == text("history_ref") })
-                guard let entry else { throw RemoteWorkbenchError.invalid("电脑当前项目找不到这条对话") }
+                let entry = action == "recent" ? OfficialCodex.recent(in: rows, officialOnly: official)
+                    : rows.first(where: { $0.history_ref == text("history_ref") })
+                guard let entry else {
+                    throw RemoteWorkbenchError.invalid(official ? "电脑当前项目暂无 Codex 官方账号对话可恢复。" : "电脑当前项目找不到这条对话")
+                }
                 if action == "original" || action == "recent" {
                     let running = terminalSessions.filter { $0.isRunning && $0.workspace == directory && $0.client == client }
                     if !running.contains(where: { $0.sourceHistoryRef == entry.history_ref }), running.contains(where: { $0.sourceHistoryRef == nil }) {
@@ -916,6 +952,11 @@ final class ManagerModel: ObservableObject {
         guard let id = UUID(uuidString: text("session_id")), let session = terminalSessions.first(where: { $0.id == id }) else { throw RemoteWorkbenchError.invalid("电脑会话已结束或不存在，请刷新") }
         let clientID = text("client_id")
         switch op {
+        case "conversation":
+            guard session.isRunning else { throw RemoteWorkbenchError.invalid("电脑会话已结束，请刷新") }
+            return try RemoteConversation.response(sessionID: text("session_id"),
+                transcript: session.client == .codex ? activity(session).transcript : nil,
+                openedAt: session.openedAt, ifRevision: text("if_revision"))
         case "attachment":
             _ = try session.control.replay.requireControl(clientID)
             return try remoteAttachments.receive(request, session: text("session_id"), owner: clientID)
@@ -1057,6 +1098,7 @@ final class ManagerModel: ObservableObject {
     var canLaunch: Bool {
         guard !installingApplicationUpdate, !isFindingRecentSession, !workspace.isEmpty, FileManager.default.fileExists(atPath: workspace) else { return false }
         if usesSystemCLI { return true }
+        if launchScope == .official { return usesOfficialCodex && officialStatus == .signedIn && officialAction == nil }
         return selectedProfile != nil && !selectedModel.isEmpty && !isLoadingModels
     }
 
@@ -1182,10 +1224,14 @@ final class ManagerModel: ObservableObject {
             // A first-run screen prompt should not wait for a slow gateway.
             await prepareSystemPermissions()
             isLoading = false
-            if !selectedProfileID.isEmpty {
+            if usesOfficialCodex {
+                if let directory = reasoningDefaults.string(forKey: "codex.official.workspace"),
+                   FileManager.default.fileExists(atPath: directory) { workspace = directory }
+                await manageOfficialCodex(.status)
+            } else if !selectedProfileID.isEmpty {
                 await loadModels(for: selectedProfileID)
             } else {
-                statusMessage = "添加一把当前网关的调用 Key 后开始使用。"
+                statusMessage = "添加 API 网关配置或登录 Codex 官方账号后开始使用。"
             }
             await refreshUsage()
             await refreshGatewayUsage()
@@ -1266,7 +1312,7 @@ final class ManagerModel: ObservableObject {
     }
 
     func refreshGatewayUsage(force: Bool = false) async {
-        guard let backend, let profile = selectedProfile, !isLoadingGatewayUsage else { return }
+        guard !usesOfficialCodex, let backend, let profile = selectedProfile, !isLoadingGatewayUsage else { return }
         if !force, let lastGatewayUsage, Date().timeIntervalSince(lastGatewayUsage) < 60 { return }
         let requestID = UUID()
         let profileID = profile.id
@@ -1537,6 +1583,95 @@ final class ManagerModel: ObservableObject {
         return true
     }
 
+    func cancelOfficialLogin() {
+        guard officialAction == .login, let process = officialProcess, process.isRunning else { return }
+        officialNotice = "已取消登录。"
+        process.terminate()
+    }
+
+    private func runOfficialAction(_ action: OfficialCodex.Action, backend: BackendClient) async throws -> Process {
+        let process = OfficialCodex.accountProcess(python: backend.pythonPath, script: backend.scriptURL.path, action: action)
+        officialProcess = process
+        defer { officialProcess = nil }
+        try process.run()
+        let deadline = Date().addingTimeInterval(action == .login ? 180 : 20)
+        while process.isRunning {
+            if Date() >= deadline {
+                process.terminate()
+                throw BackendError(message: "账号操作超时。请检查网络并重试。")
+            }
+            do { try await Task.sleep(for: .milliseconds(150)) }
+            catch {
+                if process.isRunning { process.terminate() }
+                throw error
+            }
+        }
+        return process
+    }
+
+    func manageOfficialCodex(_ action: OfficialCodex.Action) async {
+        guard officialAction == nil, let backend else { return }
+        guard action == .status || !officialRunning else {
+            officialNotice = "请先结束使用官方账号的 Codex 会话。"
+            return
+        }
+        officialAction = action
+        officialNotice = ""
+        defer {
+            officialAction = nil
+            if usesOfficialCodex {
+                statusMessage = officialNotice.isEmpty ? officialStatus.label : officialNotice
+                isStatusError = officialStatus == .unknown
+            }
+        }
+        do {
+            if action != .status {
+                _ = try await runOfficialAction(action, backend: backend)
+            }
+            let status = try await runOfficialAction(.status, backend: backend)
+            guard let output = status.standardOutput as? Pipe, status.terminationStatus == 0 else {
+                throw BackendError(message: "无法检查登录状态，请确认已安装 Codex CLI。")
+            }
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            officialStatus = try JSONDecoder().decode(OfficialCodex.Response.self, from: data).status
+            if officialStatus == .unknown {
+                officialNotice = "无法确认 ChatGPT 登录，请检查 Codex CLI 版本后重试。"
+            } else if action == .login && officialStatus != .signedIn && officialNotice.isEmpty {
+                officialNotice = "登录未完成。请在浏览器中授权后重试。"
+            } else if action == .logout && officialStatus != .signedOut {
+                officialNotice = "退出未完成，请检查登录状态后重试。"
+            }
+        } catch {
+            officialStatus = .unknown
+            officialNotice = (error as? BackendError)?.message ?? "无法检查登录状态，请检查 Codex CLI。"
+        }
+    }
+
+    func launchOfficialCodex(directory: String, history: LocalHistoryEntry? = nil) {
+        guard !installingApplicationUpdate, let backend, ensureAgentPermissions(), let agentPermissions,
+              screenToolReady(for: .codex) else { return }
+        guard officialAction == nil, officialStatus != .signedOut else {
+            setError("请先在电脑上打开「官方账号」并完成 ChatGPT 登录。")
+            return
+        }
+        if let history, !OfficialCodex.owns(history) {
+            setError("请选择此账号下的 Codex 对话。")
+            return
+        }
+        let permissions = agentPermissions.mode(for: .codex)
+        let launch = OfficialCodex.launch(python: backend.pythonPath, script: backend.scriptURL.path,
+                                          directory: directory, history: history, permissions: permissions)
+        let session = TerminalSession(client: .codex, profile: OfficialCodex.profile, model: "ChatGPT",
+                                     workspace: directory, sessionMode: history == nil ? .new : .resume,
+                                     gateway: "", launchSpec: launch, sourceHistoryRef: history?.history_ref,
+                                     customTitle: history?.title, permissions: permissions.label(for: .codex))
+        terminalSessions.append(session)
+        selectTerminal(session.id)
+        reasoningDefaults.set(directory, forKey: "codex.official.workspace")
+        statusMessage = history == nil ? "正在使用官方账号启动 Codex。" : "正在使用官方账号恢复原会话。"
+        isStatusError = false
+    }
+
     func requestLaunch() {
         guard !installingApplicationUpdate else { return }
         if usesSystemCLI {
@@ -1547,6 +1682,11 @@ final class ManagerModel: ObservableObject {
         guard ensureAgentPermissions() else { return }
         if sessionMode == .continue {
             restoreRecentInProject()
+            return
+        }
+        if launchScope == .official {
+            guard usesOfficialCodex else { return }
+            launchOfficialCodex(directory: workspace)
             return
         }
         guard !selectedProfileID.isEmpty, !selectedModel.isEmpty, !workspace.isEmpty else {
@@ -1582,14 +1722,16 @@ final class ManagerModel: ObservableObject {
         guard !workspace.isEmpty else { setError("请先选择项目目录。"); return }
         let directory = workspace
         let client = activeClient
+        let scope = launchScope
         isFindingRecentSession = true
         Task {
             defer { isFindingRecentSession = false }
             do {
                 let rows = try await readDesktopHistory(["history-list-global", "--workspace", directory], client: client)
-                guard workspace == directory, activeClient == client else { return }
-                guard let entry = rows.first else {
-                    setError(historyWarning.isEmpty ? "当前项目暂无 \(client.title) 对话可恢复。" : historyWarning)
+                guard workspace == directory, activeClient == client, launchScope == scope else { return }
+                guard let entry = OfficialCodex.recent(in: rows, officialOnly: scope == .official) else {
+                    let label = scope == .official ? OfficialCodex.profile.name : client.title
+                    setError(historyWarning.isEmpty ? "当前项目暂无 \(label) 对话可恢复。" : historyWarning)
                     return
                 }
                 restoreOriginal(entry)
@@ -1629,7 +1771,8 @@ final class ManagerModel: ObservableObject {
         isLoadingHistory = true
         historyError = ""
         do {
-            historySessions = try await readDesktopHistory(["history-list-global", "--workspace", workspace, "--include-archived"], client: activeClient)
+            let rows = try await readDesktopHistory(["history-list-global", "--workspace", workspace, "--include-archived"], client: activeClient)
+            historySessions = usesOfficialCodex ? rows.filter(OfficialCodex.owns) : rows
             await loadHistoryProjects()
         } catch {
             historyError = error.localizedDescription
@@ -1759,7 +1902,8 @@ final class ManagerModel: ObservableObject {
         do {
             var args = ["history-list-global", "--include-archived"]
             if historyScope != "global" { args += ["--workspace", workspace] }
-            historySessions = try await readDesktopHistory(args, client: historyScope == "global" ? nil : activeClient)
+            let rows = try await readDesktopHistory(args, client: historyScope == "global" ? nil : activeClient)
+            historySessions = historyScope != "global" && usesOfficialCodex ? rows.filter(OfficialCodex.owns) : rows
             await loadHistoryProjects()
         } catch { historyError = error.localizedDescription }
     }
@@ -1852,6 +1996,10 @@ final class ManagerModel: ObservableObject {
         }
         guard screenToolReady(for: entry.clientKind) else { return }
         guard ensureAgentPermissions() else { return }
+        if OfficialCodex.owns(entry) {
+            launchOfficialCodex(directory: entry.workspace, history: entry)
+            return
+        }
         let originalProfile = profiles.first { $0.id == entry.profile_id }
         guard let originalProfile else {
             setError("原调用配置已移除或无法识别。可在原项目从历史创建分支。")

@@ -422,6 +422,24 @@ fn is_running_history(row: &Value, reference: &str) -> bool {
     row["running"] == true && row["history_ref"].as_str() == Some(reference)
 }
 
+fn official_launch(request: &Value) -> Result<bool, String> {
+    let official = request["scope"] == "official";
+    if !official {
+        if request["profile_id"] == crate::official::PROFILE && request["history_action"] != "original" {
+            return Err("请从官方账号入口启动 Codex".into());
+        }
+        return Ok(false);
+    }
+    if request["client"] != "codex" || request.get("reasoning_effort").is_some()
+        || request.get("history_action").is_some_and(|v| v != "" && v != "recent")
+        || ["history_ref", "profile_id", "model"].iter().any(|key| {
+            request.get(*key).is_some_and(|value| value != "")
+        }) {
+        return Err("官方账号仅支持新建或恢复原 Codex 对话。".into());
+    }
+    Ok(true)
+}
+
 fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
     let text = |key: &str| request.get(key).and_then(Value::as_str).unwrap_or("");
     let op = text("op");
@@ -435,7 +453,7 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
         let config = state.config.lock().map_err(|_| "配置不可用")?.clone();
         let sessions = session_rows(&state)?;
         return Ok(
-            json!({"schema":1,"platform":"windows","clients":["claude","codex","agy"],"capabilities":["sessions","observe","launch","system-cli","history","history-archive","history-projects","history-project-archive","reasoning-effort","models","attachments"],
+            json!({"schema":1,"platform":"windows","clients":["claude","codex","agy"],"capabilities":["sessions","observe","conversation","launch","system-cli","official-codex","history","history-archive","history-projects","history-project-archive","reasoning-effort","models","attachments"],
             "profiles":config.profiles,"workspace":config.workspace,"workspaces":[],"profile_id":config.selected_profile_id,
             "client":config.client,"model":config.model,"permissions":config.remote_permissions,"sessions":sessions}),
         );
@@ -503,6 +521,7 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
     if op == "launch" {
         let client = text("client").to_string();
         let workspace = text("workspace").to_string();
+        let official = official_launch(&request)?;
         let info = if text("scope") == "system" && text("history_action").is_empty() {
             crate::start_global_terminal(client, workspace, app.clone(), state)?
         } else {
@@ -513,10 +532,11 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
                 crate::history::scan_project(&root, &PathBuf::from(&workspace))
             };
             let source = rows.into_iter().find(|r| {
-                r.client == client && (if action == "recent" { !r.archived } else { r.history_ref == text("history_ref") })
+                r.client == client && (!official || r.scope == "official") &&
+                    (if action == "recent" { !r.archived } else { r.history_ref == text("history_ref") })
             });
             if !action.is_empty() && source.is_none() {
-                return Err("电脑当前项目找不到这条会话".into());
+                return Err(if official { "电脑当前项目暂无 Codex 官方账号对话可恢复。" } else { "电脑当前项目找不到这条会话" }.into());
             }
             if let Some(row) = &source {
                 if matches!(action, "recent" | "original") {
@@ -556,7 +576,7 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
                 .ok_or("请先在电脑确认 Agent 权限设置")?;
             let permission_mode = serde_json::from_value::<AgentPermission>(json!(permission))
                 .map_err(|_| "权限无效")?;
-            let profile_id = text("profile_id").to_string();
+            let profile_id = if official { crate::official::PROFILE } else { text("profile_id") }.to_string();
             let agy_protocol = if client == "agy" {
                 let config = state.config.lock().map_err(|_| "配置不可用")?;
                 config.agy_protocols.get(&profile_id).cloned()
@@ -618,6 +638,9 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
         .get(id)
         .cloned()
         .ok_or("电脑会话已结束或不存在，请刷新")?;
+    if op == "conversation" {
+        return handle.conversation.remote(id, text("if_revision"));
+    }
     let mut replay = handle.replay.lock().map_err(|_| "终端输出不可用")?;
     match op {
         "attachment" => {
@@ -730,6 +753,24 @@ pub fn sync_remote_permissions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn official_launch_is_explicit_and_cannot_override_provider_or_fork() {
+        let launch = json!({"client":"codex","scope":"official","workspace":"project"});
+        assert_eq!(official_launch(&launch), Ok(true));
+        let mut recent = launch.clone();
+        recent["history_action"] = json!("recent");
+        assert_eq!(official_launch(&recent), Ok(true));
+        recent["profile_id"] = json!("other");
+        assert!(official_launch(&recent).is_err());
+        assert_eq!(official_launch(&json!({"client":"codex","scope":"system"})), Ok(false));
+        for field in ["client","profile_id","model","history_action","history_ref","reasoning_effort"] {
+            let mut invalid = launch.clone();
+            invalid[field] = json!("other");
+            assert!(official_launch(&invalid).is_err());
+        }
+        assert!(official_launch(&json!({"client":"codex","scope":"workbench","profile_id":crate::official::PROFILE})).is_err());
+    }
+
     #[test]
     fn attachment_is_ordered_and_bound_to_session() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

@@ -64,6 +64,112 @@ async function openApp() {
   return screen.getByRole<HTMLSelectElement>("combobox", { name: "选择模型" });
 }
 
+describe("Codex 官方账号", () => {
+  it("没有网关配置也可从添加入口登录，启动时隔离模型、密钥和系统 CLI", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const normalInvoke = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (command: string, args: { action?: string }) => {
+      if (command === "load_app_state") {
+        const state = await normalInvoke(command, args);
+        return { ...state, config: { ...state.config, profiles: [], selected_profile_id: "", model: "" } };
+      }
+      if (command === "official_codex_account") return args.action === "login" ? "signedIn" : "signedOut";
+      if (command === "start_terminal") return { id: "official", title: "Codex", workspace: "C:\\test-project" };
+      return normalInvoke(command, args);
+    });
+    render(<StrictMode><App /></StrictMode>);
+    await screen.findByText("尚未配置");
+    fireEvent.click(screen.getByTitle("添加调用配置"));
+    fireEvent.click(screen.getByRole("button", { name: /使用 Codex 官方账号/ }));
+    await screen.findByText("尚未登录 ChatGPT");
+    const launch = screen.getByRole<HTMLButtonElement>("button", { name: "启动" });
+    expect(launch.disabled).toBe(true);
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "official_codex_account")).toEqual([
+      ["official_codex_account", { action: "status" }],
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "登录 ChatGPT" }));
+    await screen.findByText("ChatGPT 已登录");
+    expect(launch.disabled).toBe(false);
+    fireEvent.click(launch);
+    await screen.findByRole("tab");
+    expect(invoke.mock.calls.find(([cmd]) => cmd === "start_terminal")?.[1].request).toEqual({
+      client: "codex", profile_id: "official-codex", model: "", session_mode: "new",
+      permission_mode: "standard", reasoning_effort: "default", workspace: "C:\\test-project",
+    });
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "退出登录" }).disabled).toBe(true);
+    expect(invoke.mock.calls.some(([cmd]) => ["start_global_terminal", "models_for_profile", "add_profile"].includes(cmd))).toBe(false);
+  });
+
+  it("登录状态异常时不回退到旧网关，可重新检查并确认退出", async () => {
+    const normalInvoke = invoke.getMockImplementation()!;
+    let failed = true;
+    invoke.mockImplementation(async (command: string, args: { action?: string }) => {
+      if (command === "official_codex_account") {
+        if (failed) throw "无法确认登录状态";
+        return args.action === "logout" ? "signedOut" : "signedIn";
+      }
+      return normalInvoke(command, args);
+    });
+    window.localStorage.setItem("launchScope", "official");
+    render(<StrictMode><App /></StrictMode>);
+    await screen.findByText("无法确认登录状态");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "启动" }).disabled).toBe(true);
+    expect(screen.queryByLabelText("选择模型")).toBeNull();
+    expect(invoke.mock.calls.some(([cmd]) => cmd === "models_for_profile")).toBe(false);
+    failed = false;
+    fireEvent.click(screen.getByText("检查登录状态"));
+    await screen.findByText("ChatGPT 已登录");
+    vi.stubGlobal("confirm", vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true));
+    fireEvent.click(screen.getByText("退出登录"));
+    expect(invoke).not.toHaveBeenCalledWith("official_codex_account", { action: "logout" });
+    fireEvent.click(screen.getByText("退出登录"));
+    await screen.findByText("尚未登录 ChatGPT");
+    expect(invoke.mock.calls.some(([cmd]) => ["start_global_terminal", "start_terminal"].includes(cmd))).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Claude Code" }));
+    await screen.findByText("430 个可用");
+    expect(screen.queryByRole("button", { name: "官方账号" })).toBeNull();
+    expect(screen.getByRole<HTMLSelectElement>("combobox", { name: "选择模型" }).value).toBe(models[0]);
+  });
+
+  it.each(["continue", "resume", "sidebar"])("官方对话通过 %s 按原配置恢复，不切换网关或创建分支", async (mode) => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const normalInvoke = invoke.getMockImplementation()!;
+    const row = { id: "id-1", history_ref: "ref-1", client: "codex", title: "独立官方对话",
+      workspace: "C:\\test-project", model: "native-model", profile_id: "official-codex",
+      profile_name: "Codex 官方账号", scope: "official", updated_at: 1 };
+    invoke.mockImplementation(async (command: string, args: unknown) => {
+      if (command === "official_codex_account") return "signedIn";
+      if (command === "list_history" || command === "list_all_history") return [
+        { ...row, id: "other", history_ref: "ref-2", scope: "workbench", title: "网关对话", profile_id: "fixture-profile" },
+        { ...row, id: "old", history_ref: "ref-3", archived: true }, row,
+      ];
+      if (command === "list_history_projects") return [];
+      if (command === "start_terminal") return { id: "resumed", title: "Codex", workspace: row.workspace };
+      return normalInvoke(command, args);
+    });
+    await openApp();
+    if (mode === "sidebar") {
+      fireEvent.click(screen.getByRole("button", { name: "恢复最近对话" }));
+      expect(await screen.findByText("网关对话")).toBeTruthy();
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Codex" }));
+      fireEvent.click(screen.getByRole("button", { name: "官方账号" }));
+      await screen.findByText("ChatGPT 已登录");
+      fireEvent.change(screen.getByLabelText("会话"), { target: { value: mode } });
+    }
+    if (mode !== "continue") {
+      const entry = await screen.findByText("独立官方对话");
+      if (mode === "resume") expect(screen.queryByText("网关对话")).toBeNull();
+      fireEvent.click(entry);
+    }
+    await screen.findByRole("tab");
+    expect(invoke.mock.calls.find(([cmd]) => cmd === "start_terminal")?.[1].request).toMatchObject({
+      client: "codex", profile_id: "official-codex", model: "", session_mode: "resume",
+      history_action: "original", history_ref: row.history_ref, history_id: row.id,
+    });
+  });
+});
+
 describe("工作会话配置", () => {
   it("工具与插件跟随启动页选中的客户端，切换工具设置不改变启动选择", async () => {
     const normalInvoke = invoke.getMockImplementation()!;

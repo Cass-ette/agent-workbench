@@ -13,6 +13,8 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -67,6 +69,9 @@ data class TerminalSession(
     val remoteId: String = "",
     val sshTargetId: String = "",
     val input: TerminalInputState = TerminalInputState(),
+    val conversationOpen: Boolean = false,
+    val conversationDraft: String = "",
+    val transferringDraft: Boolean = false,
 ) {
     val canWrite get() = input.canWrite
 }
@@ -97,6 +102,70 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     private var remoteAutoRetry = false
     @Volatile private var remoteConnectionEpoch = 0
     private var remoteOpeningEpoch = 0
+    // Local, memory-only read positions. Two computers may use the same session ID.
+    private val remoteReads = mutableStateMapOf<Pair<String, String>, String>()
+    internal fun readReply(target: String, id: String) = remoteReads[target to id]
+
+    internal fun markRemoteRead(session: TerminalSession, replyId: String) {
+        if (!foreground || session.remoteTarget != sshTarget?.id || replyId.isBlank()) return
+        val task = remoteWorkbench?.tasks?.firstOrNull { it.id == session.remoteId && it.running } ?: return
+        if (task.replyId == replyId) remoteReads[session.remoteTarget to session.remoteId] = replyId
+    }
+
+    fun showConversation(id: String, visible: Boolean) {
+        sessions = sessions.map { if (it.id == id && it.remoteTarget.isNotEmpty()) it.copy(conversationOpen = visible) else it }
+    }
+
+    fun editConversationDraft(id: String, text: String) {
+        sessions = sessions.map {
+            if (it.id == id && selectedSession == id && it.conversationOpen && !it.transferringDraft && it.canWrite)
+                it.copy(conversationDraft = text) else it
+        }
+    }
+
+    fun transferConversationDraft(from: TerminalSession) {
+        val data = draftPaste(from.conversationDraft)?.toByteArray(Charsets.UTF_8) ?: return
+        val epoch = remoteConnectionEpoch
+        fun current(): TerminalSession? {
+            val host = remoteWorkbench ?: return null
+            if ("conversation" !in host.capabilities || host.tasks.none { it.id == from.remoteId && it.running && !awaitingApproval(it.phase) }) return null
+            return sessions.firstOrNull { it.acceptsDraft(from, sshTarget?.id, selectedSession,
+                foreground && connected && remoteConnectionEpoch == epoch) }
+        }
+        if (current()?.transferringDraft != false) return
+        sessions = sessions.map { if (it.id == from.id) it.copy(transferringDraft = true) else it }
+        inputWorker.execute {
+            val failure = try {
+                check(current()?.transferringDraft == true) { "会话或输入控制权已变化，取消填入草稿" }
+                writeTerminal(from, data)
+                null
+            } catch (cause: Exception) { cause }
+            main.post {
+                sessions = sessions.map {
+                    if (it.id != from.id || it.remoteTarget != from.remoteTarget || it.remoteId != from.remoteId) it
+                    else if (failure == null) it.copy(transferringDraft = false, conversationDraft = "", conversationOpen = false,
+                        input = it.input.copy(error = ""))
+                    else it.copy(transferringDraft = false, input = it.input.failed(safeError(failure), from.input.epoch))
+                }
+            }
+        }
+    }
+
+    internal suspend fun fetchRemoteConversation(session: TerminalSession, previous: RemoteConversation?): RemoteConversation? {
+        val epoch = remoteConnectionEpoch
+        fun current() = foreground && connected && remoteConnectionEpoch == epoch &&
+            session.remoteTarget == sshTarget?.id && remoteWorkbench?.capabilities?.contains("conversation") == true &&
+            sessions.any { it.id == session.id && it.remoteId == session.remoteId && it.remoteTarget == session.remoteTarget &&
+                it.exitCode == null && it.conversationOpen && it.client == "codex" }
+        check(current())
+        val next = withContext(Dispatchers.IO) {
+            val request = JSONObject().put("op", "conversation").put("session_id", session.remoteId)
+            if (previous?.sessionId == session.remoteId) request.put("if_revision", previous.revision)
+            RemoteConversation.parse(remoteRequest(session.remoteTarget, request), session.remoteId, previous)
+        }
+        check(current())
+        return next
+    }
     private var networkSignature = ""
     val historyWorkspace get() = if (localExecution) options.workspace else remoteWorkspace
 
@@ -202,6 +271,13 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                         remoteProfile = result.profile; remoteWorkspace = result.workspace; remoteClient = result.client.takeIf { it in result.clients } ?: result.clients.firstOrNull().orEmpty(); remoteModel = result.model
                         remoteModels = emptyList(); selectedHistory = null
                     }
+                    if (result != null) {
+                        val active = result.tasks.filter { it.running }.mapTo(mutableSetOf()) { it.id }
+                        remoteReads.keys.filter { it.first == target.id && it.second !in active }.forEach(remoteReads::remove)
+                        if (remoteScope == "official" && (remoteClient != "codex" || "official-codex" !in result.capabilities)) {
+                            remoteScope = "workbench"
+                        }
+                    }
                     remoteTarget = target.id; remoteWorkbench = result
                     remoteLoginId = loginId
                     remoteConnecting = status.optString("phase") == "connecting"
@@ -270,10 +346,24 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
 
     fun launchRemote(action: String = "", source: LocalConversation? = null) {
         val target = sshTarget?.id ?: return
-        if (busy || remoteWorkbench == null) return
-        val body = JSONObject().put("op", "launch").put("client", source?.client ?: remoteClient)
-            .put("workspace", source?.workspace ?: remoteWorkspace).put("scope", remoteScope)
-            .put("model", remoteModel).put("profile_id", remoteProfile).put("history_action", action)
+        val remote = remoteWorkbench ?: return
+        if (busy) return
+        // An explicit history row always restores its original configuration on the host.
+        val body = if (remoteScope == "official" && !(action == "original" && source != null)) {
+            val launch = officialLaunch(remoteClient, remote.capabilities, remoteWorkspace, action)
+            if (launch == null || source != null) {
+                error = "请在支持官方账号的电脑上新建或恢复 Codex 会话"
+                return
+            }
+            JSONObject(launch)
+        } else {
+            JSONObject().put("op", "launch").put("client", source?.client ?: remoteClient)
+                .put("workspace", source?.workspace ?: remoteWorkspace)
+                .put("scope", if (remoteScope == "official") "workbench" else remoteScope)
+                .put("history_action", action).apply {
+                    if (remoteScope != "official") put("model", remoteModel).put("profile_id", remoteProfile)
+                }
+        }
         if (remoteScope == "workbench" && remoteWorkbench?.capabilities?.contains("reasoning-effort") == true) {
             // Original history uses its own configuration. A recent-history lookup
             // is resolved on the computer, so never apply an unrelated UI selection.
@@ -286,11 +376,12 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
             if (effort != null) body.put("reasoning_effort", effort)
         }
         if (source != null) body.put("history_ref", source.reference)
+        val epoch = remoteConnectionEpoch
         busy = true; error = ""
         worker.execute {
             try {
                 val value = remoteRequest(target, body)
-                attachRemoteInWorker(target, value.getString("id"), when (action) {
+                attachRemoteInWorker(target, value.getString("id"), epoch, when (action) {
                     "original", "recent" -> "已用电脑原配置恢复对话"
                     "fork" -> "已用当前电脑配置创建独立分支"
                     else -> "已在电脑新建会话"
@@ -310,20 +401,25 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     fun attachRemote(id: String, computer: String? = null, observe: Boolean = false) {
         val target = computer ?: sshTarget?.id ?: return
         if (busy) return
+        val epoch = remoteConnectionEpoch
         busy = true; error = ""
         worker.execute {
-            try { attachRemoteInWorker(target, id, observe = observe) }
+            try { attachRemoteInWorker(target, id, epoch, observe = observe) }
             catch (cause: Exception) { main.post { error = safeError(cause) } }
             finally { main.post { busy = false } }
         }
     }
-    private fun attachRemoteInWorker(target: String, id: String, resultMessage: String = "已接管电脑会话输入", observe: Boolean = false) {
+    private fun attachRemoteInWorker(target: String, id: String, epoch: Int, resultMessage: String = "已接管电脑会话输入", observe: Boolean = false) {
+        check(foreground && epoch == remoteConnectionEpoch) { "连接已切换，请重新选择会话" }
         val route = if (observe) "observe" else "attach"
         val row = termux.request("/remote/$target/$route", "POST", JSONObject().put("session_id", id), 70000)
+        require(row.getString("remote_id") == id) { "电脑返回的会话不匹配，请刷新后重试" }
         val readOnly = observe || !row.optBoolean("can_write", true)
         val session = TerminalSession(row.getString("id"), row.getString("title"), row.getString("workspace"), row.optString("client", "codex"),
-            bridgePort = termux.currentPort, remoteTarget = target, remoteId = row.getString("remote_id"))
+            bridgePort = termux.currentPort, remoteTarget = target, remoteId = row.getString("remote_id"),
+            conversationOpen = readOnly && row.optString("client") == "codex" && remoteWorkbench?.capabilities?.contains("conversation") == true)
         main.post {
+            if (!foreground || epoch != remoteConnectionEpoch) return@post
             val old = sessions.firstOrNull { it.remoteTarget == target && it.remoteId == session.remoteId }
             val previous = old?.input ?: session.input
             val input = if (readOnly) TerminalInputState(RemoteControlState.ReadOnly, epoch = previous.epoch + 1, observing = true)
@@ -1072,6 +1168,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectExecutionLocation(value: String) {
+        if (remoteScope == "official") remoteScope = "workbench"
         remoteWantedId = ""; remoteAutoRetry = false; remoteConnectionEpoch++; computerDiscovery.cancel()
         remoteWorkbench = null; remoteMessage = ""; remoteModels = emptyList(); selectedHistory = null
         remoteConnecting = false; remoteLoginId = ""
@@ -1263,6 +1360,10 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     fun send(id: String, value: String) {
         sendBytes(id, value.toByteArray(Charsets.UTF_8))
     }
+    private fun writeTerminal(session: TerminalSession, value: ByteArray) {
+        termux.request("/sessions/${session.id}/input", "POST",
+            JSONObject().put("data", Base64.encodeToString(value, Base64.NO_WRAP)), bridgePort = session.bridgePort)
+    }
     fun sendBytes(id: String, value: ByteArray) {
         if (value.isEmpty()) return
         val session = sessions.firstOrNull { it.id == id } ?: return
@@ -1270,7 +1371,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         if (!session.canWrite) return
         inputWorker.execute {
             try {
-                termux.request("/sessions/$id/input", "POST", JSONObject().put("data", Base64.encodeToString(value, Base64.NO_WRAP)), bridgePort = session.bridgePort)
+                writeTerminal(session, value)
                 main.post { sessions = sessions.map { if (it.id == id && it.input.epoch == session.input.epoch) it.copy(input = it.input.copy(error = "")) else it } }
             } catch (cause: Exception) {
                 main.post {

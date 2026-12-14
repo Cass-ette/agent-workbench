@@ -4,6 +4,7 @@ mod live_session;
 #[cfg(any(windows, test))]
 mod conpty;
 mod agy;
+mod official;
 mod remote;
 mod discovery;
 mod attachments;
@@ -764,7 +765,7 @@ async fn assign_history_project(app: tauri::AppHandle, history_ref: String, proj
         .await.map_err(|_| "归类对话失败".to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn start_terminal(
     mut request: StartTerminalRequest,
     app: tauri::AppHandle,
@@ -805,6 +806,9 @@ fn start_terminal(
         request.profile_id.clone_from(&entry.profile_id);
         request.model.clone_from(&entry.configured_model);
         request.agy_protocol.clone_from(&entry.agy_protocol);
+    }
+    if request.profile_id == official::PROFILE || (original && source.as_ref().is_some_and(|row| row.scope == "official")) {
+        return official::launch(&config_root, workspace, request, source, app, &state);
     }
     if request.model.trim().is_empty() {
         return Err(if original { "无法识别原模型，可从当前项目的历史创建分支" } else { "请选择模型" }.into());
@@ -1342,6 +1346,7 @@ pub fn run() {
             save_preferences,
             remove_profile,
             start_terminal,
+            official::official_codex_account,
             start_global_terminal,
             ssh_connection_info,
             remote::set_remote_enabled,

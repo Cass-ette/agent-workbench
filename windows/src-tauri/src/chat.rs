@@ -606,15 +606,15 @@ pub(super) fn action(
     Ok(chat.snapshot(id, client))
 }
 
-// Keep the launcher script fixed. Neither project/model nor prompt text enters
-// PowerShell source. npm .cmd/.ps1 and native .exe installations are supported.
+// Start the workbench in helper mode. The helper waits for job assignment
+// before starting the CLI, which inherits the pipes without a shell relay.
 fn command(
     context: &official::Context,
     workspace: &Path,
     key: Option<&str>,
     options: Vec<String>,
     gate: &str,
-) -> Command {
+) -> std::io::Result<Command> {
     let mut args = vec![
         "app-server".to_owned(),
         "--listen".into(),
@@ -624,13 +624,18 @@ fn command(
         args.extend(official::FLAGS.iter().map(|s| s.to_string()));
     }
     args.extend(options);
-    let mut command = Command::new("powershell.exe");
-    command.env_clear().envs(context.env.iter().cloned()).current_dir(workspace)
-        .env("WORKBENCH_CHAT_CLI",&context.cli)
-        .env("WORKBENCH_CHAT_ARGS",json!(args).to_string())
-        .args(["-NoLogo","-NoProfile","-NonInteractive","-Command"])
-        .arg(format!(r#"{gate}$ErrorActionPreference='Stop'; $cli=$env:WORKBENCH_CHAT_CLI; $options=ConvertFrom-Json -InputObject $env:WORKBENCH_CHAT_ARGS; Remove-Item Env:WORKBENCH_CHAT_CLI,Env:WORKBENCH_CHAT_ARGS; & $cli @options; exit $LASTEXITCODE"#))
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .env_clear()
+        .envs(context.env.iter().cloned())
+        .current_dir(workspace)
+        .arg("--chat-child")
+        .env("WORKBENCH_CHAT_GATE", gate)
+        .env("WORKBENCH_CHAT_CLI", &context.cli)
+        .env("WORKBENCH_CHAT_ARGS", json!(args).to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     if let Some(value) = key {
         command.env("WORKBENCH_GATEWAY_KEY", value);
     }
@@ -639,7 +644,7 @@ fn command(
         use std::os::windows::process::CommandExt;
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
-    command
+    Ok(command)
 }
 
 fn read_events(output: impl Read, session: &Session) -> Result<()> {
@@ -715,10 +720,11 @@ pub(super) fn launch(
     #[cfg(windows)]
     let job = crate::terminal_job::TerminalJob::new().map_err(|_| "无法创建图形对话进程组")?;
     #[cfg(windows)]
-    let gate = job.startup_script();
+    let gate = job.gate_name().to_owned();
     #[cfg(not(windows))]
     let gate = String::new();
     let mut child = command(&context, workspace, key.as_deref(), options, &gate)
+        .map_err(|_| "找不到工作台程序")?
         .spawn()
         .map_err(|_| "无法启动 Codex 图形对话")?;
     #[cfg(windows)]
@@ -974,7 +980,8 @@ mod tests {
             Some("private-value"),
             vec![],
             "",
-        );
+        )
+        .unwrap();
         assert!(
             cmd.get_args()
                 .all(|a| !a.to_string_lossy().contains("private-value"))
@@ -994,56 +1001,5 @@ mod tests {
         chat.receive(json!({"id":5,"result":{"thread":{"id":"invalid"},"sandbox":{"type":"dangerFullAccess"},"approvalPolicy":"never"}})).unwrap();
         assert!(chat.closed);
         assert!(chat.action(&send(), None).is_err());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_powershell_gate_and_npm_shim_keep_stdio_bidirectional() {
-        let dir = std::env::temp_dir().join(format!("wb chat {}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let cli = dir.join("codex.cmd");
-        std::fs::write(&cli, "@echo off\r\nif not \"%~1\"==\"app-server\" exit /b 10\r\nif not \"%~2\"==\"--listen\" exit /b 11\r\nif not \"%~3\"==\"stdio://\" exit /b 12\r\nset /p packet=\r\necho %packet%\r\n").unwrap();
-        let env = [
-            "SystemRoot",
-            "WINDIR",
-            "COMSPEC",
-            "PATH",
-            "TEMP",
-            "TMP",
-            "USERPROFILE",
-            "APPDATA",
-            "LOCALAPPDATA",
-        ]
-        .into_iter()
-        .filter_map(|k| std::env::var_os(k).map(|v| (k, v)))
-        .collect();
-        let context = official::Context {
-            home: dir.clone(),
-            cli,
-            env,
-        };
-        let job = crate::terminal_job::TerminalJob::new().unwrap();
-        let mut child = command(&context, &dir, None, vec![], &job.startup_script())
-            .spawn()
-            .unwrap();
-        job.attach(&child).unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"test-packet\r\n")
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(25));
-        }
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success(), "{:?}", output.status);
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            "test-packet"
-        );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

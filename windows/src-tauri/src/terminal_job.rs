@@ -95,6 +95,10 @@ impl TerminalJob {
         })
     }
 
+    pub(super) fn gate_name(&self) -> &str {
+        &self.event_name
+    }
+
     pub(super) fn startup_script(&self) -> String {
         // ConPTY starts the shell immediately. Hold it at the gate before loading
         // profiles or invoking anything that can create a child process.

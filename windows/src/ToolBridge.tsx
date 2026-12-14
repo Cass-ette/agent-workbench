@@ -86,16 +86,15 @@ export function ToolBridge({ close, initialClient = "codex" }: { close: () => vo
       if (next === client) return;
       setConfirmed(false); setMessage(""); setClient(next);
     }} />
-    {draft ? <fieldset key={client} disabled={busy}>
+    {draft ? <div className="tools-scroll" key={client}><fieldset disabled={busy}>
       <label className="field">MCP 服务 JSON
         <textarea aria-label="MCP 服务 JSON" rows={6} spellCheck={false} value={draft.config}
           onChange={event => edit({ ...draft, config: event.target.value })} />
       </label>
-      <p>{client === "agy" ? "本机服务填写 command、args 和 env。HTTP 服务填写 url 或 serverUrl，可附 headers。"
-        : "支持 mcpServers / mcp_servers 对象。本机服务填写 command 和 args，HTTP 服务填写 url。凭据优先使用环境变量。"}
-        保存后，下次启动工作台会话时才加载。</p>
+      <p>{client === "agy" ? "本机服务填 command，可附 args 和 env。HTTP 服务填 url 或 serverUrl，可附 headers。"
+        : "支持 mcpServers 和 mcp_servers。本机服务填 command 和 args，HTTP 服务填 url。凭据优先使用环境变量。"}</p>
       <label><input type="checkbox" checked={draft.screen} onChange={event => edit({ ...draft, screen: event.target.checked })} />启用本机屏幕读取</label>
-      <p>调用时截取主屏幕并发送给所选模型和网关。仅限已解锁的交互桌面，无法读取 UAC 安全桌面。不会点击或输入。请确认模型支持图片。</p>
+      <p>调用时会把主屏幕截图发给所选模型和网关，请确认模型支持图片。仅限已解锁的桌面，无法读取 UAC 安全桌面，也不会点击或输入。</p>
       <div className="tools-import">
         <button className="secondary-button" onClick={() => void importDirectory("skill")}><FolderOpen size={15} />导入技能目录</button>
         {client !== "codex" && <button className="secondary-button" onClick={() => void importDirectory("plugin")}><FolderOpen size={15} />导入 {plugin} 插件目录</button>}
@@ -112,7 +111,7 @@ export function ToolBridge({ close, initialClient = "codex" }: { close: () => vo
         : client === "claude" ? "Claude 插件可能包含 hooks 和启动程序。最小模式可用的能力由 CLI 决定。"
         : "Codex 支持独立技能和 MCP。桌面宿主专属插件无法直接迁入。"}
         导入只复制到工作台私有目录，默认停用。</p>
-    </fieldset> : message ? <button className="secondary-button" onClick={() => {
+    </fieldset></div> : message ? <button className="secondary-button" onClick={() => {
       setMessage(""); setLoadAttempt(attempt => attempt + 1);
     }}>重新加载</button> : <p role="status">正在读取工具设置…</p>}
     {message && <p role="status">{message}</p>}

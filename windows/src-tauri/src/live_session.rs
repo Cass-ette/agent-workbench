@@ -409,46 +409,10 @@ mod tests {
         std::thread::sleep(Duration::from_secs(90));
     }
 
-    // portable-pty requests the initial cursor position from the terminal.
-    // CI runs without xterm.js. Keep draining through shutdown, including
-    // requests split across pipe reads, and retain only bounded diagnostics.
-    fn drain_terminal(mut reader: impl std::io::Read, mut respond: impl FnMut(&[u8])) -> Vec<u8> {
-        let mut output = Vec::new();
-        let mut buffer = [0u8; 4096];
-        let mut query = [0u8; 4];
-        while let Ok(n) = reader.read(&mut buffer) {
-            if n == 0 {
-                break;
-            }
-            for &byte in &buffer[..n] {
-                query.rotate_left(1);
-                query[3] = byte;
-                if &query == b"\x1b[6n" {
-                    respond(b"\x1b[1;1R");
-                }
-            }
-            let keep = n.min(8192 - output.len());
-            output.extend_from_slice(&buffer[..keep]);
-        }
-        output
-    }
-
-    #[test]
-    fn headless_terminal_answers_split_cursor_queries_only() {
-        use std::io::Read;
-        let input = b"start\x1b["
-            .as_slice()
-            .chain(b"6n\x1b[?25h\x1b[6n".as_slice());
-        let mut replies = Vec::new();
-        let output = drain_terminal(input, |bytes| replies.extend_from_slice(bytes));
-        assert_eq!(replies, b"\x1b[1;1R\x1b[1;1R");
-        assert_eq!(output, b"start\x1b[6n\x1b[?25h\x1b[6n");
-    }
-
     #[cfg(windows)]
     #[test]
     fn windows_conpty_powershell_publishes_only_its_live_rollout() {
-        use std::{sync::Arc, thread, time::Instant};
+        use std::{io::Read, sync::Arc, thread, time::Instant};
 
         // Bound the entire exercise, including synchronous ClosePseudoConsole.
         let task = thread::spawn(|| {
@@ -473,12 +437,18 @@ mod tests {
             let terminal = Arc::new(handle);
             let responder = Arc::clone(&terminal);
             let output = thread::spawn(move || {
-                drain_terminal(reader, |bytes| {
-                    if let Some(writer) = responder.writer.lock().unwrap().as_mut() {
-                        writer.write_all(bytes).unwrap();
-                        writer.flush().unwrap();
+                let mut reader = crate::conpty::after_startup(reader, &responder.writer);
+                let mut output = Vec::new();
+                let mut buffer = [0u8; 4096];
+                // Continue draining while ConPTY closes. Retain only bounded diagnostics.
+                while let Ok(n) = reader.read(&mut buffer) {
+                    if n == 0 {
+                        break;
                     }
-                })
+                    let keep = n.min(8192 - output.len());
+                    output.extend_from_slice(&buffer[..keep]);
+                }
+                output
             });
             watch.start(Arc::downgrade(&terminal));
             let deadline = Instant::now() + Duration::from_secs(25);

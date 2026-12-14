@@ -1,6 +1,6 @@
 # Windows 快速上手
 
-首次打开会提示 Codex / Claude 权限设置。推荐 Codex「项目内写入，允许联网」和 Claude「标准审批」，以后从侧栏「权限设置」更改。高权限选项须明确确认；本次设置不授予 Windows 管理员权限，系统 CLI 沿用原配置。详见[权限与工具能力](../docs/agent-permissions.zh-CN.md)。
+首次打开会提示设置客户端权限。推荐 Codex「项目内写入，允许联网」、Claude「标准审批」和 Antigravity「原生审批」，之后可从侧栏「权限设置」更改。工作台权限设置不授予 Windows 管理员权限，系统 CLI 沿用原配置。详见[权限与工具能力](../docs/agent-permissions.zh-CN.md)。
 
 打开侧栏「工具与插件」，选择 Claude、Codex 或 Antigravity，分别配置私有 MCP、导入技能或启用主屏幕读取。Claude 和 Antigravity 还可导入各自的本地插件。导入后默认停用，勾选所需组件、核对并保存，下次新建、恢复或创建分支时生效。「系统 CLI」保留原配置。详见[工具接入](../docs/tool-bridge.zh-CN.md)。
 

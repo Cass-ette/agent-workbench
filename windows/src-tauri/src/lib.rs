@@ -1,6 +1,8 @@
 mod history;
 mod transcript;
 mod live_session;
+#[cfg(any(windows, test))]
+mod conpty;
 mod agy;
 mod remote;
 mod discovery;
@@ -1107,8 +1109,8 @@ fn launch_terminal(
 
     let reader_id = id.clone();
     let reader_app = app.clone();
-    let replay = handle.replay.clone();
-    thread::spawn(move || stream_terminal(reader, reader_app, reader_id, replay));
+    let output = Arc::clone(&handle);
+    thread::spawn(move || stream_terminal(reader, reader_app, reader_id, output));
     thread::spawn(move || {
         let exit_code = child.wait().ok().map(|status| status.exit_code());
         #[cfg(windows)]
@@ -1210,11 +1212,15 @@ fn spawn_terminal(
 }
 
 fn stream_terminal(
-    mut reader: Box<dyn Read + Send>,
+    reader: TerminalReader,
     app: tauri::AppHandle,
     session_id: String,
-    replay: Arc<Mutex<remote::Replay>>,
+    terminal: Arc<TerminalHandle>,
 ) {
+    let replay = &terminal.replay;
+    #[cfg(windows)]
+    let reader = conpty::after_startup(reader, &terminal.writer);
+    let mut reader = reader;
     let mut buffer = [0u8; 8192];
     loop {
         match reader.read(&mut buffer) {

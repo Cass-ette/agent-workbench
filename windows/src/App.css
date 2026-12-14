@@ -87,6 +87,7 @@ button { color: inherit; }
 .segmented-control button[aria-pressed="true"] { color: var(--ctp-text); background: var(--ctp-base); box-shadow: 0 1px 3px color-mix(in srgb, var(--ctp-crust) 18%, transparent); font-weight: 600; }
 .client-field .segmented-control button { display: grid; place-items: center; min-width: 44px; }
 .client-field .segmented-control img { object-fit: contain; border-radius: 4px; }
+:root[data-theme="dark"] .segmented-control img:is([data-client="claude"], [data-client="codex"]) { filter: invert(90%); }
 .view-switch { height: 28px; margin-right: 4px; }
 .view-switch button { min-width: 48px; padding: 0 7px; }
 .unread-count, .unread-label { color: var(--ctp-accent); font-size: 10px; font-weight: 700; }
@@ -257,7 +258,8 @@ button { color: inherit; }
 .tools-dialog .segmented-control { flex: none; }
 .tools-dialog .segmented-control button, .tools-import button { display: flex; align-items: center; justify-content: center; gap: 7px; font-size: 12px; }
 .tools-dialog .segmented-control img { border-radius: 4px; object-fit: contain; }
-.tools-dialog fieldset { margin: 0; border: 0; padding: 0; min-width: 0; min-height: 0; overflow-y: auto; }
+.tools-dialog .tools-scroll { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.tools-dialog fieldset { margin: 0; border: 0; padding: 0; min-width: 0; }
 .tools-dialog p { color: var(--ctp-muted); font-size: 12px; margin: 4px 0 0; overflow-wrap: anywhere; }
 .tools-dialog fieldset p { margin-bottom: 14px; }
 .tools-dialog fieldset p:last-child { margin-bottom: 0; }
@@ -268,7 +270,11 @@ button { color: inherit; }
 .tools-dialog label small { color: var(--ctp-muted); font-family: var(--mono); }
 .tools-dialog .tools-import { display: flex; flex-wrap: wrap; gap: 8px; }
 .tools-dialog > label { padding-top: 10px; border-top: 1px solid var(--line); }
-.tools-dialog [role=status] { color: var(--ctp-text); }
+.tools-dialog [role=status] { color: var(--ctp-text); max-height: 12vh; overflow-y: auto; }
+@media (max-height: 720px) {
+  .profile-dialog.tools-dialog { gap: 10px; padding: 16px 20px; }
+  .tools-dialog textarea { height: 90px; }
+}
 @media (max-width: 465px) {
   .tools-dialog .segmented-control button span { display: none; }
 }

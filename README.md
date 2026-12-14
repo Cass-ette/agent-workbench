@@ -1,6 +1,6 @@
 # Claude & Codex Agent 工作台
 
-首次启动可设置 Codex 和 Claude 的权限。macOS 的危险模式统一应用于 Codex、Claude 和 Antigravity。关闭时可分别设置三者的常规权限。推荐 Codex「项目内写入，允许联网」与 Claude「标准审批」。两者的高权限选项需要明确确认。
+首次启动可设置 Codex、Claude 和 Antigravity 的权限。macOS 和 Windows 的危险模式统一应用于三个客户端。关闭时可分别设置三者的常规权限。推荐 Codex「项目内写入，允许联网」、Claude「标准审批」和 Antigravity「原生审批」。
 
 macOS 和 Windows 的「工具与插件」可为 Codex、Claude 和 Antigravity 分别配置私有 MCP、技能和主屏幕读取。Claude 和 Antigravity 还支持各自的本地插件。详见[权限与工具能力](docs/agent-permissions.zh-CN.md)和[工具接入说明](docs/tool-bridge.zh-CN.md)。
 

@@ -17,6 +17,9 @@ struct ConversationSnapshot: Equatable, Sendable {
     var messages: [ConversationMessage] = []
     var phase: ConversationPhase = .unknown
     var lastActivity: Date?
+    // Acknowledgements are local-only. Capture them even if the matching
+    // response_item already provided the visible text for this message.
+    var receivedInputs: [String] = []
 }
 
 /// One reader per tab. The caller supplies the verified rollout path, never a project directory.
@@ -134,7 +137,14 @@ struct CodexTranscriptReader: Sendable {
                     if let count = payload["num_turns"] as? Int, count > 0 {
                         rollback(count)
                     }
-                case "user_message", "agent_message", "item_completed": break
+                case "item_completed":
+                    if let item = payload["item"] as? Record,
+                       let name = item["type"] as? String, ["UserMessage", "userMessage", "user_message"].contains(name),
+                       let id = (item["client_id"] ?? item["clientId"]) as? String, UUID(uuidString: id) != nil {
+                        snapshot.receivedInputs.append(id.lowercased())
+                        if snapshot.receivedInputs.count > Self.maxMessages { snapshot.receivedInputs.removeFirst() }
+                    }
+                case "user_message", "agent_message": break
                 default: return
                 }
             }

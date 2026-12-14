@@ -47,16 +47,23 @@ final class SessionActivityTests: XCTestCase {
         let a = try XCTUnwrap(first.control.existingView)
         let b = try XCTUnwrap(second.control.existingView)
         let pids = [a.process.shellPid, b.process.shellPid]
+        let firstThread = UUID().uuidString.lowercased()
+        first.conversation.observe(.init(id: firstThread, snapshot: .init()))
+        first.conversation.draft = "第一条\n继续核对"
         XCTAssertTrue(pids.allSatisfy { $0 > 1 })
         XCTAssertNotEqual(pids.first, pids.last)
         model.selectTerminal(first.id)
         first.control.replay.claim("phone")
         for _ in 0..<4 {
             model.showConversation(true, for: first)
+            XCTAssertTrue(model.viewingConversation)
+            XCTAssertEqual(first.conversation.draft, "第一条\n继续核对")
             XCTAssertFalse(a.isSelectedForInput)
             XCTAssertFalse(a.registeredDraggedTypes.contains(.fileURL))
             XCTAssertFalse(first.control.insertNativeCommand("hidden"))
             model.selectTerminal(second.id)
+            XCTAssertFalse(model.viewingConversation)
+            XCTAssertTrue(second.conversation.draft.isEmpty)
             XCTAssertTrue(b.isSelectedForInput)
             XCTAssertFalse(a.isSelectedForInput)
             model.selectTerminal(first.id)
@@ -69,6 +76,54 @@ final class SessionActivityTests: XCTestCase {
         XCTAssertEqual([a.process.shellPid, b.process.shellPid], pids)
         XCTAssertEqual(model.terminalSessions.count, 2)
         XCTAssertEqual(first.control.replay.snapshot(after: 0, client: "")["after"] as? Int, 0)
+    }
+
+    @MainActor
+    func testQueueOnlyForBoundThreadAndKeepNewerDraftAndNewThreadIsolated() async throws {
+        let directory = NSTemporaryDirectory()
+        let spec = TerminalLaunchSpec(executable: "/bin/cat", arguments: [], workspace: directory, environment: [])
+        let session = TerminalSession(client: .codex, profile: nil, model: "test", workspace: directory,
+                                      sessionMode: .resume, gateway: "", launchSpec: spec)
+        let view = FileDropTerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 400), options: TerminalOptions())
+        session.control.attach(view)
+        view.startProcess(executable: spec.executable, args: [], environment: ["TERM=xterm-256color"])
+        defer { session.stop() }
+        let row = try XCTUnwrap(TranscriptRequest(session))
+        let chat = session.conversation
+        let a = UUID().uuidString.lowercased(), b = UUID().uuidString.lowercased()
+        chat.observe(.init(id: a, snapshot: .init(phase: .working)))
+        chat.draft = "  \n"
+        XCTAssertFalse(chat.canSend)
+        chat.draft = "继续\n分析"
+        await chat.submit(to: row, thread: b) { _ in XCTFail("wrong thread"); throw CancellationError() }
+        await chat.submit(to: row, thread: a) { request in
+            XCTAssertEqual(request.terminal.instance, session.id.uuidString)
+            XCTAssertEqual(request.thread_id, a)
+            XCTAssertEqual(request.text, chat.draft)
+            XCTAssertFalse(chat.canSend)
+            await chat.submit(to: row, thread: a) { _ in XCTFail("duplicate"); throw CancellationError() }
+            chat.draft = "下一条"
+            return .init(thread_id: a, input_id: request.input_id)
+        }
+        XCTAssertEqual(chat.draft, "下一条")
+        let token = try XCTUnwrap(chat.queued.first?.input_id)
+        XCTAssertEqual(chat.queued.count, 1)
+        chat.observe(.init(id: a, snapshot: .init(receivedInputs: [token])))
+        XCTAssertTrue(chat.queued.isEmpty)
+        await chat.submit(to: row, thread: a) { .init(thread_id: b, input_id: $0.input_id) }
+        XCTAssertFalse(chat.error.isEmpty)
+        XCTAssertEqual(chat.draft, "下一条")
+        await chat.submit(to: row, thread: a) { request in
+            chat.observe(.init(id: b, snapshot: .init()))
+            XCTAssertTrue(chat.draft.isEmpty)
+            chat.draft = "新的对话"
+            return .init(thread_id: a, input_id: request.input_id)
+        }
+        XCTAssertTrue(chat.queued.isEmpty)
+        XCTAssertEqual(chat.draft, "新的对话")
+        XCTAssertFalse(chat.pending)
+        XCTAssertTrue(chat.error.isEmpty)
+        XCTAssertEqual(session.control.replay.snapshot(after: 0, client: "")["after"] as? Int, 0)
     }
 
     @MainActor

@@ -353,6 +353,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     let permissions: String
     let launchSpec: TerminalLaunchSpec
     let control = EmbeddedTerminalControl()
+    let conversation = TerminalConversation()
     let chat: ChatSession?
     @Published private(set) var isRunning = true
     @Published private(set) var exitCode: Int32?
@@ -1066,6 +1067,23 @@ final class ManagerModel: ObservableObject {
         markViewed(session.id)
     }
 
+    var viewingConversation: Bool {
+        guard let session = selectedTerminal else { return false }
+        return session.chat != nil || conversationTabs.contains(session.id)
+    }
+
+    func replyInTerminal(_ session: TerminalSession, thread: String) async {
+        guard selectedTerminal === session, conversationTabs.contains(session.id),
+              activity(session).transcript?.id == thread,
+              !session.control.replay.hasRemoteControl,
+              let terminal = TranscriptRequest(session) else { return }
+        await session.conversation.submit(to: terminal, thread: thread) { [backend] request in
+            guard let backend else { throw BackendError(message: "后端尚未就绪。") }
+            let data = try await backend.run(["codex-queue-stdin"], stdin: JSONEncoder().encode(request))
+            return try JSONDecoder().decode(TerminalConversation.Receipt.self, from: data)
+        }
+    }
+
     func activity(_ session: TerminalSession) -> SessionActivity {
         activities[session.id] ?? SessionActivity()
     }
@@ -1099,6 +1117,7 @@ final class ManagerModel: ObservableObject {
             let verified = pid != nil && session.control.existingView?.process.shellPid == pid
             item.update(verified ? snapshots[key] : nil, openedAt: session.openedAt,
                         viewed: selectedTerminalID == session.id && NSApp?.isActive == true)
+            if let transcript = item.transcript { session.conversation.observe(transcript) }
             item.remote = session.control.replay.hasRemoteControl
             item.output = session.control.replay.lastOutputAt
             next[session.id] = item

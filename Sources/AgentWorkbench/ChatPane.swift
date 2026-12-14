@@ -6,8 +6,6 @@ struct ChatPane: View {
     let model: String
     let project: String
     @Environment(\.workbenchPalette) private var palette
-    @FocusState private var focused: Bool
-    @State private var atBottom = true
     private var state: ChatSnapshot { chat.snapshot }
 
     var body: some View {
@@ -19,7 +17,7 @@ struct ChatPane: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                timeline
+                ChatTimeline(state: state, client: client)
             }
             VStack(alignment: .leading, spacing: 10) {
                 if let approval = state.approval, !state.closed {
@@ -42,10 +40,74 @@ struct ChatPane: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundStyle(palette.color("text"))
         .background(palette.color("base"))
-        .onAppear { focused = true }
     }
 
-    private var timeline: some View {
+    private func approvalCard(_ request: ChatSnapshot.Approval) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("需要你批准这项操作", systemImage: "hand.raised").font(.headline)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !request.reason.isEmpty { Text(verbatim: request.reason) }
+                    Text(verbatim: request.command).font(.system(.body, design: .monospaced))
+                }
+                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxHeight: 100)
+            HStack {
+                Spacer()
+                Button("拒绝") { chat.perform(.decision(request: request.id, allow: false)) }
+                Button("允许一次") { chat.perform(.decision(request: request.id, allow: true)) }
+                    .buttonStyle(.borderedProminent)
+            }
+            .disabled(chat.pending != nil)
+        }
+        .padding(14)
+        .background(palette.color("peach").opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.color("peach").opacity(0.65)))
+    }
+
+    private var status: String {
+        if state.closed { return "对话已结束" }
+        if let pending = chat.pending {
+            switch pending {
+            case .send: return "正在发送"
+            case .stop: return "正在停止"
+            case .decision: return "正在提交决定"
+            }
+        }
+        switch state.phase {
+        case .starting: return "正在连接"
+        case .approval: return "待审批"
+        case .working: return "处理中"
+        case .failed: return "本轮失败"
+        case .interrupted: return "已停止"
+        case .idle: return "⌘ ↩ 发送"
+        }
+    }
+
+    private func send() {
+        guard chat.canSendDraft else { return }
+        chat.perform(.send(id: UUID().uuidString, text: chat.draft))
+    }
+
+    private var composer: some View {
+        let turn = state.turn_id
+        let interrupt: (() -> Void)? = state.busy ? { chat.perform(.stop(turn: turn)) } : nil
+        let reclaim: (() -> Void)? = chat.lease.hasRemoteControl ? { chat.reclaim() } : nil
+        return ChatComposer(draft: $chat.draft, client: client, model: state.model.isEmpty ? model : state.model,
+                            status: status, placeholder: state.messages.isEmpty ? "想完成什么？" : "继续对话…",
+                            closed: state.closed, canSend: chat.canSendDraft, send: send,
+                            reclaim: reclaim, stop: interrupt,
+                            canStop: state.canStop && chat.pending == nil)
+    }
+}
+
+struct ChatTimeline: View {
+    let state: ChatSnapshot
+    let client: ClientKind
+    @Environment(\.workbenchPalette) private var palette
+    @State private var atBottom = true
+
+    var body: some View {
         ScrollViewReader { scroll in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) {
@@ -98,93 +160,61 @@ struct ChatPane: View {
             }
         }
     }
+}
 
-    private func approvalCard(_ request: ChatSnapshot.Approval) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("需要你批准这项操作", systemImage: "hand.raised").font(.headline)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    if !request.reason.isEmpty { Text(verbatim: request.reason) }
-                    Text(verbatim: request.command).font(.system(.body, design: .monospaced))
-                }
-                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            }.frame(maxHeight: 100)
-            HStack {
-                Spacer()
-                Button("拒绝") { chat.perform(.decision(request: request.id, allow: false)) }
-                Button("允许一次") { chat.perform(.decision(request: request.id, allow: true)) }
-                    .buttonStyle(.borderedProminent)
-            }
-            .disabled(chat.pending != nil)
-        }
-        .padding(14)
-        .background(palette.color("peach").opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.color("peach").opacity(0.65)))
-    }
+struct ChatComposer: View {
+    @Binding var draft: String
+    let client: ClientKind
+    let model: String
+    let status: String
+    let placeholder: String
+    let closed: Bool
+    let canSend: Bool
+    let send: () -> Void
+    var reclaim: (() -> Void)?
+    var stop: (() -> Void)?
+    var canStop = false
+    @Environment(\.workbenchPalette) private var palette
+    @FocusState private var focused: Bool
 
-    private var status: String {
-        if state.closed { return "对话已结束" }
-        if let pending = chat.pending {
-            switch pending {
-            case .send: return "正在发送"
-            case .stop: return "正在停止"
-            case .decision: return "正在提交决定"
-            }
-        }
-        switch state.phase {
-        case .starting: return "正在连接"
-        case .approval: return "待审批"
-        case .working: return "处理中"
-        case .failed: return "本轮失败"
-        case .interrupted: return "已停止"
-        case .idle: return "⌘ ↩ 发送"
-        }
-    }
-
-    private func send() {
-        guard chat.canSendDraft else { return }
-        chat.perform(.send(id: UUID().uuidString, text: chat.draft))
-        focused = true
-    }
-
-    private var composer: some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            TextField(state.messages.isEmpty ? "想完成什么？" : "继续对话…", text: $chat.draft, axis: .vertical)
+            TextField(placeholder, text: $draft, axis: .vertical)
                 .textFieldStyle(.plain).lineLimit(1...6).font(.system(size: 15))
                 .focused($focused)
-                .onSubmit(send)
-                .disabled(state.closed)
+                .onAppear { focused = true }
+                .onSubmit { if canSend { send() } }
+                .disabled(closed)
             HStack(spacing: 9) {
                 HarnessIcon(client: client)
-                Text(state.model.isEmpty ? model : state.model).lineLimit(1).truncationMode(.middle)
+                Text(model).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 8)
-                if chat.draft.utf8.count > ChatAction.textLimit {
+                if draft.utf8.count > ChatAction.textLimit {
                     Text("消息超过 16 KiB").foregroundStyle(palette.color("red"))
                 }
-                if chat.lease.hasRemoteControl {
-                    Button("收回控制") { chat.reclaim() }
+                if let reclaim {
+                    Button("收回控制") { reclaim() }
                         .help("移动端正在控制此会话。在电脑操作也会收回控制。")
                 }
                 Text(status).lineLimit(1)
-                if state.busy {
-                    let turn = state.turn_id
-                    Button { chat.perform(.stop(turn: turn)) } label: {
+                if let stop {
+                    Button { stop() } label: {
                         Image(systemName: "stop.fill").frame(width: 34, height: 34)
                             .background(palette.color("surface0"), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(!state.canStop || chat.pending != nil)
+                    .disabled(!canStop)
                     .help("停止本轮，保留会话").accessibilityLabel("停止本轮")
                 } else {
-                    Button(action: send) {
+                    Button { send(); focused = true } label: {
                         Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))
                             .frame(width: 34, height: 34)
-                            .foregroundStyle(palette.color(chat.canSendDraft ? "onAccent" : "muted"))
-                            .background(palette.color(chat.canSendDraft ? "accent" : "surface0"), in: Circle())
+                            .foregroundStyle(palette.color(canSend ? "onAccent" : "muted"))
+                            .background(palette.color(canSend ? "accent" : "surface0"), in: Circle())
                     }
                     .buttonStyle(.plain)
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!chat.canSendDraft)
+                    .disabled(!canSend)
                     .help("发送消息").accessibilityLabel("发送消息")
                 }
             }

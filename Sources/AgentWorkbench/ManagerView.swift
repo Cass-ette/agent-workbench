@@ -35,7 +35,8 @@ struct ManagerView: View {
         .task {
             while !Task.isCancelled {
                 await model.refreshActivities()
-                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                let readingTerminal = model.viewingConversation && model.selectedTerminal?.chat == nil
+                do { try await Task.sleep(for: .seconds(readingTerminal ? 1 : 3)) } catch { return }
             }
         }
         .onChange(of: model.terminalSessions.count) { oldValue, newValue in
@@ -348,10 +349,10 @@ struct ManagerView: View {
 
     private var taskContextBar: some View {
         HStack(spacing: 12) {
-            Image(systemName: model.selectedTerminal?.chat == nil ? "terminal.fill" : "bubble.left.and.bubble.right.fill")
+            Image(systemName: model.viewingConversation ? "bubble.left.and.bubble.right.fill" : "terminal.fill")
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 2) {
-                Text(model.selectedTerminal?.chat == nil ? "当前终端" : "图形对话")
+                Text(model.viewingConversation ? "图形对话" : "当前终端")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Text("\(model.selectedTerminal?.client.title ?? "Agent") · \(model.selectedTerminal?.model ?? "") · \(model.selectedTerminal?.workspaceName ?? "") · \(model.runningSessionCount) 个运行中")
@@ -392,7 +393,7 @@ struct ManagerView: View {
     @State private var reasoningPresented = false
     private var chatButton: some View {
         Button { model.requestLaunch(chat: true) } label: {
-            Label("图形对话", systemImage: "bubble.left.and.text.bubble.right")
+            Label("新建图形对话", systemImage: "plus.bubble")
         }
         .buttonStyle(.borderedProminent)
         .disabled(!model.canLaunch)

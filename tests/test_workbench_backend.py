@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import sqlite3
 import stat
@@ -98,6 +99,46 @@ class TerminalHistoryTests(unittest.TestCase):
         path.write_text(imported.read_text())
         self.assertFalse(match([path]))
 
+    def test_codex_subagents_must_resolve_to_one_writable_main_thread(self):
+        home = self.homes / "p1"
+        main, child, grandchild, other = [self.rollout(home) for _ in range(4)]
+        root_id = main.stem[-36:]
+        source = BACKEND.history_module()._session_ref("codex", main)
+
+        def as_agent(path, parent, **changes):
+            parent_id = parent.stem[-36:]
+            meta = dict(id=path.stem[-36:], cwd=str(self.root), session_id=root_id,
+                        parent_thread_id=parent_id, thread_source="subagent",
+                        source={"subagent": {"thread_spawn": {"parent_thread_id": parent_id}}})
+            meta.update(changes)
+            path.write_text(json.dumps({"type": "session_meta", "payload": meta}) + "\n")
+
+        def match(*paths, **changes):
+            with patch.object(BACKEND, "terminal_history_files", return_value={101: paths}):
+                return BACKEND.codex_transcript_targets([{**self.row, **changes}])
+
+        as_agent(child, main)
+        as_agent(grandchild, child)
+        expected = {"first": {"id": root_id, "path": str(main)}}
+        self.assertEqual(match(child, main), expected)
+        self.assertEqual(match(grandchild, child, main, source=source), expected)
+        self.assertFalse(match(main, child, source="other"))
+        self.assertFalse(match(main, child, fork=source))
+        self.assertFalse(match(child))
+        self.assertFalse(match(main, grandchild))
+        self.assertFalse(match(other, child))
+        self.assertFalse(match(main, child, other, source=source))
+        as_agent(child, grandchild)
+        self.assertFalse(match(main, child, grandchild))
+        as_agent(child, main, session_id=other.stem[-36:])
+        self.assertFalse(match(main, child))
+        as_agent(child, main, parent_thread_id=other.stem[-36:])
+        self.assertFalse(match(main, child))
+        as_agent(child, main, source={"subagent": "review"})
+        self.assertFalse(match(main, child))
+        child.write_text("{")
+        self.assertFalse(match(main, child))
+
     def test_only_writable_conversation_files_in_the_target_cli_are_candidates(self):
         process_table = "101 1 /bin/zsh\n102 101 /opt/bin/codex\n103 102 /bin/codex\n104 1 /opt/bin/codex"
         files = b"p102\0\nf4\0ar\0n/tmp/other.jsonl\0\nf5\0aw\0n/tmp/current.jsonl\0"
@@ -114,6 +155,96 @@ class TerminalHistoryTests(unittest.TestCase):
         with patch.object(BACKEND.sys, "platform", "darwin"), patch.object(BACKEND.subprocess, "run", return_value=proc) as run:
             self.assertEqual(BACKEND.terminal_history_refs(10, "agy"), [])
             self.assertEqual(run.call_count, 1)
+
+
+class CodexQueueTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.home = self.root / "p1" / "branch-test"
+        self.thread, self.token = (str(BACKEND.uuid.uuid4()) for _ in range(2))
+        self.row = dict(instance="tab", pid=456, workspace=str(self.root), profile="p1")
+        self.request = dict(terminal=self.row, thread_id=self.thread, input_id=self.token,
+                            text="private-message\n继续检查", path="/wrong/home/sessions/file.jsonl")
+        path = self.home / "sessions/2026/12/14" / f"rollout-date-{self.thread}.jsonl"
+        self.target = dict(path=str(path), id=self.thread)
+        self.cli = self.root / "codex"
+        self.cli.touch()
+        for key, value in (("USER_ROOT", self.root), ("CODEX", self.cli)):
+            setting = patch.object(BACKEND, key, value)
+            setting.start()
+            self.addCleanup(setting.stop)
+        targets = patch.object(BACKEND, "codex_transcript_targets", return_value={"tab": self.target})
+        self.targets = targets.start()
+        self.addCleanup(targets.stop)
+        popen = patch.object(BACKEND.subprocess, "Popen")
+        self.popen = popen.start()
+        self.addCleanup(popen.stop)
+        self.process = self.popen.return_value.__enter__.return_value
+        self.init_reply = dict(id=1, result=dict(codexHome=str(self.home)))
+        self.ack = dict(id="queued", clientUserMessageId=self.token,
+                        input=[dict(type="text", text=self.request["text"], text_elements=[])])
+
+    def replies(self, *packets):
+        self.popen.reset_mock()
+        self.process.stdout = io.BytesIO(b"".join(json.dumps(p).encode() + b"\n" for p in packets))
+
+    def sent(self):
+        return [json.loads(call.args[0]) for call in self.process.stdin.write.call_args_list]
+
+    def test_private_stdin_queue_to_original_home_without_resuming_thread(self):
+        self.replies(self.init_reply, dict(method="thread/queue/changed"), dict(id=99, error={}),
+                     dict(id=2, result=dict(queuedSubmission=self.ack)))
+        with patch.dict(BACKEND.os.environ, dict(CCH_API_KEY="test-key", OPENAI_API_KEY="test-key",
+                                                 CODEX_HOME="/wrong/home", PATH="/bin"), clear=True):
+            result = BACKEND.codex_queue_message(self.request)
+        self.assertEqual(result, dict(thread_id=self.thread, input_id=self.token))
+        self.targets.assert_called_once_with([self.row])
+        self.popen.assert_called_once_with(
+            [str(self.cli), "app-server", "--listen", "stdio://"],
+            env=dict(HOME=str(self.root), CODEX_HOME=str(self.home), PATH="/bin"), cwd=str(self.root),
+            stdin=BACKEND.subprocess.PIPE, stdout=BACKEND.subprocess.PIPE, stderr=BACKEND.subprocess.DEVNULL)
+        packets = self.sent()
+        self.assertEqual([p["method"] for p in packets], ["initialize", "initialized", "thread/queue/add"])
+        self.assertTrue(packets[0]["params"]["capabilities"]["experimentalApi"])
+        self.assertEqual(packets[-1]["params"], dict(threadId=self.thread, clientUserMessageId=self.token,
+                                                 input=self.ack["input"]))
+        self.assertNotIn("test-key", repr(packets))
+        self.process.stdin.close.assert_called_once()
+
+    def test_rejects_stale_terminal_or_invalid_message_before_launch(self):
+        for targets in ({}, {"tab": dict(self.target, id=self.token)}, {"other": self.target}):
+            self.targets.return_value = targets
+            with self.assertRaisesRegex(RuntimeError, "原会话"):
+                BACKEND.codex_queue_message(self.request)
+        self.targets.return_value = {"tab": self.target}
+        for invalid in (dict(thread_id="fake"), dict(input_id="fake"), dict(text=" \n"), dict(text="a\0b"),
+                        dict(text="中" * 5462), dict(terminal=dict(self.row, pid=1))):
+            with self.assertRaises(RuntimeError):
+                BACKEND.codex_queue_message(dict(self.request, **invalid))
+        self.popen.assert_not_called()
+
+    def test_wrong_initialized_home_never_receives_message(self):
+        self.replies(dict(id=1, result=dict(codexHome=str(self.root))))
+        with self.assertRaisesRegex(RuntimeError, "目录不匹配"):
+            BACKEND.codex_queue_message(self.request)
+        self.assertEqual([p["method"] for p in self.sent()], ["initialize"])
+        self.assertNotIn("private-message", repr(self.sent()))
+
+    def test_queue_rejection_and_ambiguous_ack_do_not_resubmit_or_echo_data(self):
+        for reply in (dict(id=2, error=dict(code=-32601, message="private-message")),
+                      dict(id=3, result=dict(queuedSubmission=self.ack)),
+                      dict(id=2, result=dict(queuedSubmission=dict(self.ack, clientUserMessageId=self.thread))),
+                      dict(id=2, result=dict(queuedSubmission=dict(self.ack, id=""))),
+                      dict(id=2, result={}), None):
+            self.replies(self.init_reply, *([reply] if reply else []))
+            with self.assertRaises(RuntimeError) as failure:
+                BACKEND.codex_queue_message(self.request)
+            self.assertIn("更新" if reply and "error" in reply else "避免重复", str(failure.exception))
+            self.assertNotIn("private-message", str(failure.exception))
+            self.assertEqual([p["method"] for p in self.sent()], ["initialize", "initialized", "thread/queue/add"])
+            self.popen.assert_called_once()
 
 
 class CodexConfigTests(unittest.TestCase):

@@ -30,6 +30,24 @@ final class CodexTranscriptTests: XCTestCase {
         try reader.read(url: url, sessionID: sessionID)
     }
 
+    func testQueuedMessageIsAcknowledgedOnceEvenWhenItsResponseItemArrivesFirst() throws {
+        let token = UUID().uuidString.lowercased()
+        try append("""
+        {"type":"event_msg","payload":{"type":"task_started","turn_id":"q"}}
+        {"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"继续核对"}]}}
+        {"type":"event_msg","payload":{"type":"item_completed","turn_id":"q","item":{"type":"UserMessage","client_id":"\(token)","content":[{"type":"text","text":"继续核对"}]}}}
+        {"type":"event_msg","payload":{"type":"item_completed","turn_id":"q","item":{"type":"AgentMessage","content":[{"type":"Text","text":"好的"}]}}}
+        {"type":"event_msg","payload":{"type":"task_complete","turn_id":"q"}}
+
+        """)
+        let snapshot = try read()
+        XCTAssertEqual(snapshot.receivedInputs, [token])
+        XCTAssertEqual(snapshot.chatDisplay.messages.map(\.text), ["继续核对", "好的"])
+        XCTAssertEqual(snapshot.chatDisplay.messages.map(\.role), [.user, .assistant])
+        XCTAssertEqual(snapshot.phase, .completed)
+        XCTAssertEqual(try read(), snapshot)
+    }
+
     func testLegacyRowsAndIncrementalRead() throws {
         try append("""
         {"type":"event_msg","payload":{"type":"task_started","turn_id":"A"}}

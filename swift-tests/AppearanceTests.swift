@@ -48,31 +48,40 @@ final class AppearanceTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: folder) }
         for (name, palette) in [("dark", WorkbenchPalette.dark), ("light", WorkbenchPalette.light)] {
             let result = folder.appendingPathComponent(name + ".txt")
-            let script = """
-            import os,select,sys,time,tty
-            tty.setraw(0)
-            os.write(1,b'\\x1b]10;?\\x07\\x1b]11;?\\x07\\x1b[?996n')
-            data=b''
-            end=time.monotonic()+3
-            while time.monotonic()<end and b'997;' not in data:
-                if select.select([0],[],[],0.1)[0]: data+=os.read(0,4096)
-            with open(sys.argv[1],'wb') as f: f.write(data)
-            """
+            // Keep interpreter discovery and cold Python startup out of the first
+            // PTY exchange. Publish the complete reply atomically, even on timeout.
+            let script = #"""
+            /bin/stty raw -echo || exit 1
+            printf '\033]10;?\007\033]11;?\007\033[?996n'
+            reply=''
+            while IFS= read -r -n 1 -t 3 byte; do
+                reply+="$byte"
+                [[ "$reply" == *'?997;'*n ]] && break
+            done
+            printf '%s' "$reply" > "$1.part" && /bin/mv "$1.part" "$1"
+            """#
             let style = SharedTerminalStyle(configURL: folder.appendingPathComponent("terminal.json"))
             let control = EmbeddedTerminalControl()
-            let launch = TerminalLaunchSpec(executable: "/usr/bin/python3", arguments: ["-u", "-c", script, result.path], workspace: folder.path, environment: ["TERM=xterm-256color"])
-            let content = EmbeddedAgentTerminal(control: control, style: style, launch: launch, onExit: { _ in })
+            let launch = TerminalLaunchSpec(executable: "/bin/bash", arguments: ["--noprofile", "--norc", "-c", script, "probe", result.path], workspace: folder.path, environment: ["TERM=xterm-256color"])
+            var exitStatus = "pending"
+            let content = EmbeddedAgentTerminal(control: control, style: style, launch: launch, onExit: { code in
+                exitStatus = code.map(String.init) ?? "unknown"
+            })
                 .environment(\.workbenchPalette, palette)
             let host = NSHostingView(rootView: content)
             host.frame = CGRect(x: 0, y: 0, width: 640, height: 360)
             let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
             window.contentView = host
             host.layoutSubtreeIfNeeded()
-            let deadline = Date().addingTimeInterval(6)
+            defer { control.stop(); window.contentView = nil }
+            let deadline = Date().addingTimeInterval(15)
             while !FileManager.default.fileExists(atPath: result.path) && Date() < deadline {
                 try await Task.sleep(for: .milliseconds(20))
             }
-            defer { control.stop(); window.contentView = nil }
+            guard FileManager.default.fileExists(atPath: result.path) else {
+                XCTFail("No \(name) palette result, attached=\(control.existingView != nil), probe exit=\(exitStatus)")
+                return
+            }
             let output = try String(contentsOf: result, encoding: .utf8)
             let foreground = try XCTUnwrap(SwiftTerm.Color.parse(palette["text"]))
             let background = try XCTUnwrap(SwiftTerm.Color.parse(palette["base"]))

@@ -1,50 +1,50 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.26 测试版（Pre-release）\n\n## 测试版 · Windows 会话与 Antigravity\n\n- Windows 的 Codex 标签可以切换终端和只读对话。「运行列表」支持筛选「需我处理」，查看新回复和能确认的轮次状态。输入、审批和完整工具输出仍在原终端。\n- Windows 的客户端栏加入 Antigravity，支持系统 CLI、工作台独立配置、按原配置恢复和从空闲对话创建分支。使用前需安装 agy.exe。Android 可通过已配对的 SSH 连接使用电脑上的 AGY。\n- 本次功能改动集中在 Windows。macOS 和 Android 随同发布。\n\n\n源码提交：45f98c5d1bf6394e47764527ccafe8604304c118",
+  "notes": "1.2.0-beta.29 测试版（Pre-release）\n\n## 测试版 · Windows 的 Antigravity 工具与插件\n\n- Windows「工具与插件」默认选中启动页的客户端。切换 Claude、Codex、Antigravity 时各自保留草稿，请分别确认保存。\n- Antigravity 支持私有 MCP、技能和本地插件。导入后默认停用，勾选保存后，在下次新建、恢复或创建分支时生效。系统 CLI 和已运行的会话保持原样。\n- 可单独启用 Antigravity 的屏幕读取。调用时会将主屏幕截图发送给所选模型和网关，不会操作鼠标或键盘。\n- 改善小窗口下的工具列表滚动和深色模式图标对比度。Windows 终端启动时由工作台直接响应首次光标位置查询，后台标签无需先切到前台。\n- 本次功能改动集中在 Windows。macOS 和 Android 随同发布。\n\n\n源码提交：441197622fb287d54017178c412902026ccbc857",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-48990092712-1/Agent-Workbench-macos-universal-1.2.0-beta.26.zip",
-      "size": 6303299,
-      "sha256": "871fcf359ed8cad1acf9e7decaacba9202fe908d2b730fb602ad5a1fcc3ce390",
-      "release_version": "1.2.0-beta.26"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49254320151-1/Agent-Workbench-macos-universal-1.2.0-beta.29.zip",
+      "size": 6303333,
+      "sha256": "5229ca4da58ce960273052477b385079ed67f6732ad301cd6967b9f0732a5397",
+      "release_version": "1.2.0-beta.29"
     },
     {
       "platform": "windows",
       "arch": "x64",
       "channel": "preview",
-      "version": "0.1.87",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-48990092712-1/Agent-Workbench-windows-x64-1.2.0-beta.26-setup.exe",
-      "size": 3652768,
-      "sha256": "397fdf5589c78bc2565c9d3b353757454a956f3089fc4d9efe0e964fa4df6191",
-      "release_version": "1.2.0-beta.26"
+      "version": "0.1.90",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49254320151-1/Agent-Workbench-windows-x64-1.2.0-beta.29-setup.exe",
+      "size": 3671183,
+      "sha256": "87aa2189e2fcf35c3bd04cad1cb4e7efbb1a194d136d06ad2007208bd57c0517",
+      "release_version": "1.2.0-beta.29"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.134",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-48990092712-1/Agent-Workbench-android-universal-1.2.0-beta.26.apk",
-      "size": 9455309,
-      "sha256": "39a89670b9d4a423f9cbd54fc23719de4d9e1e0b958b7f94e5f0d2172b6ce15f",
-      "build": 136,
+      "version": "0.1.137",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49254320151-1/Agent-Workbench-android-universal-1.2.0-beta.29.apk",
+      "size": 9455317,
+      "sha256": "0eaae7bf3e247f388db574cdf698cabd22f6a9219dd97695c5e458264b94bd4d",
+      "build": 139,
       "signing": "development",
-      "release_version": "1.2.0-beta.26"
+      "release_version": "1.2.0-beta.29"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.134",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-48990092712-1/Agent-Workbench-android-universal-1.2.0-beta.26.apk",
-      "size": 9455309,
-      "sha256": "39a89670b9d4a423f9cbd54fc23719de4d9e1e0b958b7f94e5f0d2172b6ce15f",
-      "build": 136,
+      "version": "0.1.137",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49254320151-1/Agent-Workbench-android-universal-1.2.0-beta.29.apk",
+      "size": 9455317,
+      "sha256": "0eaae7bf3e247f388db574cdf698cabd22f6a9219dd97695c5e458264b94bd4d",
+      "build": 139,
       "signing": "release",
-      "release_version": "1.2.0-beta.26"
+      "release_version": "1.2.0-beta.29"
     }
   ]
 }

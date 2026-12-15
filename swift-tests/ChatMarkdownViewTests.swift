@@ -69,12 +69,30 @@ final class ChatMarkdownViewTests: XCTestCase {
         }
         XCTAssertFalse(render.failed)
         XCTAssertGreaterThan(render.height, 100)
+        // Check the mask the browser actually painted. CSS custom property
+        // serialization varies between WebKit releases.
+        let maskScript = #"""
+            const element = document.querySelector(".assistant .mark");
+            const css = getComputedStyle(element);
+            const source = css.maskImage || css.webkitMaskImage;
+            if (!source || !source.startsWith("url(")) return "missing mask: " + source;
+            const image = new Image();
+            image.src = source.slice(4, -1).trim().replace(/^["']|["']$/g, "");
+            if (!image.src.startsWith("data:image/png;base64,")) return "unexpected image scheme";
+            await image.decode();
+            return [image.naturalWidth, image.naturalHeight, element.offsetWidth, element.offsetHeight].join(",");
+            """#
+        let mask: String = try await withCheckedThrowingContinuation { continuation in
+            web.callAsyncJavaScript(maskScript, arguments: [:], in: nil, in: .page) { result in
+                continuation.resume(with: result.map { $0 as? String ?? "no image dimensions" })
+            }
+        }
+        XCTAssertEqual(mask, "72,72,18,18")
         let assertions = try await web.evaluateJavaScript(#"""
         (() => {
             const count = selector => document.querySelectorAll(selector).length;
             window.original = document.querySelector("h2");
             return [
-                document.documentElement.style.getPropertyValue("--icon").includes("data:image/png;base64,"),
                 window.original.textContent === "研究记录",
                 count("ul li") === 2 && count("tbody tr") === 1,
                 count(".math-inline .katex") === 3,
@@ -95,7 +113,7 @@ final class ChatMarkdownViewTests: XCTestCase {
             ];
         })()
         """#)
-        XCTAssertEqual(assertions as? [Bool], [Bool](repeating: true, count: 18))
+        XCTAssertEqual(assertions as? [Bool], [Bool](repeating: true, count: 17))
 
         let firstHeight = render.height
         rows.append(.init(role: .assistant, text: "未完成的公式 $x"))

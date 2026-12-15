@@ -127,7 +127,7 @@
         const style = document.documentElement.style;
         document.body.classList.toggle("preview", !!preview);
         for (const [key, value] of Object.entries(colors)) style.setProperty("--" + key, value);
-        if (icon) style.setProperty("--icon", "url(data:image/png;base64," + icon + ")");
+        if (icon) style.setProperty("--icon", 'url("data:image/png;base64,' + icon + '")');
         while (list.childElementCount > keep) list.lastElementChild.remove();
         for (const row of messages) {
             list.append(row.role === "user" ? question(row.text) : reply(row.text, title));

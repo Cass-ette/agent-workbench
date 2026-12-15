@@ -12,6 +12,13 @@
         finally { document.removeEventListener("copy", onCopy); }
     }
     let follow = true;
+    // chat.js only calls this handler synchronously from a trusted click.
+    // The native side cancels every navigation, including this private URL.
+    window.workbenchLink = rawHref => {
+        if (typeof rawHref === "string" && rawHref.length <= 16384) {
+            location.href = "workbench-link://open/" + encodeURIComponent(rawHref);
+        }
+    };
     const end = () => document.documentElement.scrollHeight;
     window.followChat = () => {
         follow = true;
@@ -26,6 +33,7 @@
         if (data.height && follow) window.followChat();
     }}}};
     window.patchChat = patch => {
+        if (patch.preview) follow = false;
         window.updateChat(patch);
         if (follow) window.followChat();
         return true;

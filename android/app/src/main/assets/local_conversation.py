@@ -15,6 +15,48 @@ WRAPPERS = ("# AGENTS.md instructions", "<environment_context>", "<INSTRUCTIONS>
             "<subagent_notification>", "<permissions instructions>")
 
 
+DOCUMENT_LIMIT = 256 * 1024
+DOCUMENT_EXTENSIONS = (".md", ".mdx", ".markdown", ".txt", ".rst", ".csv")
+PRIVATE_NAME = re.compile(r"secret|credential|password|passwd|auth\.|token|api[-_]?key|private[-_]?key|"
+                          r"id_ed25519|id_rsa|access[-_]?key|密钥|密码|令牌|凭据|"
+                          r"^(?:keys?|auth|login|cookies?|env|private)(?:\.|$)", re.I)
+
+
+def preview_document(workspace, raw):
+    """Read one UTF-8 document under the launch directory, never following links."""
+    if (not isinstance(raw, str) or not raw or len(raw.encode()) > 4096 or raw.startswith("//")
+            or "\\" in raw or re.search(r"[\x00-\x1f\x7f-\x9f]", raw)):
+        raise ValueError("Invalid destination")
+    root, path = Path(workspace), Path(raw)
+    relative = path.relative_to(root) if path.is_absolute() else path
+    if (not root.is_absolute() or root == Path("/") or root.resolve(strict=True) != root
+            or relative.suffix.lower() not in DOCUMENT_EXTENSIONS
+            or any(part.startswith(".") or PRIVATE_NAME.search(part) for part in relative.parts)):
+        raise ValueError("Unavailable document")
+    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(root, directory)
+    try:
+        for component in relative.parts[:-1]:
+            child = os.open(component, directory, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(relative.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+    finally:
+        os.close(parent)
+    try:
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_size > DOCUMENT_LIMIT:
+            raise ValueError("Unsupported document")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(DOCUMENT_LIMIT + 1)
+    finally:
+        os.close(fd)
+    text = data.decode("utf-8")
+    if len(data) > DOCUMENT_LIMIT or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", text):
+        raise ValueError("Unsupported content")
+    return dict(name=relative.name, text=text)
+
+
 def _members(pid):
     # pty.fork creates a fresh session with the child as its leader. Filter by
     # kernel session ID before examining any file descriptors. Android kernels

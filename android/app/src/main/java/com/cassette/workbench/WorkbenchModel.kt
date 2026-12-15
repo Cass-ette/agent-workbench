@@ -359,6 +359,29 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         check(current())
         return next
     }
+    internal suspend fun previewChatFile(session: TerminalSession, path: String): ChatFile {
+        val remote = session.remoteTarget.isNotEmpty()
+        val epoch = remoteConnectionEpoch
+        fun current() = foreground && connected &&
+            (!remote || remoteConnectionEpoch == epoch && session.remoteTarget == sshTarget?.id &&
+                session.remoteId.isNotBlank() && remoteWorkbench?.capabilities?.contains("conversation-file-v1") == true) &&
+            sessions.any { it.id == session.id && it.bridgePort == session.bridgePort &&
+                it.remoteTarget == session.remoteTarget && it.remoteId == session.remoteId &&
+                it.exitCode == null && it.client == "codex" && (it.isChat || it.conversationOpen) }
+        check(current())
+        val file = withContext(Dispatchers.IO) {
+            val body = JSONObject().put("path", path)
+            // The SSH bridge supplies its own client_id. This request reads
+            // text only, without claiming input or opening anything on the host.
+            val result = if (remote) remoteRequest(session.remoteTarget,
+                body.put("op", "conversation-file").put("session_id", session.remoteId))
+            else termux.request("/sessions/${session.id}/conversation-file", "POST", body, 5000, session.bridgePort)
+            checkedChatFile(path, result.get("name") as String, result.get("text") as String)
+        }
+        check(current())
+        return file
+    }
+
     internal var newLocalChat by mutableStateOf(false)
     internal var newRemoteChat by mutableStateOf(false)
     private val chats = mutableStateMapOf<String, ChatTab>()

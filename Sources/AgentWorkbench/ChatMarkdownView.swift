@@ -10,6 +10,29 @@ struct ChatMarkdownView: NSViewRepresentable {
     let page: URL
     @Binding var height: CGFloat
     @Binding var failed: Bool
+    var preview = false
+    var onLink: (ChatLink) -> Void = { _ in }
+
+    // Render the vector artwork directly at 4× the 18 CSS px mark. NSImage's
+    // default TIFF representation is only 18 pixels, even on Retina displays.
+    static func harnessIconPNG(for client: ClientKind) -> Data? {
+        guard let resources = pageURL?.deletingLastPathComponent().deletingLastPathComponent() else { return nil }
+        let url = resources.appendingPathComponent("Harness/\(client.rawValue).pdf")
+        let pixels = 18 * 4
+        guard let document = CGPDFDocument(url as CFURL), let page = document.page(at: 1),
+              let context = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let box = page.getBoxRect(.mediaBox)
+        guard box.width > 0, box.height > 0 else { return nil }
+        let scale = CGFloat(pixels) / max(box.width, box.height)
+        context.translateBy(x: CGFloat(pixels) / 2, y: CGFloat(pixels) / 2)
+        context.scaleBy(x: scale, y: scale)
+        context.translateBy(x: -box.midX, y: -box.midY)
+        context.drawPDFPage(page)
+        guard let image = context.makeImage() else { return nil }
+        return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+    }
 
     static let pageURL: URL? = {
         if let resource = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "ChatMarkdown") {
@@ -78,12 +101,11 @@ struct ChatMarkdownView: NSViewRepresentable {
                   state.messages != sent || theme != state.palette.name else { return }
             let keep = zip(sent, state.messages).prefix { $0 == $1 }.count
             let delta = state.messages.dropFirst(keep).map { ["role": $0.role.rawValue, "text": $0.text] }
+            var colors = state.palette.colors
+            colors["heading"] = state.palette == .light ? "#ae460c" : state.palette["peach"]
             var patch: [String: Any] = ["keep": keep, "messages": delta, "title": state.client.title,
-                                        "colors": state.palette.colors]
-            if theme == nil,
-               let url = Bundle.main.url(forResource: state.client.rawValue, withExtension: "pdf", subdirectory: "Harness"),
-               let data = NSImage(contentsOf: url)?.tiffRepresentation,
-               let png = NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:]) {
+                                        "colors": colors, "preview": state.preview]
+            if theme == nil, !state.preview, let png = ChatMarkdownView.harnessIconPNG(for: state.client) {
                 patch["icon"] = png.base64EncodedString()
             }
             sent = state.messages
@@ -117,6 +139,8 @@ struct ChatMarkdownView: NSViewRepresentable {
                   let data = message.body as? [String: Any] else { return }
             if let height = data["height"] as? NSNumber {
                 apply(height)
+            } else if let href = data["link"] as? String, let link = ChatLink(href) {
+                current.onLink(link)
             } else if let text = data["copy"] as? String, text.utf8.count <= 1024 * 1024 {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
@@ -126,10 +150,6 @@ struct ChatMarkdownView: NSViewRepresentable {
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
             guard let url = action.request.url, action.targetFrame?.isMainFrame == true else { return .cancel }
             if !ready && url == current.page && action.navigationType == .other { return .allow }
-            if action.navigationType == .linkActivated, ["https", "http"].contains(url.scheme?.lowercased()),
-               url.host != nil, url.user == nil, url.password == nil {
-                NSWorkspace.shared.open(url)
-            }
             return .cancel
         }
 

@@ -9,10 +9,11 @@
 <link rel="stylesheet" href="chat.css">
 <style>
 html,body { overflow: visible; }
-body { font: 16px/1.65 sans-serif; }
+body { font: 400 16px/1.7 system-ui, "Noto Sans CJK SC", "Noto Sans SC", sans-serif; }
 main { padding: 12px 4px 20px; }
+.preview main { padding-top: 0; }
 .user { font-size: 15px; }
-.copy { padding: 12px; margin: -6px -6px -6px auto; }
+.copy { padding: 12px; margin: -6px 0 -6px auto; }
 @supports not (-webkit-mask: url("data:,")) {
     .mark { display: none; }
     .copy::before { background: transparent; content: "复制"; width: auto; }

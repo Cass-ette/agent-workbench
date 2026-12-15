@@ -5,7 +5,8 @@ struct ChatPane: View {
     @ObservedObject var chat: ChatSession
     let client: ClientKind
     let model: String
-    let project: String
+    let workspace: String
+    private var project: String { URL(fileURLWithPath: workspace).lastPathComponent }
     @Environment(\.workbenchPalette) private var palette
     private var state: ChatSnapshot { chat.snapshot }
 
@@ -18,7 +19,7 @@ struct ChatPane: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ChatTimeline(state: state, client: client)
+                ChatTimeline(state: state, client: client, workspace: workspace)
             }
             VStack(alignment: .leading, spacing: 10) {
                 if let approval = state.approval, !state.closed {
@@ -105,10 +106,28 @@ struct ChatPane: View {
 struct ChatTimeline: View {
     let state: ChatSnapshot
     let client: ClientKind
+    let workspace: String
     @Environment(\.workbenchPalette) private var palette
     @State private var atBottom = true
     @State private var pageHeight: CGFloat = 1
     @State private var useNativeFallback = false
+    @State private var requestedPath: String?
+    @State private var document: ConversationFile?
+    @State private var linkError = ""
+
+    private func openLink(_ link: ChatLink) {
+        linkError = ""
+        switch link {
+        case .web(let url):
+            if !NSWorkspace.shared.open(url) { linkError = "无法打开网页。" }
+        case .file(let path):
+            if let document, !path.hasPrefix("/") {
+                requestedPath = document.url.deletingLastPathComponent().path + "/" + path
+            } else {
+                requestedPath = path
+            }
+        }
+    }
 
     var body: some View {
         ScrollViewReader { scroll in
@@ -116,7 +135,7 @@ struct ChatTimeline: View {
                 LazyVStack(alignment: .leading, spacing: 22) {
                     if let page = ChatMarkdownView.pageURL, !useNativeFallback, !state.messages.isEmpty {
                         ChatMarkdownView(messages: state.messages, client: client, palette: palette, page: page,
-                                         height: $pageHeight, failed: $useNativeFallback)
+                                         height: $pageHeight, failed: $useNativeFallback, onLink: openLink)
                             .frame(maxWidth: .infinity).frame(height: pageHeight)
                     } else {
                         ForEach(state.messages.indices, id: \.self) { i in
@@ -139,6 +158,11 @@ struct ChatTimeline: View {
                                         ChatCopyButton(text: message.text)
                                     }
                                     ChatMarkdown(text: message.text).equatable()
+                                        .environment(\.openURL, OpenURLAction { url in
+                                            guard let link = ChatLink(url.absoluteString) else { return .discarded }
+                                            openLink(link)
+                                            return .handled
+                                        })
                                 }
                             }
                         }
@@ -171,6 +195,71 @@ struct ChatTimeline: View {
                 }
             }
         }
+        .task(id: requestedPath) {
+            guard let path = requestedPath else { return }
+            do {
+                let file = try await Task.detached(priority: .userInitiated) { [workspace] in
+                    try ConversationFile.read(workspace: workspace, path: path, allowReveal: true)
+                }.value
+                guard !Task.isCancelled else { return }
+                if file.text != nil { document = file }
+                else { NSWorkspace.shared.activateFileViewerSelecting([file.url]) }
+            } catch {
+                guard !Task.isCancelled else { return }
+                linkError = error.localizedDescription
+            }
+            requestedPath = nil
+        }
+        .sheet(item: $document, onDismiss: { requestedPath = nil; linkError = "" }) { file in
+            ChatFilePreview(file: file, client: client, linkError: $linkError, openLink: openLink)
+                .id(file.id)
+        }
+        .alert("无法打开链接", isPresented: Binding(get: { !linkError.isEmpty && document == nil },
+                                                   set: { if !$0 { linkError = "" } })) {
+            Button("好") { linkError = "" }
+        } message: { Text(verbatim: linkError) }
+    }
+}
+
+private struct ChatFilePreview: View {
+    let file: ConversationFile
+    let client: ClientKind
+    @Binding var linkError: String
+    let openLink: (ChatLink) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.workbenchPalette) private var palette
+    @State private var height: CGFloat = 1
+    @State private var failed = false
+
+    var body: some View {
+        let content = file.text ?? ""
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(verbatim: file.url.lastPathComponent).font(.headline).lineLimit(1)
+                Spacer()
+                Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([file.url]) }
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+            }.padding()
+            Divider()
+            if !linkError.isEmpty {
+                Text(verbatim: linkError).foregroundStyle(palette.color("red")).padding()
+            }
+            ScrollView {
+                if content.isEmpty {
+                    Text("文件为空").padding()
+                } else if file.isMarkdown, !failed, let page = ChatMarkdownView.pageURL {
+                    ChatMarkdownView(messages: [.init(role: .assistant, text: content)], client: client,
+                                     palette: palette, page: page, height: $height, failed: $failed,
+                                     preview: true, onLink: openLink)
+                        .frame(maxWidth: .infinity).frame(height: height).padding(22)
+                } else {
+                    Text(verbatim: content).textSelection(.enabled).lineSpacing(4)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(22)
+                }
+            }
+        }
+        .frame(minWidth: 440, idealWidth: 700, minHeight: 320, idealHeight: 540)
+        .foregroundStyle(palette.color("text")).background(palette.color("base"))
     }
 }
 
@@ -401,9 +490,6 @@ struct ChatMarkdown: View, Equatable {
                         .font(.system(size: 14)).lineSpacing(5).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .environment(\.openURL, OpenURLAction { url in
-                            ["http", "https"].contains(url.scheme?.lowercased()) ? .systemAction : .discarded
-                        })
                 }
             }
         }

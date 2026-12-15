@@ -3,6 +3,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { ArrowDown, ArrowUp, Eye, TerminalSquare } from "lucide-react";
 import { useChatAttachments } from "./ChatAttachments";
 import { Reply } from "./ChatPane";
+import { UserMessage } from "./ChatMarkdown";
 import icon from "./assets/harness_codex.png";
 
 export interface TerminalActivity {
@@ -210,8 +211,8 @@ export function ConversationPane({ sessionId, running, active, remoteControl, mo
       }}>
         {data.messages.length ? <div className="chat-log">
           {data.messages.map(row => row.role === "user"
-            ? <article key={row.id} className="chat-user" dir="auto">{row.text}</article>
-            : <Reply key={row.id} text={row.text} />)}
+            ? <UserMessage key={row.id} text={row.text} />
+            : <Reply key={row.id} text={row.text} sessionId={sessionId} />)}
         </div> : <div className="chat-welcome"><img width="26" src={icon} alt="" />还没有可显示的消息</div>}
       </div>
       {!inlineTerminal && <div className="chat-bottom">

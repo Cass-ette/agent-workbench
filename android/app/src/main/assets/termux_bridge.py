@@ -972,7 +972,7 @@ class Handler(BaseHTTPRequestHandler):
                     if directory.is_dir() and not any(directory.iterdir()):
                         directory.rmdir()
                 return self.reply(200, {"ok": True})
-            match = re.fullmatch(r"/sessions/([0-9a-f]{32})(/input|/resize|/terminate|/chat|/conversation|/attachment)?", uri.path)
+            match = re.fullmatch(r"/sessions/([0-9a-f]{32})(/input|/resize|/terminate|/chat|/conversation|/conversation-file|/attachment)?", uri.path)
             if not match: return self.reply(404, {"error": "接口不存在"})
             session = self.server.sessions.get(match.group(1))
             if self.command == "POST" and match.group(2) == "/chat" and payload.get("action") in ("state", "terminal"):
@@ -988,6 +988,21 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, dict(session_id=session.id, terminal=True,
                                                 thread_id=session.resumed_thread))
             if session is None: return self.reply(404, {"error": "终端不存在，Termux 可能已重启"})
+            if self.command == "POST" and match.group(2) == "/conversation-file":
+                from local_conversation import preview_document, snapshot
+                if isinstance(session, ChatSession) and not session.uploads.vm and not session.stopped:
+                    workspace = session.original["workspace"]
+                elif isinstance(session, Session) and session.conversation and snapshot(session)["available"]:
+                    workspace = session.conversation["workspace"]
+                else:
+                    raise HistoryUnavailable("当前会话不支持预览")
+                try:
+                    document = preview_document(workspace, payload.get("path"))
+                except (OSError, ValueError, RuntimeError):
+                    raise HistoryUnavailable("当前项目无法预览此文件") from None
+                if self.server.sessions.get(session.id) is not session or session.exit_code is not None:
+                    raise HistoryUnavailable("当前会话已变化")
+                return self.reply(200, document)
             if isinstance(session, ChatSession):
                 if self.command == "POST" and match.group(2) == "/attachment":
                     with session.writer:

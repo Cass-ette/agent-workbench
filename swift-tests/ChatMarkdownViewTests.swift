@@ -11,6 +11,19 @@ final class ChatMarkdownViewTests: XCTestCase {
     }
 
     @MainActor
+    func testHarnessMarkIsRasterizedAtFourTimesDisplayResolution() throws {
+        let data = try XCTUnwrap(ChatMarkdownView.harnessIconPNG(for: .codex))
+        let image = try XCTUnwrap(NSBitmapImageRep(data: data))
+        XCTAssertEqual(image.pixelsWide, 72)
+        XCTAssertEqual(image.pixelsHigh, 72)
+        XCTAssertEqual(image.colorAt(x: 0, y: 0)?.alphaComponent, 0)
+        let alpha = (0..<72).flatMap { y in
+            (0..<72).compactMap { x in image.colorAt(x: x, y: y)?.alphaComponent }
+        }
+        XCTAssertGreaterThan(alpha.filter { $0 > 0.9 }.count, 1000)
+    }
+
+    @MainActor
     func testLocalMarkdownMathAndStreaming() async throws {
         let source = #"""
         ## 研究记录
@@ -33,11 +46,13 @@ final class ChatMarkdownViewTests: XCTestCase {
         <script>window.untrusted = true</script>
         ![外部图片](https://invalid.test/image.png)
         [本地](file:///etc/hosts) [链接](https://invalid.test/)
+        [**打开草案**](<ideas/草案 1.md#L2>) [其他](custom://not-allowed)
+        看 https://example.org/guide，了解详情。
         $$\badcommand$$
         """#.replacingOccurrences(of: "§", with: "\u{60}")
         let page = try XCTUnwrap(ChatMarkdownView.pageURL)
         let render = RenderState()
-        var rows = [ChatSnapshot.Message(role: .user, text: "**原问题**"),
+        var rows = [ChatSnapshot.Message(role: .user, text: "**原问题** 见https://example.org/notes。"),
                     ChatSnapshot.Message(role: .assistant, text: source)]
         @MainActor func state(_ palette: WorkbenchPalette) -> ChatMarkdownView {
             ChatMarkdownView(messages: rows, client: .codex, palette: palette, page: page,
@@ -59,6 +74,7 @@ final class ChatMarkdownViewTests: XCTestCase {
             const count = selector => document.querySelectorAll(selector).length;
             window.original = document.querySelector("h2");
             return [
+                document.documentElement.style.getPropertyValue("--icon").includes("data:image/png;base64,"),
                 window.original.textContent === "研究记录",
                 count("ul li") === 2 && count("tbody tr") === 1,
                 count(".math-inline .katex") === 3,
@@ -66,13 +82,20 @@ final class ChatMarkdownViewTests: XCTestCase {
                 count("code.math-source") === 1,
                 count("pre .katex") === 0 && count("pre code") === 1,
                 count(".user strong") === 0 && count(".copy") === 2,
-                !window.untrusted && count("img") === 0 && count("a[href]") === 1,
+                !window.untrusted && count("img") === 0 && count("a[href]") === 3,
                 document.querySelector("a[href]").protocol === "https:",
+                document.querySelector(".user a").getAttribute("href") === "https://example.org/notes",
+                count("a[href='https://example.org/guide']") === 1,
+                count(".chat-link[role=link]") === 2 && !document.querySelector("[href^='file:']"),
+                document.querySelector("a[role=link] strong").parentElement.title === "ideas/草案 1.md",
+                getComputedStyle(window.original).color === "rgb(174, 70, 12)",
+                getComputedStyle(document.querySelector(".markdown strong")).color === "rgb(210, 15, 57)",
+                getComputedStyle(document.querySelector("a strong")).color === "rgb(24, 89, 216)",
                 document.querySelector("main").scrollWidth <= 520
             ];
         })()
         """#)
-        XCTAssertEqual(assertions as? [Bool], [Bool](repeating: true, count: 10))
+        XCTAssertEqual(assertions as? [Bool], [Bool](repeating: true, count: 18))
 
         let firstHeight = render.height
         rows.append(.init(role: .assistant, text: "未完成的公式 $x"))
@@ -81,6 +104,8 @@ final class ChatMarkdownViewTests: XCTestCase {
         coordinator.update(state(.dark), in: web)
         let check = #"""
         window.original === document.querySelector("h2") &&
+        getComputedStyle(window.original).color === "rgb(250, 179, 135)" &&
+        getComputedStyle(document.querySelector(".markdown strong")).color === "rgb(243, 139, 168)" &&
         document.querySelectorAll(".math-inline .katex").length === 4 &&
         document.documentElement.style.getPropertyValue("--text") === "#cdd6f4"
         """#

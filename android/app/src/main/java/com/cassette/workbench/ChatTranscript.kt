@@ -2,6 +2,7 @@ package com.cassette.workbench
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.net.Uri
 import android.util.Base64
 import android.webkit.*
 import androidx.compose.foundation.layout.*
@@ -40,7 +41,8 @@ internal fun commonMessages(previous: List<RemoteMessage>, next: List<RemoteMess
 
 /** One offline renderer per visible conversation. No JS access to the terminal or the app. */
 @SuppressLint("SetJavaScriptEnabled", "ViewConstructor")
-private class TranscriptView(context: Context, private val failed: () -> Unit, val bottom: (Boolean) -> Unit) :
+internal class TranscriptView(context: Context, private val failed: () -> Unit, val bottom: (Boolean) -> Unit,
+                              private val preview: Boolean = false, private val link: (String) -> Unit) :
     WebView(context) {
     private var ready = false
     private var previous: List<RemoteMessage> = emptyList()
@@ -60,7 +62,14 @@ private class TranscriptView(context: Context, private val failed: () -> Unit, v
         setBackgroundColor(android.graphics.Color.TRANSPARENT)
         setOnScrollChangeListener { _, _, _, _, _ -> bottom(!canScrollVertically(1)) }
         webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val target = request.url.toString()
+                if (ready && view.url == PAGE && request.isForMainFrame && request.hasGesture() && !request.isRedirect &&
+                    target.startsWith(LINK_CALLBACK)) {
+                    link(Uri.decode(target.removePrefix(LINK_CALLBACK)))
+                }
+                return true
+            }
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
                 val url = request.url.toString()
                 val mime = chatAssetType(url) ?: return WebResourceResponse("text/plain", null, null)
@@ -102,7 +111,9 @@ private class TranscriptView(context: Context, private val failed: () -> Unit, v
             rows.put(JSONObject().put("role", row.role).put("text", row.text))
         }
         val patch = JSONObject().put("keep", keep).put("messages", rows)
-            .put("colors", JSONObject(colors.colors)).put("title", clientLabel("codex"))
+            .put("colors", JSONObject(colors.colors).put("heading",
+                if (colors == WorkbenchPalette.light) "#ae460c" else colors["peach"]))
+            .put("preview", preview).put("title", clientLabel("codex"))
         if (palette == null) {
             val icon = resources.openRawResource(R.drawable.harness_codex).use { it.readBytes() }
             patch.put("icon", Base64.encodeToString(icon, Base64.NO_WRAP))
@@ -117,7 +128,7 @@ private class TranscriptView(context: Context, private val failed: () -> Unit, v
 }
 
 @Composable internal fun ChatTranscript(
-    session: TerminalSession, messages: List<RemoteMessage>, truncated: Boolean, jump: Int,
+    model: WorkbenchModel, session: TerminalSession, messages: List<RemoteMessage>, truncated: Boolean, jump: Int,
     reportBottom: (Boolean) -> Unit, modifier: Modifier = Modifier,
 ) = key(session.id, session.remoteTarget, session.remoteId) {
     val palette = LocalWorkbenchPalette.current
@@ -125,6 +136,7 @@ private class TranscriptView(context: Context, private val failed: () -> Unit, v
     var bottom by remember { mutableStateOf(true) }
     var extraJump by remember { mutableIntStateOf(0) }
     val report by rememberUpdatedState(reportBottom)
+    val openLink by rememberUpdatedState(chatLinkHandler(model, session))
     LaunchedEffect(bottom) { report(bottom) }
     Column(modifier) {
         if (truncated) Text("仅显示最近的消息", style = MaterialTheme.typography.labelSmall)
@@ -141,7 +153,7 @@ private class TranscriptView(context: Context, private val failed: () -> Unit, v
                 }
             } else {
                 AndroidView(
-                    factory = { TranscriptView(it, { fallback = true }, { bottom = it }) },
+                    factory = { TranscriptView(it, { fallback = true }, { bottom = it }) { href -> openLink(href) } },
                     modifier = Modifier.fillMaxSize(),
                     onRelease = { it.destroy() },
                     update = { it.update(messages, palette, jump + extraJump) },

@@ -3,8 +3,13 @@
 .chat-launch .launch-button { flex: 1; margin: 0; min-width: 96px; padding: 0 9px; }
 .chat-pane:not([hidden]) {
   position: absolute; inset: 0; display: flex; flex-direction: column; color: var(--ctp-text); background: var(--ctp-base);
-  font-size: 14px; line-height: 1.65; overflow: auto; user-select: text;
+  font: 400 14px/1.65 "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  overflow: auto; user-select: text;
+  --chat-title: #ae460c;
+  --chat-bold: color-mix(in srgb, var(--ctp-red) 91%, black);
+  --chat-marker: color-mix(in srgb, var(--ctp-teal) 76%, black);
 }
+:root[data-theme="dark"] .chat-pane { --chat-title: var(--ctp-peach); --chat-bold: var(--ctp-red); --chat-marker: var(--ctp-teal); }
 .chat-pane img { flex-shrink: 0; }
 :root[data-theme="dark"] .chat-pane img:not(.chat-files img) { filter: invert(90%); }
 .chat-pane button { cursor: pointer; }
@@ -64,9 +69,12 @@
 .chat-approval pre { font: 12px/1.6 var(--mono); }
 .chat-approval > div { justify-content: flex-end; }
 .chat-markdown { min-width: 0; white-space: normal; line-height: 1.7; }
-.chat-markdown [data-url] { cursor: pointer; color: var(--ctp-accent); text-decoration: underline; text-underline-offset: 3px; }
-.chat-markdown :is(strong, h1, h2, h3, h4, h5, h6, th) { font-weight: 600; }
-.chat-markdown :is(h1, h2, h3, h4, h5, h6) { font-size: 1em; line-height: 1.45; margin: 1.2em 0 .45em; }
+.chat-markdown strong { font-weight: 650; color: var(--chat-bold); }
+.chat-markdown :is(h1, h2, h3, h4, h5, h6) { color: var(--chat-title); font-weight: 650; font-size: 1em; line-height: 1.45; margin: 1.2em 0 .45em; }
+.chat-markdown :is(h1, h2, h3, h4, h5, h6) strong { color: inherit; }
+:is(.chat-markdown, .chat-user) a[role="link"], .chat-markdown a[role="link"] strong { cursor: pointer; color: var(--ctp-accent); text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
+:is(.chat-markdown, .chat-user) a[role="link"]:is(:hover,:focus-visible) { background: color-mix(in srgb, var(--ctp-blue) 12%, transparent); border-radius: 3px; }
+.chat-markdown th { font-weight: 600; }
 .chat-markdown h1 { font-size: 1.36em; }
 .chat-markdown h2 { font-size: 1.2em; }
 .chat-markdown h3 { font-size: 1.09em; }
@@ -75,9 +83,17 @@
 .chat-markdown > :last-child, .chat-markdown blockquote > :last-child { margin-bottom: 0; }
 .chat-markdown li + li { margin-top: .25em; }
 .chat-markdown :is(ol, ul) { padding-left: 1.55em; }
-.chat-markdown li::marker { color: var(--ctp-muted); }
+.chat-markdown li::marker { color: var(--chat-marker); font-weight: 600; }
 .chat-markdown hr { margin: 1.4em 0; border: 0; border-top: 1px solid var(--line); }
-.chat-markdown blockquote { color: var(--ctp-muted); border-left: 3px solid var(--ctp-surface1); padding-left: 14px; }
+.chat-markdown blockquote { color: var(--ctp-muted); border-left: 3px solid var(--chat-marker); padding-left: 14px; }
+.chat-document { width: min(820px, 86vw); border: 1px solid var(--line); padding: 0; border-radius: 12px; background: var(--ctp-base); color: var(--ctp-text); box-shadow: 0 14px 45px #0003; white-space: normal; }
+.chat-document::backdrop { background: #11111b73; }
+.chat-document header { display: flex; padding: 12px 16px; align-items: center; gap: 12px; border-bottom: 1px solid var(--line); background: var(--ctp-mantle); }
+.chat-document header strong { margin-right: auto; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.chat-document header span { color: var(--ctp-muted); flex-shrink: 0; }
+.chat-document button { color: var(--ctp-accent); background: transparent; border: 0; padding: 4px; flex-shrink: 0; }
+.chat-document pre { margin: 0; padding: 18px; font: inherit; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 70vh; overflow: auto; }
+.chat-document mark { background: color-mix(in srgb, var(--ctp-yellow) 30%, transparent); color: inherit; }
 .chat-table, .chat-markdown .math-display { overflow-x: auto; max-width: 100%; }
 .chat-table table { border-collapse: collapse; min-width: 100%; }
 .chat-table th { background: var(--ctp-mantle); }

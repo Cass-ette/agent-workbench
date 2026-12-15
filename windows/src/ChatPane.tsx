@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ArrowDown, ArrowUp, Check, ChevronRight, Copy, FileDiff, ListChecks, ShieldCheck, Square, TerminalSquare } from "lucide-react";
 import icon from "./assets/harness_codex.png";
 import { useChatAttachments } from "./ChatAttachments";
-import { ChatMarkdown } from "./ChatMarkdown";
+import { ChatMarkdown, UserMessage } from "./ChatMarkdown";
 import "./ChatPane.css";
 
 type Action =
@@ -55,10 +55,10 @@ function Code({ language, text }: { language: string; text: string }) {
   </div>;
 }
 
-export const Reply = memo(function Reply({ text }: { text: string }) {
+export const Reply = memo(function Reply({ text, sessionId }: { text: string; sessionId?: string }) {
   return <article className="chat-reply">
     <header><img alt="" width="18" src={icon} />Codex<CopyButton text={text} /></header>
-    <ChatMarkdown text={text} />
+    <ChatMarkdown text={text} sessionId={sessionId} />
   </article>;
 });
 
@@ -184,8 +184,8 @@ export function ChatPane({ sessionId, active, running, project, model, onResume,
     }}>
       {state?.messages.length ? <div className="chat-log">
         {state.messages.map((row, i) => row.role === "user"
-          ? <article key={i} className="chat-user" dir="auto">{row.text}</article>
-          : <Reply key={i} text={row.text} />)}
+          ? <UserMessage key={i} text={row.text} />
+          : <Reply key={i} text={row.text} sessionId={sessionId} />)}
         <Details key={state.last_input_id} activities={state.activities} diff={state.diff} />
       </div> : <div className="chat-welcome"><img width="26" src={icon} alt="" />在 {project} 中开始对话</div>}
     </div>

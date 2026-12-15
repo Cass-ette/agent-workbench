@@ -4,6 +4,38 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RemoteConversationTest {
+    @Test fun chatLinksRouteOnlyWebUrlsToTheViewingDevice() {
+        for (href in listOf("https://example.org/docs?a=1+2#b", "HTTP://localhost:8123/", "https://docs.example.org/文档")) {
+            assertEquals(ChatLink.Web(href), chatLink(href))
+        }
+        for (href in listOf("intent://open", "javascript:alert(1)", "data:text/html,Hello", "content://x/doc",
+            "file://host/file.md", "//example.test/path.md", "https://u:p@host/", "https://", "http://foo\\@bar",
+            "http%3A%2F%2Fexample.test", "doc%00.md", "%2F%2Fhost/path.md", "doc%ZZ.md", "x%0ay.md", "#heading")) {
+            assertNull(href, chatLink(href))
+        }
+    }
+
+    @Test fun fileDestinationsAreDecodedOnceAndKeepLiteralPluses() {
+        assertEquals(ChatLink.Document("文档/草稿 A+B#1.md", true), chatLink("文档/%E8%8D%89%E7%A8%BF%20A+B%231.md#part"))
+        assertEquals(ChatLink.Document("notes/%20.md", true), chatLink("notes/%2520.md?query#part"))
+        assertEquals(ChatLink.Document("C:\\docs\\readme.md", true), chatLink("C:%5Cdocs%5Creadme.md"))
+        assertEquals(ChatLink.Document("/C:/docs/readme.md", true), chatLink("/C:/docs/readme.md"))
+        assertEquals(ChatLink.Document("/tmp/a/b.md", true), chatLink("b.md", "/tmp/a/file.md"))
+        assertEquals(ChatLink.Document("a.pdf", false), chatLink("a.pdf"))
+        assertEquals(ChatLink.Document("../doc.md", false), chatLink("%2E%2E/doc.md"))
+        assertEquals(ChatLink.Document("/p/n.MDX", true), chatLink("/p/n.MDX"))
+    }
+
+    @Test fun previewsAreWholeTextFilesAndNamesMustMatchTheRequest() {
+        val text = "a".repeat(256 * 1024)
+        assertEquals(text, checkedChatFile("docs/notes.md", "notes.md", text).text)
+        for (bad in listOf(text + "x", "中".repeat(90000), "bad\u0000value", "\u001b[0m")) {
+            assertThrows(IllegalArgumentException::class.java) { checkedChatFile("notes.md", "notes.md", bad) }
+        }
+        assertThrows(IllegalArgumentException::class.java) { checkedChatFile("notes.md", "wrong.md", "x") }
+        assertThrows(IllegalArgumentException::class.java) { checkedChatFile("notes.html", "notes.html", "x") }
+    }
+
     @Test fun localTranscriptBelongsToOneRunningTerminalAndBridge() {
         val active = TerminalSession("one", "Codex", "/p", "codex", localConversation = true,
             bridgePort = 123, conversationOpen = true)

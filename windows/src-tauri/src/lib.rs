@@ -12,6 +12,7 @@ mod remote;
 mod discovery;
 mod attachments;
 mod chat_attachments;
+mod conversation_file;
 mod pricing;
 mod reasoning;
 #[cfg(windows)]
@@ -1436,6 +1437,7 @@ pub fn run() {
             write_terminal,
             attachments::stage_clipboard_image,
             chat_attachments::chat_attachment_preview,
+            conversation_file::chat_file,
             resize_terminal,
             stop_terminal,
             tools::tools_get,

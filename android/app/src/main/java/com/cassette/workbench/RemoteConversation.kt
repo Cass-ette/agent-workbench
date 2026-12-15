@@ -157,7 +157,7 @@ internal data class RemoteConversation(
         HorizontalDivider()
         if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(10.dp))
         else if (messages.isEmpty()) Text("这条会话还没有消息。", modifier = Modifier.padding(10.dp))
-        ChatTranscript(session, messages, current?.truncated == true, jump, { atBottom = it },
+        ChatTranscript(model, session, messages, current?.truncated == true, jump, { atBottom = it },
             Modifier.fillMaxWidth().weight(1f).padding(horizontal = 12.dp))
         if (session.conversationNotice.isNotBlank()) {
             Row(Modifier.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {

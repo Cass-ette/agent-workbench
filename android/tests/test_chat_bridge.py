@@ -135,6 +135,12 @@ class ChatTests(unittest.TestCase):
             self.fail("state not observed: " + str(state))
         wait_for(lambda value: value["phase"] == "idle")
         self.assertFalse(host.launch_file.exists())
+        preview = Path(host.original["workspace"]) / "示例.md"
+        preview.write_text("## 预览")
+        self.assertEqual(request(path + "/conversation-file", dict(path=preview.name)),
+                         dict(name=preview.name, text="## 预览"))
+        with self.assertRaises(HTTPError):
+            request(path + "/conversation-file", dict(path="../other.md"))
         for suffix, body in (("/input", {"data": "YQ=="}), ("/resize", {"cols": 10}), ("/chat", {"action": "rpc"}),
                              ("/chat", {"action": "send", "input_id": str(uuid.uuid4()), "text": "界" * 5500})):
             with self.assertRaises(HTTPError):

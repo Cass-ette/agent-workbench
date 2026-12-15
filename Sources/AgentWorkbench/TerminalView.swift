@@ -418,7 +418,7 @@ struct TerminalPanel: View {
                             .frame(height: interacting ? height : geometry.size.height)
                     }
                     if let session = model.selectedTerminal, let chat = session.chat {
-                        ChatPane(chat: chat, client: session.client, model: session.model, project: session.workspaceName)
+                        ChatPane(chat: chat, client: session.client, model: session.model, workspace: session.workspace)
                             .id(session.id)
                     } else if let session = model.selectedTerminal, model.conversationTabs.contains(session.id) {
                         TerminalConversationPane(model: model, session: session, conversation: session.conversation)

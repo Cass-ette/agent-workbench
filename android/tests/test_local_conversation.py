@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -67,6 +68,31 @@ class TerminalConversationTests(unittest.TestCase):
         self.session.conversation["workspace"] = self.workspace
         self.fd(12, 8, self.other)
         self.assertFalse(reader.snapshot(self.session)["available"])
+
+    def test_preview_reads_one_complete_project_document_without_following_links(self):
+        folder = self.workspace / "docs"
+        folder.mkdir()
+        path = folder / "草稿 + #1.md"
+        text = "文" * (reader.DOCUMENT_LIMIT // 3) + "!"
+        path.write_text(text)
+        for target in (str(path), "docs/" + path.name, "./docs/" + path.name):
+            self.assertEqual(reader.preview_document(self.workspace, target), dict(name=path.name, text=text))
+        (self.root / "outside.md").write_text("outside")
+        (folder / "child.md").symlink_to(path)
+        (self.workspace / "alias").symlink_to(folder)
+        (folder / "over.txt").write_text(text + "!")
+        (folder / "invalid.txt").write_bytes(b"\xff")
+        (folder / "binary.txt").write_bytes(b"ok\x00bad")
+        for name in ("secret.md", "credentials.txt", "doc.exe", ".hidden.txt"):
+            (folder / name).write_text("x")
+        for target in ("docs/child.md", "alias/" + path.name, "../outside.md", str(self.root / "outside.md"),
+                       "docs/over.txt", "docs/invalid.txt", "docs/binary.txt", "docs/secret.md", "docs/credentials.txt",
+                       "docs/doc.exe", "docs/.hidden.txt", "//server/name.txt", "docs/bad\x00.md"):
+            with self.subTest(target=target), self.assertRaises((OSError, ValueError)):
+                reader.preview_document(self.workspace, target)
+        os.link(path, folder / "second.md")
+        with self.assertRaises(ValueError):
+            reader.preview_document(self.workspace, "docs/second.md")
 
     def test_no_fallback_to_most_recent_file_on_exit_or_loss_of_ownership(self):
         with patch.object(reader, "_writer", side_effect=[reader._writer(11, self.home), None]):

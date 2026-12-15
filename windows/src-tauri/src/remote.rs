@@ -473,7 +473,7 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
         let config = state.config.lock().map_err(|_| "配置不可用")?.clone();
         let sessions = session_rows(&state)?;
         return Ok(
-            json!({"schema":1,"platform":"windows","clients":["claude","codex","agy"],"capabilities":["sessions","observe","conversation","conversation-send","chat-v1","chat-attachments-v1","launch","system-cli","official-codex","history","history-archive","history-projects","history-project-archive","reasoning-effort","models","attachments"],
+            json!({"schema":1,"platform":"windows","clients":["claude","codex","agy"],"capabilities":["sessions","observe","conversation","conversation-send","conversation-file-v1","chat-v1","chat-attachments-v1","launch","system-cli","official-codex","history","history-archive","history-projects","history-project-archive","reasoning-effort","models","attachments"],
             "profiles":config.profiles,"workspace":config.workspace,"workspaces":[],"profile_id":config.selected_profile_id,
             "client":config.client,"model":config.model,"permissions":config.remote_permissions,"sessions":sessions}),
         );
@@ -647,6 +647,9 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
         return Ok(serde_json::to_value(info).map_err(|e| e.to_string())?);
     }
     let id = text("session_id");
+    if op == "conversation-file" {
+        return crate::conversation_file::preview(&state, id, text("path"));
+    }
     if op == "chat" {
         let mut body = request.clone();
         if text("action") == "send" {

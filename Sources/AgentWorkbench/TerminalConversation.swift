@@ -208,7 +208,7 @@ struct TerminalConversationPane: View {
                 if transcript.snapshot.messages.isEmpty {
                     ContentUnavailableView("等待 Codex 消息", systemImage: "text.bubble")
                 } else {
-                    ChatTimeline(state: transcript.snapshot.chatDisplay, client: .codex)
+                    ChatTimeline(state: transcript.snapshot.chatDisplay, client: .codex, workspace: session.workspace)
                         .id(transcript.id)
                 }
                 if !session.isRunning {

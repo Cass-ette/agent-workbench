@@ -902,7 +902,7 @@ final class ManagerModel: ObservableObject {
         if op == "ping" { return ["schema": 1] }
         guard let backend else { throw RemoteWorkbenchError.invalid("电脑工作台正在读取配置") }
         if op == "state" {
-            return ["schema": 1, "platform": "macos", "clients": ClientKind.allCases.map(\.rawValue), "capabilities": ["sessions", "observe", "conversation", "conversation-send", "chat-v1", "chat-attachments-v1", "launch", "system-cli", "official-codex", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
+            return ["schema": 1, "platform": "macos", "clients": ClientKind.allCases.map(\.rawValue), "capabilities": ["sessions", "observe", "conversation", "conversation-send", "conversation-file-v1", "chat-v1", "chat-attachments-v1", "launch", "system-cli", "official-codex", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
                     "profiles": profiles.map { ["id": $0.id, "name": $0.name, "gateway": $0.gateway ?? defaultGateway, "model_catalog_url": $0.model_catalog_url ?? ""] },
                     "workspace": workspace, "workspaces": workspaces, "client": activeClient.rawValue,
                     "profile_id": selectedProfileID, "model": selectedModel,
@@ -1022,6 +1022,19 @@ final class ManagerModel: ObservableObject {
         }
         guard let id = UUID(uuidString: text("session_id")), let session = terminalSessions.first(where: { $0.id == id }) else { throw RemoteWorkbenchError.invalid("电脑会话已结束或不存在，请刷新") }
         let clientID = text("client_id")
+        if op == "conversation-file" {
+            guard session.isRunning, session.client == .codex,
+                  session.chat != nil || activity(session).transcript != nil else {
+                throw RemoteWorkbenchError.invalid("当前对话不可用，请刷新后重试。")
+            }
+            let workspace = session.workspace, path = text("path")
+            let document = try await Task.detached(priority: .userInitiated) {
+                try ConversationFile.remotePreview(workspace: workspace, path: path)
+            }.value
+            guard remoteEnabled, session.isRunning, terminalSessions.contains(where: { $0 === session })
+            else { throw RemoteWorkbenchError.invalid("电脑会话已断开。") }
+            return document
+        }
         if op == "attachment" || op == "attachment-cancel" {
             if op == "attachment-cancel" {
                 remoteAttachments.cancel(id: text("upload_id"), session: id.uuidString, owner: clientID)

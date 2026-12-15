@@ -193,7 +193,7 @@ private fun ChatTab.title(session: TerminalSession): String =
             }
         }
         val messages = state?.messages.orEmpty()
-        ChatTranscript(session, messages, messages.size == 64, jump, { atEnd = it },
+        ChatTranscript(model, session, messages, messages.size == 64, jump, { atEnd = it },
             Modifier.weight(1f).fillMaxWidth())
         if (state != null && (state.diff.isNotBlank() || state.activities.isNotEmpty())) {
             key(state.lastInputId) {

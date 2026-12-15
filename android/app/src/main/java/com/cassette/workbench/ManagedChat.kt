@@ -18,7 +18,7 @@ internal fun localChatOwner(
         } == true
 }
 
-internal fun validChatText(text: String) = text.isNotBlank() && text.length <= 16384 &&
+internal fun validChatText(text: String, attached: Boolean = false) = (attached || text.isNotBlank()) && text.length <= 16384 &&
     '\u0000' !in text && text.toByteArray(Charsets.UTF_8).size <= 16384
 
 internal data class ChatApproval(val id: String, val command: String, val reason: String)
@@ -28,6 +28,11 @@ internal data class ChatSnapshot(
     val messages: List<RemoteMessage> = emptyList(), val approval: ChatApproval? = null,
     val activities: List<String> = emptyList(), val diff: String = "", val error: String = "",
     val model: String = "",
+    val supportsFiles: Boolean = false,
+    val terminalProfile: String = "",
+    val revision: String = "",
+    val terminal: Boolean = false,
+    val rejectedInputId: String = "",
 ) {
     val ready get() = !closed && canWrite && threadId.isNotBlank() && turnId.isEmpty() &&
         approval == null && phase in listOf("idle", "interrupted", "failed")
@@ -36,6 +41,11 @@ internal data class ChatSnapshot(
     companion object {
         fun parse(data: JSONObject, id: String, remote: Boolean): ChatSnapshot {
             require(id.isNotBlank() && data.getString("session_id") == id) { "返回的对话与当前标签不符" }
+            if (!remote && data.opt("terminal") == true) {
+                val thread = data.getString("thread_id")
+                require(thread.isNotBlank())
+                return ChatSnapshot(id, thread, "terminal", false, terminal = true)
+            }
             val rows = data.getJSONArray("messages")
             val messages = (0 until rows.length()).mapNotNull { i ->
                 val item = rows.getJSONObject(i)
@@ -49,7 +59,9 @@ internal data class ChatSnapshot(
                 !remote || data.opt("can_write") == true, data.getString("turn_id"),
                 data.getString("last_input_id"), data.getBoolean("closed"), messages, approval,
                 data.optJSONArray("activities").strings(), data.optString("diff"), data.optString("error"),
-                data.optString("model"))
+                data.optString("model"), !remote && data.opt("chat_attachments") == true,
+                if (remote) "" else data.optString("terminal_profile"), data.optString("revision"),
+                rejectedInputId = data.optString("rejected_input_id"))
         }
     }
 }
@@ -58,9 +70,11 @@ internal sealed class ChatAction(val name: String) {
     data object State : ChatAction("state")
     data object Claim : ChatAction("claim")
     data object Release : ChatAction("release")
-    data class Send(val text: String, val id: String = UUID.randomUUID().toString()) : ChatAction("send")
+    data class Send(val text: String, val id: String = UUID.randomUUID().toString(),
+        val files: List<ChatAttachment> = emptyList()) : ChatAction("send")
     data class Stop(val turn: String) : ChatAction("stop")
     data class Decision(val request: String, val allow: Boolean) : ChatAction("decision")
+    data class Terminal(val thread: String, val revision: String, val profile: String) : ChatAction("terminal")
 
     fun body(remoteId: String) = JSONObject().put("action", name).apply {
         if (remoteId.isNotEmpty()) put("op", "chat").put("session_id", remoteId)
@@ -68,6 +82,7 @@ internal sealed class ChatAction(val name: String) {
             is Send -> put("input_id", id).put("text", text)
             is Stop -> put("turn_id", turn)
             is Decision -> put("request_id", request).put("allow", allow)
+            is Terminal -> put("thread_id", thread).put("revision", revision)
             else -> Unit
         }
     }
@@ -85,15 +100,23 @@ internal data class ChatTab(
 ) {
     val busy get() = running != null && running != ChatAction.State
     val writable get() = synced && !busy && snapshot?.canWrite == true && !snapshot.closed
-    val canSend get() = writable && snapshot?.ready == true && pending == null && validChatText(draft)
+    val switching get() = running is ChatAction.Terminal
+    fun terminalAction() = snapshot?.takeIf {
+        writable && it.ready && pending == null && draft.isEmpty() && it.lastInputId.isNotBlank() &&
+            it.terminalProfile.isNotBlank() && it.revision.isNotBlank()
+    }?.let { ChatAction.Terminal(it.threadId, it.revision, it.terminalProfile) }
+    val canSend get() = canSendWith(emptyList())
+    fun canSendWith(files: List<ChatAttachment>) = writable && snapshot?.ready == true &&
+        pending == null && files.size <= MAX_CHAT_FILES && validChatText(draft, files.isNotEmpty())
 
     fun accepts(action: ChatAction, remote: Boolean): Boolean = when (action) {
         ChatAction.State -> running == null && snapshot?.closed != true
         ChatAction.Claim -> remote && !busy && snapshot?.closed != true
         ChatAction.Release -> remote && writable
-        is ChatAction.Send -> canSend && draft == action.text
+        is ChatAction.Send -> canSendWith(action.files) && draft == action.text
         is ChatAction.Stop -> writable && snapshot?.active == true && snapshot.turnId == action.turn
         is ChatAction.Decision -> writable && snapshot?.phase == "approval" && snapshot.approval?.id == action.request
+        is ChatAction.Terminal -> !remote && terminalAction() == action
     }
 
     fun begin(action: ChatAction) = copy(sequence = sequence + 1, running = action,
@@ -104,7 +127,7 @@ internal data class ChatTab(
         require(snapshot == null || snapshot.threadId.isBlank() || snapshot.threadId == next.threadId)
         val acknowledged = pending != null && next.lastInputId == pending.id
         return copy(snapshot = next, running = null, synced = true, error = "",
-            pending = if (acknowledged) null else pending,
+            pending = if (acknowledged || pending?.id == next.rejectedInputId) null else pending,
             draft = if (acknowledged && draft == pending?.text) "" else draft)
     }
 

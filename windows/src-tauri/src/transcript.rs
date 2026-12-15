@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use uuid::Uuid;
 
-const TAIL_BYTES: u64 = 8 * 1024 * 1024;
+// An image-bearing user item may contain a 20 MiB image as base64 plus
+// its client receipt. Only the public text and receipt are kept in memory.
+const TAIL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_LINE: usize = 2 * 1024 * 1024;
 const MAX_TEXT: usize = 16_384;
 const MAX_MESSAGES: usize = 200;
@@ -107,6 +109,14 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
+    pub(crate) fn finished_turn(&self) -> Option<&str> {
+        matches!(
+            self.snapshot.phase.as_str(),
+            "completed" | "interrupted" | "failed"
+        )
+        .then_some(self.turn.as_deref())
+        .flatten()
+    }
     pub(crate) fn read(&mut self, path: &Path, session_id: &str) -> Result<Snapshot, String> {
         if self.advance(path, session_id).is_err() {
             *self = Self::default();
@@ -159,7 +169,12 @@ impl Reader {
             if line.last() != Some(&b'\n') {
                 break;
             }
-            if (cursor > 0 || start == self.offset) && line.len() <= MAX_LINE + 1 {
+            if (cursor > 0 || start == self.offset)
+                && (line.len() <= MAX_LINE + 1
+                    || [&line[..256], &line[line.len() - 256..]]
+                        .iter()
+                        .any(|edge| edge.windows(9).any(|s| s == b"event_msg")))
+            {
                 if let Ok(row) = serde_json::from_slice::<Value>(line) {
                     self.consume(&row, start + cursor as u64)?;
                 }
@@ -208,6 +223,14 @@ impl Reader {
         let kind = payload["type"].as_str().unwrap_or_default();
         if event {
             let turn = payload["turn_id"].as_str();
+            if self.turn.is_none()
+                && matches!(
+                    kind,
+                    "task_complete" | "turn_complete" | "turn_aborted" | "turn_failed"
+                )
+            {
+                self.turn = turn.map(String::from);
+            }
             match kind {
                 "task_started" | "turn_started" => {
                     self.turn = turn.map(String::from);
@@ -484,12 +507,34 @@ mod tests {
             "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"A\"}}\n",
         );
         let after = log.read(&mut reader);
+        assert_eq!(reader.finished_turn(), Some("A"));
         assert_eq!(texts(&after), ["你好", "处理中", "答复"]);
         assert_eq!(&after.messages[..2], before.messages.as_slice());
         assert_eq!(after.phase, "completed");
         assert_eq!(after.messages[2].timestamp, Some(1767225600.123));
         assert_eq!(after.last_activity, after.messages[2].timestamp);
         assert_eq!(after, log.read(&mut reader));
+    }
+
+    #[test]
+    fn handoff_checks_latest_finished_turn_even_when_start_is_out_of_view() {
+        let log = Log::new();
+        let mut reader = Reader::default();
+        log.append(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"a\"}}\n",
+        );
+        log.read(&mut reader);
+        assert_eq!(reader.finished_turn(), Some("a"));
+        log.append(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"b\"}}\n",
+        );
+        log.read(&mut reader);
+        assert_eq!(reader.finished_turn(), None);
+        log.append(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\",\"turn_id\":\"b\"}}\n",
+        );
+        log.read(&mut reader);
+        assert_eq!(reader.finished_turn(), Some("b"));
     }
 
     #[test]
@@ -515,6 +560,19 @@ mod tests {
         let restored = log.read(&mut reader);
         assert_eq!(restored.messages, first.messages);
         assert_eq!(restored.phase, "unknown");
+    }
+
+    #[test]
+    fn large_image_event_keeps_only_public_text_and_receipt() {
+        let log = Log::new();
+        let token = Uuid::new_v4().to_string();
+        let event = serde_json::json!({"type":"event_msg","payload":{"type":"item_completed",
+            "item":{"type":"UserMessage","client_id":token,"content":[
+            {"type":"image","url":"a".repeat(MAX_LINE+10)},{"type":"text","text":"📷 测试.png"}]}}});
+        log.append(format!("{event}\n"));
+        let snapshot = log.read(&mut Reader::default());
+        assert_eq!(texts(&snapshot), ["📷 测试.png"]);
+        assert_eq!(snapshot.received_inputs, [token]);
     }
 
     #[test]

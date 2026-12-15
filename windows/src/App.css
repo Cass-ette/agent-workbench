@@ -158,6 +158,9 @@ button { color: inherit; }
 .fullscreen-button { width: 26px; height: 26px; color: var(--ctp-muted); }
 .new-terminal-button { height: 27px; display: flex; align-items: center; gap: 5px; padding: 0 8px; color: var(--ctp-muted); border: 1px solid var(--line); border-radius: 4px; background: var(--ctp-mantle); font-size: 11px; cursor: pointer; }
 .new-terminal-button:hover:not(:disabled) { background: var(--ctp-surface0); }
+@media (max-width: 1130px) {
+  .copy-resume span { display: none; }
+}
 .terminal-tabs { min-height: 38px; flex: 0 0 auto; display: flex; gap: 3px; padding: 4px 7px 0; overflow-x: auto; border-bottom: 1px solid var(--line); background: var(--ctp-mantle); }
 .terminal-tab { min-width: 125px; max-width: 220px; height: 36px; display: flex; align-items: center; border-bottom: 2px solid transparent; }
 .terminal-tab.active { border-bottom-color: var(--ctp-accent); background: var(--ctp-surface0); }

@@ -65,6 +65,52 @@ class ChatTests(unittest.TestCase):
         self.assertTrue(self.state["closed"])
         self.assertEqual(self.state["phase"], "failed")
 
+    def test_images_are_visual_inputs_and_documents_stay_references(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "截图 1.png"
+            document = Path(tmp) / '报告 "2".md'
+            image.write_bytes(b"\x89PNG\r\n\x1a\nimage")
+            document.write_text("DO_NOT_INLINE")
+            attachments = [dict(kind="file", path=str(document)), dict(kind="image", path=str(image))]
+            key = str(uuid.uuid4())
+            self.chat.action(dict(action="send", input_id=key, text="", attachments=attachments))
+            inputs = self.packets[-1]["params"]["input"]
+            self.assertEqual(inputs[0], dict(type="localImage", path=str(image)))
+            self.assertTrue(inputs[1]["text"].startswith("📷 截图 1.png"))
+            self.assertEqual(json.loads(inputs[1]["text"].split("文件路径 ")[-1]), [str(document)])
+            self.assertNotIn("DO_NOT_INLINE", repr(inputs))
+            self.assertNotIn(tmp, repr(self.state))
+            self.assertEqual(self.state["messages"][-1]["text"], '📎 报告 "2".md\n📷 截图 1.png')
+            image.unlink()
+            count = len(self.packets)
+            self.chat.action(dict(action="send", input_id=key, text="", attachments=attachments))
+            self.assertEqual(len(self.packets), count)
+
+    def test_attachment_validation_is_atomic_and_does_not_consume_an_input_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "private.png"
+            path.write_bytes(b"not an image")
+            link = Path(tmp) / "alias"
+            link.symlink_to(path)
+            image = dict(kind="image", path=str(path))
+            file = dict(kind="file", path=str(path))
+            key = str(uuid.uuid4())
+            count = len(self.packets)
+            for files, text in (([file, image], ""), ([file, file], ""), ([image], ""), ([file] * 9, ""),
+                                ([file], "a" * 16384), ([dict(file, path=str(link))], ""),
+                                ([dict(file, path="relative")], ""), ([dict(file, path=tmp)], "")):
+                with self.assertRaises(runtime.AttachmentError) as failure:
+                    self.chat.action(dict(action="send", input_id=key, text=text, attachments=files))
+                self.assertNotIn(str(path), str(failure.exception))
+            self.assertEqual(len(self.packets), count)
+            self.assertEqual(self.state["last_input_id"], "")
+            self.assertEqual(self.state["rejected_input_id"], key)
+            path.write_bytes(b"\x89PNG\r\n\x1a\nimage")
+            self.chat.action(dict(action="send", input_id=key, text="", attachments=[image]))
+            self.assertEqual(self.packets[-1]["params"]["input"][1]["text"], "📷 private.png")
+            self.assertEqual(self.state["last_input_id"], key)
+            self.assertNotIn("rejected_input_id", self.state)
+
     def test_early_deltas_and_final_are_exactly_one_message(self):
         self.send(ack=False)
         self.event("item/agentMessage/delta", itemId="m", delta="他", threadId="wrong")

@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import io
 import json
@@ -38,6 +39,46 @@ class TerminalHistoryTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"type": "session_meta", "payload": {"id": identifier, "cwd": str(self.root)}}) + "\n")
         return path
+
+    def test_external_join_uses_only_verified_owner_and_matches_history(self):
+        path = self.rollout(self.homes / "p1/0123456789abcdef")
+        thread = path.stem[-36:]
+        ref = BACKEND.history_module()._session_ref("codex", path)
+        target = dict(path=str(path), id=thread, endpoint=("/fixture.sock", 111))
+        with patch.object(BACKEND, "load_profiles", return_value=[]), \
+                patch.object(BACKEND, "codex_transcript_targets", return_value={"external": target}), \
+                patch.object(BACKEND.codex_live, "verify_join") as check, \
+                patch.object(BACKEND.os, "chdir"), patch.object(BACKEND.os, "execve") as execute, \
+                patch.object(BACKEND, "launch_history") as restore:
+            with self.assertRaises(ValueError):
+                BACKEND.open_external_codex("0" * 32, thread, 101)
+            execute.assert_not_called()
+            BACKEND.open_external_codex(ref, thread, 101)
+            check.assert_called_once_with(target)
+            args = execute.call_args.args[1]
+            self.assertEqual(args[1:5], ["--remote", "unix:///fixture.sock", "resume", thread])
+            self.assertNotIn("WORKBENCH_GATEWAY_KEY", execute.call_args.args[2])
+            with patch.object(BACKEND, "_require_unused_rollout", side_effect=RuntimeError("occupied")):
+                with self.assertRaisesRegex(RuntimeError, "occupied"):
+                    BACKEND.open_external_codex(ref, thread)
+            restore.assert_not_called()
+            with patch.object(BACKEND, "_require_unused_rollout"):
+                BACKEND.open_external_codex(ref, thread)
+            restore.assert_called_once_with(ref, thread, "codex", None, None, str(self.root), original=True)
+
+    def test_handoff_matches_last_saved_turn_only(self):
+        path = self.rollout(self.homes / "p1")
+        def append(kind, turn):
+            with path.open("a") as output:
+                output.write(json.dumps(dict(type="event_msg", payload=dict(type=kind, turn_id=turn))) + "\n")
+        append("task_complete", "first")
+        row = {"_path": str(path)}
+        BACKEND._check_handoff(row, "first")
+        append("task_started", "second")
+        with self.assertRaises(RuntimeError):
+            BACKEND._check_handoff(row, "first")
+        append("turn_aborted", "second")
+        BACKEND._check_handoff(row, "second")
 
     def test_batched_same_workspace_targets_follow_writer_and_do_not_cross(self):
         first = self.rollout(self.homes / "p1/0123456789abcdef")
@@ -305,6 +346,52 @@ class CodexQueueTests(unittest.TestCase):
         self.assertEqual(receipt["input_id"], self.token)
         self.assertEqual([p["method"] for p in self.calls[3:]], ["thread/queue/list", "thread/queue/start"])
         self.assertEqual(self.calls[-1]["params"]["queuedSubmissionId"], "queued")
+
+    def test_interrupted_image_uses_normalized_ack_and_resumes_without_rereading_the_file(self):
+        image = self.root / "原图.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\noriginal")
+        self.request.update(attachments=[dict(kind="image", path=str(image))])
+        # The CLI can resize large images and echo only their normalized data URL.
+        resized = dict(type="image", url="data:image/png;base64," + base64.b64encode(b"resized").decode())
+        prompt = dict(type="text", text=self.request["text"] + "\n📷 原图.png", text_elements=[])
+        queued = dict(self.ack, input=[resized, prompt])
+        ack = self.interrupted(dict(id=4, result=dict(data=[])),
+                               dict(id=2, result=dict(queuedSubmission=queued)),
+                               dict(id=5, result=dict(data=[queued])),
+                               dict(id=6, result=dict(turn=dict(id="t2"))))
+        self.assertEqual(self.calls[-1]["method"], "thread/queue/start")
+        self.assertEqual(self.calls[4]["params"]["input"], [dict(type="localImage", path=str(image)), prompt])
+        self.assertNotIn("queue_notice", ack)
+        self.assertNotIn("data:image/", repr(ack))
+        self.assertEqual(len(ack["queue_fingerprint"]), 64)
+        image.unlink()
+        self.request.update(queue_fingerprint=ack["queue_fingerprint"])
+        self.interrupted(dict(id=4, result=dict(data=[queued])),
+                         dict(id=6, result=dict(turn=dict(id="t3"))), resume=True)
+        self.assertEqual([p["method"] for p in self.calls[3:]], ["thread/queue/list", "thread/queue/start"])
+        for changed in (dict(queued, id="other"), dict(queued, clientUserMessageId=self.thread),
+                        dict(queued, input=[resized, dict(prompt, text="changed")]),
+                        dict(queued, input=[dict(resized, url="data:image/png;base64,YQ=="), prompt]),
+                        dict(queued, input=[dict(resized, url="data:image/png;base64,!"), prompt]),
+                        dict(queued, input=[dict(type="localImage", path=str(image)), prompt])):
+            with self.assertRaisesRegex(RuntimeError, "队首"):
+                self.interrupted(dict(id=4, result=dict(data=[changed])), resume=True)
+            self.assertEqual([p["method"] for p in self.calls[3:]], ["thread/queue/list"])
+
+    def test_unrelated_image_preserves_draft_and_ambiguous_receipt_does_not_start_queue(self):
+        image = self.root / "test.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\noriginal")
+        self.request.update(attachments=[dict(kind="image", path=str(image))])
+        earlier = dict(self.ack, input=[dict(type="image", url="data:image/png;base64,YQ=="),
+                                        dict(type="text", text="previous")])
+        with self.assertRaisesRegex(RuntimeError, "已保留"):
+            self.interrupted(dict(id=4, result=dict(data=[earlier])))
+        self.assertEqual([p["method"] for p in self.calls[3:]], ["thread/queue/list"])
+        receipt = self.interrupted(dict(id=4, result=dict(data=[])),
+                                   dict(id=2, result=dict(queuedSubmission=earlier)))
+        self.assertIn("已入队", receipt["queue_notice"])
+        self.assertNotIn("queue_fingerprint", receipt)
+        self.assertEqual([p["method"] for p in self.calls[3:]], ["thread/queue/list", "thread/queue/add"])
 
     def test_interrupted_preserves_new_draft_when_earlier_input_is_waiting(self):
         earlier = dict(self.ack, clientUserMessageId=self.thread, input=[dict(type="text", text="earlier")])

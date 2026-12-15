@@ -87,3 +87,19 @@ class LiveCodexTests(unittest.TestCase):
             self.assertEqual(bytes(c ^ mask[i % 4] for i, c in enumerate(frame[-len(payload):])), payload)
         with self.assertRaises(EOFError):
             channel.receive()
+
+    def test_interaction_hint_reads_metadata_only_and_checks_thread(self):
+        target = dict(id="original", path=str(self.home / "sessions/rollout.jsonl"), endpoint=("test", 111))
+        for tid, flag, expected in (("original", "waitingOnApproval", "awaitingApproval"),
+                                    ("original", "waitingOnUserInput", "awaitingReply"),
+                                    ("other", "waitingOnApproval", None)):
+            packets = []
+            def submit(endpoint, send, **kwargs):
+                self.assertEqual(endpoint, target["endpoint"])
+                replies = iter([dict(id=1, result=dict(codexHome=str(self.home))),
+                                dict(id=2, result=dict(thread=dict(id=tid, status=dict(type="active", activeFlags=[flag]))))])
+                return send(lambda data: packets.append(json.loads(data)), lambda: next(replies))
+            with patch.object(live, "submit", side_effect=submit):
+                self.assertEqual(live.interaction(target), expected)
+            self.assertEqual([p["method"] for p in packets], ["initialize", "initialized", "thread/read"])
+            self.assertEqual(packets[-1]["params"], dict(threadId="original", includeTurns=False))

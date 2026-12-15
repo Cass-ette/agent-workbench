@@ -2,6 +2,19 @@ import XCTest
 @testable import AgentWorkbench
 
 final class ChatSessionTests: XCTestCase {
+    func testLocalResumeCommandOnlyQuotesLauncherAndOpaqueIdentifiers() throws {
+        let id = UUID().uuidString.lowercased()
+        let entry = LocalHistoryEntry(sessionID: id, history_ref: String(repeating: "a", count: 32), client: "codex",
+            title: "not for shell", workspace: "/private/test $(cmd)", model: "model", configured_model: nil,
+            profile_id: "example", profile_name: "sensitive", gateway: "test.invalid", updated_at: 0,
+            scope: "workbench", preview: nil)
+        let command = try CodexResumeCommand.make(python: "/bin/python", script: "/dir's name/agent.py",
+                                                   entry: entry, terminalPID: 450)
+        XCTAssertEqual(command, "'/bin/python' -I '/dir'\\''s name/agent.py' codex-open --session-id \(id) --history-ref \(entry.history_ref) --terminal-pid 450")
+        XCTAssertThrowsError(try CodexResumeCommand.make(python: "/bin/python", script: "/dir\nagent.py",
+                                                          entry: entry, terminalPID: nil))
+    }
+
     func testNarrowCommandsAndStaleIDs() throws {
         var state = ChatSnapshot()
         let id = UUID().uuidString
@@ -106,7 +119,8 @@ final class ChatSessionTests: XCTestCase {
         let process = spec.chatProcess()
         process.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
         let tab = TerminalSession(client: .codex, profile: OfficialCodex.profile, model: "ChatGPT",
-                                  workspace: home.path, sessionMode: .new, gateway: "", launchSpec: spec, interactiveChat: true)
+                                  workspace: home.path, sessionMode: .new, gateway: "", launchSpec: spec,
+                                  permissions: AgentPermissionMode.restricted.label(for: .codex), interactiveChat: true)
         let chat = try XCTUnwrap(tab.chat)
         var exit: Int32?
         try chat.start(process: process) { exit = $0 }
@@ -140,6 +154,7 @@ final class ChatSessionTests: XCTestCase {
         chat.draft = "本地草稿"
         _ = try await chat.remote(send, sessionID: id, client: phone)
         try await wait { chat.snapshot.phase == .approval }
+        XCTAssertNotNil(chat.terminalBlocker)
         let approval = try XCTUnwrap(chat.snapshot.approval)
         let decision: [String: Any] = ["action": "decision", "request_id": approval.id, "allow": true]
         _ = try await chat.remote(["action": "claim"], sessionID: id, client: tablet)
@@ -161,6 +176,17 @@ final class ChatSessionTests: XCTestCase {
         try await wait { chat.snapshot.phase == .interrupted }
         XCTAssertTrue(chat.snapshot.canSend)
         XCTAssertEqual(chat.snapshot.messages.count, 3)
+        XCTAssertNil(chat.terminalBlocker)
+        XCTAssertThrowsError(try tab.resumedTerminal(history: entry, turn: "stale", mode: .restricted))
+        XCTAssertThrowsError(try tab.resumedTerminal(history: entry, turn: "turn", mode: .full))
+        let next = try tab.resumedTerminal(history: entry, turn: "turn", mode: .restricted)
+        XCTAssertNil(next.chat)
+        XCTAssertNotEqual(next.id, tab.id)
+        XCTAssertEqual(next.sourceHistoryRef, entry.history_ref)
+        XCTAssertEqual(next.launchSpec.arguments.suffix(4), ["--session-id", "test-thread", "--finished-turn", "turn"])
+        chat.attachments = [.init(path: "/draft", kind: .file)]
+        XCTAssertNotNil(chat.terminalBlocker)
+        XCTAssertThrowsError(try tab.resumedTerminal(history: entry, turn: "turn", mode: .restricted))
         tab.stop()
         try await wait { exit != nil }
         XCTAssertEqual(exit, 0)

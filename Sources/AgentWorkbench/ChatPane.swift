@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ChatPane: View {
     @ObservedObject var chat: ChatSession
@@ -86,14 +87,14 @@ struct ChatPane: View {
 
     private func send() {
         guard chat.canSendDraft else { return }
-        chat.perform(.send(id: UUID().uuidString, text: chat.draft))
+        chat.perform(.send(id: UUID().uuidString, text: chat.draft, attachments: chat.attachments))
     }
 
     private var composer: some View {
         let turn = state.turn_id
         let interrupt: (() -> Void)? = state.busy ? { chat.perform(.stop(turn: turn)) } : nil
         let reclaim: (() -> Void)? = chat.lease.hasRemoteControl ? { chat.reclaim() } : nil
-        return ChatComposer(draft: $chat.draft, client: client, model: state.model.isEmpty ? model : state.model,
+        return ChatComposer(draft: $chat.draft, attachments: $chat.attachments, client: client, model: state.model.isEmpty ? model : state.model,
                             status: status, placeholder: state.messages.isEmpty ? "想完成什么？" : "继续对话…",
                             closed: state.closed, canSend: chat.canSendDraft, send: send,
                             reclaim: reclaim, stop: interrupt,
@@ -175,6 +176,7 @@ struct ChatTimeline: View {
 
 struct ChatComposer: View {
     @Binding var draft: String
+    @Binding var attachments: [ChatAttachment]
     let client: ClientKind
     let model: String
     let status: String
@@ -186,17 +188,53 @@ struct ChatComposer: View {
     var stop: (() -> Void)?
     var canStop = false
     @Environment(\.workbenchPalette) private var palette
-    @FocusState private var focused: Bool
+    @State private var focused = false
+    @State private var dragging = false
+    @State private var attachmentError = ""
+
+    private func chooseFiles() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.resolvesAliases = true
+        panel.prompt = "添加"
+        guard panel.runModal() == .OK else { return }
+        do {
+            attachments = try ChatAttachment.adding(panel.urls, to: attachments)
+            attachmentError = ""
+        } catch { attachmentError = error.localizedDescription }
+    }
+
+    private func attach(_ board: NSPasteboard) -> Bool {
+        guard !closed else { return false }
+        do {
+            guard let next = try ChatAttachment.pasted(board, into: attachments) else { return false }
+            attachments = next
+            attachmentError = ""
+        } catch { attachmentError = error.localizedDescription }
+        return true
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            TextField(placeholder, text: $draft, axis: .vertical)
-                .textFieldStyle(.plain).lineLimit(1...6).font(.system(size: 15))
-                .focused($focused)
-                .onAppear { focused = true }
-                .onSubmit { if canSend { send() } }
-                .disabled(closed)
+            if !attachments.isEmpty { ChatAttachmentStrip(items: $attachments) }
+            if !attachmentError.isEmpty {
+                Text(verbatim: attachmentError).font(.caption).foregroundStyle(palette.color("red"))
+            }
+            ZStack(alignment: .topLeading) {
+                if draft.isEmpty {
+                    Text(placeholder).font(.system(size: 15)).foregroundStyle(palette.color("muted"))
+                        .allowsHitTesting(false)
+                }
+                ChatDraftField(draft: $draft, focused: $focused, placeholder: placeholder,
+                               closed: closed, attach: attach, send: { if canSend { send() } })
+            }
             HStack(spacing: 9) {
+                Button(action: chooseFiles) {
+                    Image(systemName: "paperclip").font(.system(size: 15)).frame(width: 25, height: 26)
+                }
+                .buttonStyle(.plain).disabled(closed || attachments.count >= ChatAttachment.limit)
+                .help("添加图片或文件，也可拖放或粘贴截图").accessibilityLabel("添加图片或文件")
                 HarnessIcon(client: client)
                 Text(model).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 8)
@@ -217,7 +255,7 @@ struct ChatComposer: View {
                     .disabled(!canStop)
                     .help("停止本轮，保留会话").accessibilityLabel("停止本轮")
                 } else {
-                    Button { send(); focused = true } label: {
+                    Button { send() } label: {
                         Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))
                             .frame(width: 34, height: 34)
                             .foregroundStyle(palette.color(canSend ? "onAccent" : "muted"))
@@ -232,7 +270,10 @@ struct ChatComposer: View {
             .font(.system(size: 12)).foregroundStyle(palette.color("muted"))
         }
         .padding(.horizontal, 17).padding(.top, 16).padding(.bottom, 12)
-        .overlay(RoundedRectangle(cornerRadius: 19).stroke(palette.color(focused ? "accent" : "surface2").opacity(0.72)))
+        .overlay(RoundedRectangle(cornerRadius: 19).stroke(palette.color(dragging || focused ? "accent" : "surface2").opacity(0.72)))
+        .onDrop(of: [UTType.fileURL, .image], isTargeted: $dragging) { _ in
+            attach(NSPasteboard(name: .drag))
+        }
     }
 }
 

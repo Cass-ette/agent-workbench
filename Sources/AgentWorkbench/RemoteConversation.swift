@@ -44,6 +44,7 @@ enum RemoteConversation {
 
     @MainActor
     static func handle(_ request: [String: Any], sending: Bool, session: TerminalSession, activity: SessionActivity,
+                       uploads: RemoteAttachments? = nil,
                        using enqueue: (TerminalConversation.Submission) async throws -> TerminalConversation.Receipt)
         async throws -> [String: Any] {
         guard session.isRunning, let sessionID = request["session_id"] as? String,
@@ -52,7 +53,10 @@ enum RemoteConversation {
             throw RemoteWorkbenchError.invalid("电脑会话已结束或已切换，请刷新。")
         }
         let lease = session.control.replay
-        let transcript = session.client == .codex ? activity.transcript : nil
+        var transcript = session.client == .codex ? activity.transcript : nil
+        if activity.phase == .awaitingApproval || activity.phase == .awaitingReply {
+            transcript?.snapshot.phase = activity.phase
+        }
         let terminal = TranscriptRequest(session)
         let watch = activity.watch
         let chat = session.conversation
@@ -72,8 +76,9 @@ enum RemoteConversation {
               let text = request["text"] as? String else {
             throw RemoteWorkbenchError.invalid("消息内容或标识无效。")
         }
+        let attachments = try RemoteAttachments.resolve(request, store: uploads, session: session.id.uuidString, owner: client)
         let receipt = try await chat.submitRemote(to: terminal, thread: transcript.id,
-                                                  id: uuid.uuidString.lowercased(), text: text) { submission in
+                                                  id: uuid.uuidString.lowercased(), text: text, attachments: attachments) { submission in
             guard try lease.requireControl(client, inputID: submission.input_id) else {
                 throw RemoteWorkbenchError.invalid("此消息已经提交，请刷新对话。")
             }

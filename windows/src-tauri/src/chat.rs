@@ -51,6 +51,7 @@ struct Chat {
     model: String,
     thread_id: String,
     turn_id: String,
+    finished_turn: String,
     last_input_id: String,
     accepted: HashSet<Uuid>,
     messages: VecDeque<Message>,
@@ -109,6 +110,7 @@ impl Chat {
             closed: false,
             thread_id: String::new(),
             turn_id: String::new(),
+            finished_turn: String::new(),
             model: model.into(),
             last_input_id: String::new(),
             accepted: HashSet::new(),
@@ -239,22 +241,31 @@ impl Chat {
                             return Ok(());
                         }
                         let prompt = text(request, "text");
-                        if prompt.trim().is_empty() || prompt.len() > 16384 {
-                            return Err("消息不能为空或超过 16 KiB".into());
-                        }
+                        let paths: Vec<String> = match request.get("attachments") {
+                            Some(value) => {
+                                serde_json::from_value(value.clone()).map_err(|_| "附件列表无效")?
+                            }
+                            None => Vec::new(),
+                        };
+                        let (input, visible) =
+                            crate::chat_attachments::prepare(prompt, &paths, false)?;
                         if self.thread_id.is_empty()
                             || !matches!(self.phase, "idle" | "interrupted" | "failed")
                         {
                             return Err("请等待本轮结束".into());
                         }
-                        self.call("turn/start",json!({"threadId":self.thread_id,"input":[{"type":"text","text":prompt}]}))?;
+                        self.call(
+                            "turn/start",
+                            json!({"threadId":self.thread_id,"input":input}),
+                        )?;
                         self.accepted.insert(key);
                         self.last_input_id = id.into();
+                        self.finished_turn.clear();
                         self.phase = "working";
                         self.error = "";
                         self.diff.clear();
                         self.activities.clear();
-                        self.message("user", id, prompt, true);
+                        self.message("user", id, &visible, true);
                     }
                     "stop" => {
                         if self.turn_id.is_empty()
@@ -491,7 +502,7 @@ impl Chat {
                     } else {
                         ""
                     };
-                    self.turn_id.clear();
+                    self.finished_turn = std::mem::take(&mut self.turn_id);
                     self.approvals.clear();
                     self.changes.clear();
                 }
@@ -513,8 +524,11 @@ impl Chat {
 }
 
 pub(super) struct Session {
+    pub(super) external: crate::external_resume::Guards,
     info: TerminalInfo,
     home: PathBuf,
+    reasoning_effort: Option<String>,
+    profile_id: String,
     inner: Mutex<Chat>,
     #[cfg(windows)]
     job: Mutex<crate::terminal_job::TerminalJob>,
@@ -524,6 +538,13 @@ pub(super) struct Session {
 }
 
 impl Session {
+    pub(super) fn external_target(&self) -> Result<(String, PathBuf, PathBuf)> {
+        let state = self.inner.lock().map_err(|_| CLOSED)?;
+        if state.closed || !self.running() || state.thread_id.is_empty() {
+            return Err("尚未确认图形对话，请先完成一轮消息。".into());
+        }
+        Ok((state.thread_id.clone(), self.home.clone(), PathBuf::from(&self.info.workspace)))
+    }
     pub fn stop(&self) -> Result<()> {
         if !self.running() {
             return Ok(());
@@ -537,6 +558,15 @@ impl Session {
     pub fn running(&self) -> bool {
         !self.exited.load(std::sync::atomic::Ordering::Acquire)
     }
+    pub(super) fn require_upload_control(&self, owner: &str) -> Result<()> {
+        let mut chat = self.inner.lock().map_err(|_| CLOSED)?;
+        if chat.closed || !self.running() {
+            return Err(CLOSED.into());
+        }
+        chat.lease.require_control(owner, None)?;
+        Ok(())
+    }
+
     pub fn release(&self) {
         if let Ok(mut chat) = self.inner.lock() {
             chat.lease.release();
@@ -558,6 +588,127 @@ impl Session {
             }
         }
     }
+}
+
+// The webview supplies only the identities it is looking at. In particular it
+// cannot supply an alternate profile, history reference, or permission mode.
+pub(super) struct Handoff {
+    session: Arc<Session>,
+    thread_id: String,
+    revision: String,
+}
+
+impl Chat {
+    fn can_handoff(&self, thread_id: &str, revision: &str) -> bool {
+        !self.closed
+            && !self.finished_turn.is_empty()
+            && matches!(self.phase, "idle" | "interrupted" | "failed")
+            && self.thread_id == thread_id
+            && self.revision.to_string() == revision
+            && self.turn_id.is_empty()
+            && self.approvals.is_empty()
+            && self.pending.is_empty()
+            && !self.lease.has_remote_control()
+    }
+}
+
+impl Handoff {
+    pub(super) fn source(&self, root: &Path) -> Result<history::Conversation> {
+        let session = &self.session;
+        let workspace = Path::new(&session.info.workspace);
+        let mut rows = history::scan_workspace(root, workspace)
+            .into_iter()
+            .filter(|row| {
+                row.client == "codex" && row.home == session.home && row.id == self.thread_id
+            });
+        let row = rows.next().ok_or("尚未找到已保存的对话，请稍后再试。")?;
+        if rows.next().is_some()
+            || row.scope != session.info.scope
+            || row.profile_id != session.profile_id
+            || (row.scope == "workbench"
+                && (row.key_fingerprint.is_empty() || row.configured_model != session.info.model))
+        {
+            return Err("无法确认唯一的原会话和调用配置，已取消切换。".into());
+        }
+        Ok(row)
+    }
+
+    // Called only after the normal account, profile and launcher preflight,
+    // while the launch lock is held. Refuse changes made since confirmation.
+    pub(super) fn stop(self, state: &AppState, row: &history::Conversation) -> Result<()> {
+        let session = &self.session;
+        let mut reader = crate::transcript::Reader::default();
+        reader.read(&row.source, &self.thread_id)?;
+        let mut sessions = state.chats.lock().map_err(|_| CLOSED)?;
+        if !sessions
+            .get(&session.info.id)
+            .is_some_and(|s| Arc::ptr_eq(s, session))
+            || !session.running()
+        {
+            return Err(CLOSED.into());
+        }
+        let mut chat = session.inner.lock().map_err(|_| CLOSED)?;
+        if !chat.can_handoff(&self.thread_id, &self.revision)
+            || reader.finished_turn() != Some(&chat.finished_turn)
+        {
+            return Err("会话状态已变化或最近一轮尚未保存，请刷新后重试。".into());
+        }
+        // On Windows this waits for all processes in the job. Keep the action
+        // mutex until closed so even a concurrent phone request cannot race it.
+        session.stop()?;
+        chat.fail("图形进程已关闭，可从对话历史按原配置恢复。");
+        sessions.remove(&session.info.id);
+        Ok(())
+    }
+}
+
+#[tauri::command(async)]
+pub(super) fn resume_chat_in_terminal(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    session_id: String,
+    thread_id: String,
+    revision: String,
+) -> Result<TerminalInfo> {
+    let session = state
+        .chats
+        .lock()
+        .map_err(|_| CLOSED)?
+        .get(&session_id)
+        .cloned()
+        .ok_or(CLOSED)?;
+    let permission_mode = {
+        let chat = session.inner.lock().map_err(|_| CLOSED)?;
+        if !chat.can_handoff(&thread_id, &revision) {
+            return Err("请等待当前任务和审批结束，收回控制后再切换。".into());
+        }
+        chat.permission
+    };
+    let request = StartTerminalRequest {
+        chat: false,
+        client: "codex".into(),
+        profile_id: session.profile_id.clone(),
+        workspace: session.info.workspace.clone(),
+        model: String::new(),
+        session_mode: "resume".into(),
+        history_action: Some("original".into()),
+        history_id: Some(thread_id.clone()),
+        history_ref: None,
+        confirmed_gateway: None,
+        permission_mode,
+        reasoning_effort: session.reasoning_effort.clone(),
+        agy_protocol: None,
+    };
+    crate::start_terminal_inner(
+        request,
+        app,
+        state,
+        Some(Handoff {
+            session,
+            thread_id,
+            revision,
+        }),
+    )
 }
 
 pub(super) fn running(
@@ -651,7 +802,7 @@ fn read_events(output: impl Read, session: &Session) -> Result<()> {
         line.clear();
         reader
             .by_ref()
-            .take(16 * 1024 * 1024)
+            .take(32 * 1024 * 1024)
             .read_until(b'\n', &mut line)
             .map_err(|_| CLOSED)?;
         if !line.ends_with(b"\n") {
@@ -736,8 +887,11 @@ pub(super) fn launch(
     let mut input = child.stdin.take().ok_or(CLOSED)?;
     let output = child.stdout.take().ok_or(CLOSED)?;
     let session = Arc::new(Session {
+        external: crate::external_resume::Guards::default(),
         info: info.clone(),
         home: context.home,
+        reasoning_effort: request.reasoning_effort,
+        profile_id: request.profile_id,
         inner: Mutex::new(chat),
         #[cfg(windows)]
         job: Mutex::new(job),
@@ -873,6 +1027,49 @@ mod tests {
     }
     fn send() -> Value {
         json!({"action":"send","input_id":Uuid::new_v4().to_string(),"text":"你好\n继续"})
+    }
+    #[test]
+    fn handoff_requires_the_current_finished_turn_no_approval_and_local_control() {
+        let (mut chat, rx) = opened();
+        let eligible = |chat: &Chat| chat.can_handoff("thread", &chat.revision.to_string());
+        assert!(!eligible(&chat));
+        chat.action(&send(), None).unwrap();
+        let turn = rx.recv().unwrap();
+        chat.receive(json!({"id":turn["id"],"result":{"turn":{"id":"one"}}}))
+            .unwrap();
+        chat.receive(
+            json!({"method":"item/commandExecution/requestApproval","id":88,
+            "params":{"threadId":"thread","turnId":"one","command":"pwd"}}),
+        )
+        .unwrap();
+        assert!(!eligible(&chat));
+        let approval = chat.snapshot("tab", None)["approval"]["id"].clone();
+        chat.action(
+            &json!({"action":"decision", "request_id":approval, "allow":false}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rx.recv().unwrap()["result"]["decision"], "decline");
+        assert!(!eligible(&chat));
+        chat.receive(
+            json!({"method":"turn/completed","params":{"threadId":"thread",
+            "turn":{"id":"one","status":"completed"}}}),
+        )
+        .unwrap();
+        assert!(eligible(&chat));
+        assert_eq!(chat.finished_turn, "one");
+        let old_revision = chat.revision.to_string();
+        assert!(!chat.can_handoff("other", &old_revision));
+        chat.action(&json!({"action":"claim"}), Some("phone"))
+            .unwrap();
+        assert!(!eligible(&chat));
+        chat.action(&json!({"action":"release"}), None).unwrap();
+        assert!(!chat.can_handoff("thread", &old_revision));
+        assert!(eligible(&chat));
+        chat.action(&send(), None).unwrap();
+        let turn = rx.recv().unwrap();
+        chat.receive(json!({"id":turn["id"], "error":{}})).unwrap();
+        assert!(!eligible(&chat));
     }
     #[test]
     fn streaming_early_events_are_bound_to_the_turn_and_deduplicated() {

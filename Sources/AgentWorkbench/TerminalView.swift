@@ -142,6 +142,28 @@ final class EmbeddedTerminalControl: ObservableObject {
         terminalView?.terminate()
     }
 
+    enum InteractionKey: String, CaseIterable {
+        case up = "\u{1b}[A", down = "\u{1b}[B", escape = "\u{1b}", enter = "\r"
+        var title: String {
+            switch self {
+            case .up: "↑"
+            case .down: "↓"
+            case .escape: "Esc"
+            case .enter: "回车"
+            }
+        }
+    }
+
+    @discardableResult
+    func sendVisibleKey(_ key: InteractionKey) -> Bool {
+        guard isSelected, let view = terminalView, view.isSelectedForInput, !view.isHiddenOrHasHiddenAncestor,
+              view.window != nil, !replay.hasRemoteControl else { return false }
+        view.onLocalInput?()
+        focus()
+        view.send(txt: key.rawValue)
+        return true
+    }
+
     func insertNativeCommand(_ command: String) -> Bool {
         guard isSelected, let view = terminalView, view.isSelectedForInput,
               !view.isHiddenOrHasHiddenAncestor, !command.contains("\n"), !command.contains("\r") else { return false }
@@ -273,6 +295,9 @@ struct TerminalPanel: View {
                         .buttonStyle(.borderless)
                         .help("重命名当前会话")
                         .accessibilityLabel("重命名当前会话")
+                    if session.client == .codex {
+                        ResumeCommandButton(model: model, session: session).id(session.id)
+                    }
                 }
                 Spacer()
                 Text(model.selectedTerminal?.workspace ?? "每个标签运行独立进程")
@@ -326,7 +351,9 @@ struct TerminalPanel: View {
                 .background(palette.color("mantle"))
                 .overlay(alignment: .bottom) { Divider() }
 
-            if let session = model.selectedTerminal, session.client != .agy, session.chat == nil {
+            if let session = model.selectedTerminal, let chat = session.chat {
+                ChatTerminalTransfer(model: model, session: session, chat: chat).id(session.id)
+            } else if let session = model.selectedTerminal, session.client != .agy {
                 HStack {
                     if session.client == .codex {
                         Picker("会话视图", selection: Binding(
@@ -341,6 +368,16 @@ struct TerminalPanel: View {
                     Spacer()
                     if model.conversationTabs.contains(session.id) {
                         Text(model.activity(session).label(running: session.isRunning))
+                        if session.isRunning {
+                            let open = model.interactiveTabs.contains(session.id)
+                            Button {
+                                model.showInteraction(!open, for: session)
+                                if !open { DispatchQueue.main.async { session.control.focus() } }
+                            } label: {
+                                Label(open ? "收起终端" : "终端交互", systemImage: "terminal")
+                            }
+                            .help("在对话下方使用原终端确认、拒绝或输入命令")
+                        }
                     } else {
                         CurrentSessionReasoning(model: model, session: session).id(session.id)
                     }
@@ -349,39 +386,47 @@ struct TerminalPanel: View {
                     .padding(.horizontal, 14).padding(.vertical, 5).background(palette.color("mantle"))
             }
 
-            ZStack {
-                if isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "terminal")
-                            .font(.system(size: 28, weight: .light))
-                            .foregroundStyle(Color(nsColor: NSColor(hex: style.effectiveSettings(for: palette).foreground)).opacity(0.58))
-                        Text("准备运行")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(Color(nsColor: NSColor(hex: style.effectiveSettings(for: palette).foreground)))
-                        Text("选择模型和项目目录，然后启动一个 Agent 任务。")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Color(nsColor: NSColor(hex: style.effectiveSettings(for: palette).foreground)).opacity(0.7))
-                        if model.workspace.isEmpty {
-                            Button("选择项目目录", action: onChooseWorkspace)
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+            GeometryReader { geometry in
+                let height = min(geometry.size.height * 0.60, 380)
+                ZStack(alignment: .bottom) {
+                    if isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "terminal")
+                                .font(.system(size: 28, weight: .light))
+                                .foregroundStyle(Color(nsColor: NSColor(hex: style.effectiveSettings(for: palette).foreground)).opacity(0.58))
+                            Text("准备运行")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(Color(nsColor: NSColor(hex: style.effectiveSettings(for: palette).foreground)))
+                            Text("选择模型和项目目录，然后启动一个 Agent 任务。")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Color(nsColor: NSColor(hex: style.effectiveSettings(for: palette).foreground)).opacity(0.7))
+                            if model.workspace.isEmpty {
+                                Button("选择项目目录", action: onChooseWorkspace)
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
                         }
                     }
+                    ForEach(model.terminalSessions.filter { $0.chat == nil }) { [model] session in
+                        let interacting = model.interactiveTabs.contains(session.id)
+                        TerminalSessionPane(session: session, style: style,
+                                            isSelected: model.selectedTerminalID == session.id && (interacting || !model.conversationTabs.contains(session.id)),
+                                            interacting: interacting,
+                                            onExit: { [weak model, weak session] code in
+                                                if let session { model?.processDidExit(sessionID: session.id, exitCode: code) }
+                                            })
+                            .frame(height: interacting ? height : geometry.size.height)
+                    }
+                    if let session = model.selectedTerminal, let chat = session.chat {
+                        ChatPane(chat: chat, client: session.client, model: session.model, project: session.workspaceName)
+                            .id(session.id)
+                    } else if let session = model.selectedTerminal, model.conversationTabs.contains(session.id) {
+                        TerminalConversationPane(model: model, session: session, conversation: session.conversation)
+                            .id(session.id)
+                            .padding(.bottom, model.interactiveTabs.contains(session.id) ? height : 0)
+                    }
                 }
-                ForEach(model.terminalSessions.filter { $0.chat == nil }) { [model] session in
-                    TerminalSessionPane(session: session, style: style,
-                                        isSelected: model.selectedTerminalID == session.id && !model.conversationTabs.contains(session.id),
-                                        onExit: { [weak model, weak session] code in
-                                            if let session { model?.processDidExit(sessionID: session.id, exitCode: code) }
-                                        })
-                }
-                if let session = model.selectedTerminal, let chat = session.chat {
-                    ChatPane(chat: chat, client: session.client, model: session.model, project: session.workspaceName)
-                        .id(session.id)
-                } else if let session = model.selectedTerminal, model.conversationTabs.contains(session.id) {
-                    TerminalConversationPane(model: model, session: session, conversation: session.conversation)
-                        .id(session.id)
-                }
+                .frame(width: geometry.size.width, height: geometry.size.height)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: NSColor(hex: style.effectiveSettings(for: palette).background)))
@@ -391,6 +436,84 @@ struct TerminalPanel: View {
         .sheet(item: $renameTarget) { session in
             TerminalRenameSheet(model: model, session: session)
         }
+    }
+}
+
+struct ResumeCommandButton: View {
+    @ObservedObject var model: ManagerModel
+    var session: TerminalSession?
+    var history: LocalHistoryEntry?
+    @State private var busy = false
+    @State private var feedback: String?
+
+    var body: some View {
+        Button {
+            busy = true
+            Task {
+                defer { busy = false }
+                do {
+                    let live = try await model.copyResumeCommand(session: session, history: history)
+                    feedback = live ? "命令已复制。粘贴到本机终端即可连接，使用期间请保留原标签。" :
+                        "命令已复制。若原会话仍在运行，请等本轮结束并关闭原标签，再到本机终端粘贴执行。"
+                } catch { feedback = error.localizedDescription }
+            }
+        } label: {
+            if session != nil {
+                Label("复制接续命令", systemImage: "doc.on.doc").font(.caption)
+            } else {
+                Label("复制接续命令", systemImage: "doc.on.doc").labelStyle(.iconOnly)
+            }
+        }
+        .buttonStyle(.borderless)
+        .help("复制接续命令 · 在本机其他终端打开这条 Codex 对话")
+        .disabled(busy)
+        .popover(isPresented: Binding(get: { feedback != nil }, set: { if !$0 { feedback = nil } })) {
+            Text(feedback ?? "").font(.callout).frame(width: 248, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true).padding(14)
+        }
+    }
+}
+
+private struct ChatTerminalTransfer: View {
+    @ObservedObject var model: ManagerModel
+    let session: TerminalSession
+    @ObservedObject var chat: ChatSession
+    @State private var confirming = false
+    @State private var turn = ""
+    @State private var error: String?
+
+    var body: some View {
+        let checking = model.checkingTerminal.contains(session.id)
+        HStack(spacing: 10) {
+            Label("对话", systemImage: "bubble.left")
+            Spacer()
+            if let reason = chat.terminalBlocker {
+                Text(reason).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Button {
+                turn = chat.snapshot.finished_turn_id ?? ""
+                confirming = true
+            } label: {
+                Label(checking ? "正在核对…" : "转到终端", systemImage: "terminal")
+            }
+            .disabled(checking || chat.terminalBlocker != nil)
+        }
+        .font(.caption).controlSize(.small)
+        .padding(.horizontal, 14).padding(.vertical, 5)
+        .alert("在终端接续这条对话？", isPresented: $confirming) {
+            Button("取消", role: .cancel) {}
+            Button("转到终端") {
+                Task {
+                    do { try await model.transferToTerminal(session, turn: turn) }
+                    catch { self.error = error.localizedDescription }
+                }
+            }
+        } message: {
+            Text("核对历史后会结束图形进程，在当前标签用原配置恢复同一条对话。已保存的消息会保留，临时进程状态会结束。之后点「对话」即可切回图形视图。")
+        }
+        .alert("暂时无法转到终端", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(error ?? "") }
     }
 }
 
@@ -475,6 +598,7 @@ private struct TerminalSessionPane: View {
     @ObservedObject var session: TerminalSession
     @ObservedObject var style: SharedTerminalStyle
     let isSelected: Bool
+    let interacting: Bool
     let onExit: (Int32?) -> Void
 
     var body: some View {
@@ -485,7 +609,10 @@ private struct TerminalSessionPane: View {
             .accessibilityHidden(!isSelected)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onChange(of: isSelected, initial: true) { _, selected in
-                if selected { DispatchQueue.main.async { session.control.focus() } }
+                if selected && !interacting { DispatchQueue.main.async { session.control.focus() } }
+            }
+            .onChange(of: interacting) { _, split in
+                if isSelected && !split { DispatchQueue.main.async { session.control.focus() } }
             }
     }
 }

@@ -41,6 +41,47 @@ class ManagedChatTest {
         assertFalse(validChatText("a\u0000b"))
     }
 
+    @Test fun attachmentOnlyDraftIsBoundToItsOwnerUntilAcknowledged() {
+        val file = ChatAttachment(java.io.File("cache"), "图.jpg", 1, null)
+        val message = ChatAction.Send("", files = listOf(file))
+        val tab = ready.copy(draft = "")
+        assertFalse(tab.canSend)
+        assertTrue(tab.accepts(message, false))
+        assertFalse(tab.canSendWith(List(9) { file }))
+        val waiting = tab.begin(message).disconnected("timeout").receive(idle)
+        assertEquals(listOf(file), waiting.pending?.files)
+        val rejected = waiting.receive(idle.copy(rejectedInputId = message.id))
+        assertNull(rejected.pending)
+        assertTrue(rejected.canSendWith(listOf(file)))
+        val withText = ready.begin(prompt).receive(idle.copy(rejectedInputId = prompt.id))
+        assertEquals(prompt.text, withText.draft)
+        assertTrue(withText.canSend)
+        assertEquals(prompt, ready.begin(prompt).receive(idle.copy(rejectedInputId = "stale")).pending)
+        assertNull(waiting.receive(idle.copy(lastInputId = message.id)).pending)
+        assertEquals("示例.png", attachmentName("../示例.bad", "png"))
+        val local = TerminalSession("a", "t", "p", "codex", bridgePort = 1)
+        assertNotEquals(local.draftOwner, local.copy(bridgePort = 2).draftOwner)
+        val remote = local.copy(remoteTarget = "mac", remoteId = "chat")
+        assertNotEquals(remote.draftOwner, remote.copy(remoteTarget = "pc").draftOwner)
+    }
+
+    @Test fun terminalResumeRequiresIdleLocalThreadAndExactRevisionWithoutPendingDraft() {
+        val snapshot = idle.copy(lastInputId = "ack", terminalProfile = "profile", revision = "2")
+        val local = ready.copy(snapshot = snapshot, draft = "")
+        val resume = checkNotNull(local.terminalAction())
+        assertTrue(local.accepts(resume, false))
+        assertFalse(local.accepts(resume, true))
+        assertFalse(local.accepts(resume.copy(thread = "other"), false))
+        assertFalse(local.accepts(resume.copy(revision = "1"), false))
+        assertFalse(local.accepts(resume.copy(profile = "other"), false))
+        for (blocked in listOf(local.copy(draft = "x"), local.copy(pending = prompt), local.begin(resume),
+            local.disconnected("offline"), local.receive(snapshot.copy(lastInputId = "")),
+            local.receive(snapshot.copy(terminalProfile = "")), local.receive(snapshot.copy(phase = "working")),
+            local.receive(snapshot.copy(phase = "approval", approval = ChatApproval("a", "", ""))))) {
+            assertNull(blocked.terminalAction())
+        }
+    }
+
     @Test fun cannotWriteToTerminalOrOtherThread() {
         assertFalse(TerminalSession("id", "t", "p", "codex", isChat = true).canWrite)
         assertThrows(IllegalArgumentException::class.java) { ready.receive(idle.copy(sessionId = "another")) }

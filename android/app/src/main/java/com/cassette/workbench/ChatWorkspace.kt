@@ -104,6 +104,7 @@ private fun ChatTab.title(session: TerminalSession): String =
                                 overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                        ChatTerminalButton(model, session)
                         ActionIcon(R.drawable.ic_tune, "工作区与标签", onClick = overview)
                         AppearanceMenu(model)
                     }
@@ -113,6 +114,39 @@ private fun ChatTab.title(session: TerminalSession): String =
             }
         }
     }
+}
+
+@Composable private fun ChatTerminalButton(model: WorkbenchModel, session: TerminalSession) {
+    var showing by remember(session.id) { mutableStateOf(false) }
+    val tab = model.chat(session.id)
+    TextButton(onClick = { showing = true }, enabled = !tab.switching) {
+        Text(if (tab.switching) "接续中" else "终端")
+    }
+    if (!showing) return
+    val state = tab.snapshot
+    val files = model.files(session)
+    val action = tab.terminalAction()
+    val unavailable = when {
+        session.remoteTarget.isNotEmpty() -> "此对话由电脑托管。请在电脑端接续终端，再从手机打开对应任务。"
+        !model.chatOnline(session) || !tab.synced || state == null -> "请先连接 Termux 并等待同步完成。"
+        state.closed -> "此对话已结束，请从历史记录恢复。"
+        state.terminalProfile.isEmpty() -> "完整 Linux VM 和旧版桥接无法核实原会话。可在新版 Debian 中使用终端接续。"
+        !state.ready || tab.pending != null || tab.busy -> "请先完成本轮操作，确认没有待审批或待发送的消息。"
+        state.lastInputId.isBlank() -> "请先完成一轮对话，生成可恢复的历史记录。"
+        tab.draft.isNotEmpty() || !files.available || files.items.isNotEmpty() -> "请先处理输入框中的草稿和附件。"
+        action == null -> "尚未确认原会话，请稍后再试。"
+        else -> null
+    }
+    AlertDialog(onDismissRequest = { showing = false }, title = { Text("在终端接续对话") },
+        text = { Text(unavailable ?: "将关闭图形进程，用原配置在同一标签恢复这条 Codex 对话。之后可在终端与对话视图间切换，审批由原生终端处理。") },
+        confirmButton = {
+            if (unavailable == null && action != null) Button(onClick = {
+                showing = false
+                model.actOnChat(session.id, action)
+            }) { Text("接续到终端") }
+        }, dismissButton = {
+            TextButton(onClick = { showing = false }) { Text(if (unavailable == null) "取消" else "知道了") }
+        })
 }
 
 @Composable private fun ChatPane(model: WorkbenchModel, session: TerminalSession, modifier: Modifier) {
@@ -189,7 +223,7 @@ private fun ChatTab.title(session: TerminalSession): String =
                 TextButton(onClick = { model.unlockDraft(session.id) }, enabled = online && tab.synced) { Text("继续编辑") }
             }
         }
-        ChatComposer(session.client, tab, online, { model.editChat(session.id, it) }) { action ->
+        ChatComposer(model, session, tab, online, { model.editChat(session.id, it) }) { action ->
             act(action)
             if (action is ChatAction.Send) jump++
         }
@@ -223,14 +257,18 @@ private fun ChatTab.title(session: TerminalSession): String =
 }
 
 @Composable private fun ChatComposer(
-    client: String, tab: ChatTab, online: Boolean, edit: (String) -> Unit, act: (ChatAction) -> Unit,
+    model: WorkbenchModel, session: TerminalSession, tab: ChatTab, online: Boolean,
+    edit: (String) -> Unit, act: (ChatAction) -> Unit,
 ) {
+    val client = session.client
+    val files = model.files(session)
+    val supported = model.supportsFiles(session)
     val state = tab.snapshot
     val active = state?.active == true
     val status = when {
         state?.closed == true -> "会话已结束"
         !online -> "已离线"
-        tab.pending != null -> "等待确认"
+        tab.pending != null -> if (tab.busy && files.items.isNotEmpty()) "传输中" else "等待确认"
         !tab.synced -> "同步中"
         state?.phase == "starting" -> "启动中"
         state?.phase == "approval" -> "等待审批"
@@ -242,8 +280,11 @@ private fun ChatTab.title(session: TerminalSession): String =
     val border = MaterialTheme.colorScheme.outline.copy(alpha = .56f)
     Column(Modifier.fillMaxWidth().border(1.dp, border, RoundedCornerShape(20.dp))
         .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 4.dp)) {
+        ChatAttachmentStrip(model, session, tab.pending == null)
+        if (!supported && files.items.isNotEmpty())
+            Text("当前会话无法发送附件，草稿已保留", style = MaterialTheme.typography.bodySmall)
         BasicTextField(tab.draft, onValueChange = edit, maxLines = 5,
-            readOnly = tab.pending != null || state?.closed == true,
+            readOnly = tab.switching || tab.pending != null || state?.closed == true,
             modifier = Modifier.fillMaxWidth().padding(end = 8.dp).heightIn(min = 32.dp)
                 .semantics { contentDescription = "对话输入" },
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
@@ -261,14 +302,16 @@ private fun ChatTab.title(session: TerminalSession): String =
             Text("消息不能含空字符，最多 16 KiB", color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.labelSmall)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (supported) ChatAttachmentPicker(model, session, online && tab.writable && !files.loading && tab.pending == null)
             ClientIcon(client, Modifier.size(20.dp))
             Text(state?.model?.ifBlank { clientLabel(client) } ?: clientLabel(client), modifier = Modifier.weight(1f),
                 maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
             if (status.isNotBlank()) Text(status, style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             FilledIconButton(
-                onClick = { act(if (state?.active == true) ChatAction.Stop(state.turnId) else ChatAction.Send(tab.draft)) },
-                enabled = online && (if (active) tab.writable else tab.canSend),
+                onClick = { act(if (state?.active == true) ChatAction.Stop(state.turnId) else ChatAction.Send(tab.draft, files = files.items)) },
+                enabled = online && (if (active) tab.writable else files.available &&
+                    (supported || files.items.isEmpty()) && tab.canSendWith(files.items)),
                 colors = IconButtonDefaults.filledIconButtonColors(containerColor = MaterialTheme.colorScheme.onSurface,
                     contentColor = MaterialTheme.colorScheme.surface),
             ) {

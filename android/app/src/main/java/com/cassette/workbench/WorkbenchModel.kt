@@ -116,6 +116,100 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         if (task.replyId == replyId) remoteReads[session.remoteTarget to session.remoteId] = replyId
     }
 
+    private val attachments = mutableStateMapOf<String, ChatFiles>()
+    internal fun files(tab: TerminalSession) = attachments[tab.draftOwner] ?: ChatFiles()
+    internal fun supportsFiles(tab: TerminalSession) = if (tab.remoteTarget.isNotEmpty())
+        tab.remoteTarget == sshTarget?.id && remoteWorkbench?.capabilities?.contains("chat-attachments-v1") == true
+        else tab.isChat && chat(tab.id).snapshot?.supportsFiles == true
+
+    private fun clearFiles(tab: TerminalSession) {
+        attachments.remove(tab.draftOwner)?.clear()
+    }
+
+    private fun editableFiles(tab: TerminalSession): Boolean {
+        val current = sessions.firstOrNull { it.id == tab.id && it.draftOwner == tab.draftOwner } ?: return false
+        return selectedSession == tab.id && if (current.isChat) chat(tab.id).pending == null && !chat(tab.id).switching
+            else current.conversationOpen && current.canWrite && !current.transferringDraft && !current.confirmConversationDraft
+    }
+
+    internal fun addChatFiles(tab: TerminalSession, uris: List<android.net.Uri>) {
+        val previous = files(tab)
+        if (!editableFiles(tab) || !supportsFiles(tab) || previous.loading) return
+        val owner = tab.draftOwner
+        val failure = when {
+            uris.isEmpty() -> "剪贴板没有可读取的图片或文件，请使用文件选择器"
+            previous.items.size + uris.size > MAX_CHAT_FILES -> "每条消息最多添加 8 个附件"
+            else -> ""
+        }
+        val expected = previous.copy(loading = failure.isEmpty(), error = failure)
+        attachments[owner] = expected
+        if (failure.isNotEmpty()) return
+        worker.execute {
+            val added = mutableListOf<ChatAttachment>()
+            val error = try {
+                for (uri in uris) {
+                    added += readChatAttachment(getApplication(), uri)
+                    require((previous.items + added).filter { it.thumbnail != null }.sumOf { it.size } <= MAX_CHAT_BYTES) {
+                        "单条消息的图片合计不能超过 20 MiB"
+                    }
+                }
+                ""
+            } catch (e: Exception) { safeError(e) }
+            main.post {
+                if (attachments[owner] !== expected || error.isNotEmpty()) {
+                    added.forEach { it.source.delete() }
+                    if (attachments[owner] === expected) attachments[owner] = previous.copy(error = error)
+                } else attachments[owner] = ChatFiles(previous.items + added)
+            }
+        }
+    }
+
+    internal fun removeChatFile(tab: TerminalSession, item: ChatAttachment?) {
+        val previous = files(tab)
+        if (previous.loading || !editableFiles(tab)) return
+        if (item != null && item in previous.items) item.source.delete()
+        attachments[tab.draftOwner] = ChatFiles(previous.items.filterNot { it == item })
+    }
+
+    private fun uploadChatFiles(tab: TerminalSession, items: List<ChatAttachment>, body: JSONObject, active: () -> Boolean) {
+        if (items.isEmpty()) return
+        fun request(op: String, upload: String, data: JSONObject = JSONObject()): JSONObject {
+            data.put("op", op).put("upload_id", upload)
+            return if (tab.remoteTarget.isNotEmpty())
+                remoteRequest(tab.remoteTarget, data.put("session_id", tab.remoteId))
+            else termux.request("/sessions/${tab.id}/attachment", "POST", data, 60000, tab.bridgePort)
+        }
+        val ids = mutableListOf<String>()
+        try {
+            val buffer = ByteArray(131072)
+            for (item in items) {
+                val id = java.util.UUID.randomUUID().toString()
+                ids += id
+                check(item.source.length() == item.size) { "附件缓存失效，请重新选择" }
+                item.source.inputStream().use { input ->
+                    var offset = 0L
+                    while (offset < item.size) {
+                        check(active()) { "当前会话或输入权已变化，取消传输" }
+                        val count = input.read(buffer)
+                        check(count > 0) { "附件读取失败" }
+                        val reply = request("attachment", id, JSONObject().put("name", item.name)
+                            .put("offset", offset).put("size", item.size)
+                            .put("data", Base64.encodeToString(buffer, 0, count, Base64.NO_WRAP)))
+                        offset += count
+                        check(reply.getLong("received") == offset && reply.optBoolean("complete") == (offset == item.size)) {
+                            "附件传输结果不一致"
+                        }
+                    }
+                }
+            }
+            check(active()) { "当前会话或输入权已变化，未发送消息" }
+            body.put("attachment_ids", JSONArray(ids))
+        } catch (e: Exception) {
+            ids.forEach { runCatching { request("attachment-cancel", it) } }
+            throw e
+        }
+    }
+
     fun showConversation(id: String, visible: Boolean) {
         sessions = sessions.map { if (it.id == id && (it.remoteTarget.isNotEmpty() || it.localConversation)) it.copy(conversationOpen = visible) else it }
     }
@@ -136,7 +230,9 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     }
 
     internal fun sendConversationDraft(from: TerminalSession, page: RemoteConversation) {
-        if (!page.acceptsSend(from)) return
+        val draft = files(from)
+        if (!draft.available || draft.items.isNotEmpty() && !supportsFiles(from) ||
+            !page.acceptsSend(from, draft.items.isNotEmpty())) return
         val epoch = remoteConnectionEpoch
         fun active(): TerminalSession? {
             val host = remoteWorkbench ?: return null
@@ -156,6 +252,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 check(active()?.transferringDraft == true) { "输入权或会话已变化，消息未发送" }
                 val body = JSONObject().put("op", "conversation-send").put("session_id", from.remoteId)
                     .put("revision", page.revision).put("input_id", inputId).put("text", from.conversationDraft)
+                uploadChatFiles(from, draft.items, body) { active()?.transferringDraft == true }
                 attempted = true
                 val receipt = remoteRequest(from.remoteTarget, body)
                 check(receipt.opt("queued") == true && receipt.opt("input_id") == inputId &&
@@ -163,6 +260,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 receipt.optString("notice").ifBlank { "电脑已确认收到提交" }
             }
             main.post {
+                if (outcome.isSuccess && files(from) == draft) clearFiles(from)
                 sessions = sessions.map {
                     if (it.id != from.id || it.remoteTarget != from.remoteTarget || it.remoteId != from.remoteId ||
                         !it.transferringDraft) it
@@ -179,6 +277,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     }
 
     internal fun transferConversationDraft(from: TerminalSession, page: RemoteConversation) {
+        if (files(from).items.isNotEmpty() || !files(from).available) return
         if (from.localConversation) {
             val data = draftPaste(from.conversationDraft)?.toByteArray(Charsets.UTF_8) ?: return
             fun active() = foreground && connected && selectedSession == from.id && sessions.any {
@@ -268,7 +367,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     internal fun editChat(id: String, text: String) {
         if (selectedSession != id || sessions.none { it.id == id && it.isChat }) return
         val current = chat(id)
-        if (current.pending == null && current.snapshot?.closed != true) chats[id] = current.copy(draft = text)
+        if (!current.switching && current.pending == null && current.snapshot?.closed != true) chats[id] = current.copy(draft = text)
     }
 
     internal fun unlockDraft(id: String) {
@@ -279,8 +378,15 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     internal fun chatOnline(tab: TerminalSession): Boolean = connected && (tab.remoteTarget.isEmpty() ||
         tab.remoteTarget == sshTarget?.id && remoteWorkbench?.capabilities?.contains("chat-v1") == true)
 
-    private fun chatRequest(tab: TerminalSession, action: ChatAction): JSONObject {
+    private fun chatRequest(tab: TerminalSession, action: ChatAction, active: () -> Boolean = { false }): JSONObject {
         val body = action.body(tab.remoteId)
+        if (action is ChatAction.Terminal) {
+            check(tab.remoteTarget.isEmpty() && tab.remoteId.isEmpty())
+            val original = profiles.firstOrNull { it.id == action.profile } ?: error("原配置不存在，请保留当前对话")
+            body.put("gateway", original.gateway).put("key", store.secret(original.id))
+            return termux.request("/sessions/${tab.id}/chat", "POST", body, 20000, tab.bridgePort)
+        }
+        if (action is ChatAction.Send) uploadChatFiles(tab, action.files, body, active)
         return if (tab.remoteTarget.isNotEmpty()) remoteRequest(tab.remoteTarget, body)
             else termux.request("/sessions/${tab.id}/chat", "POST", body, 8000, tab.bridgePort)
     }
@@ -290,7 +396,10 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         val remote = tab.remoteTarget.isNotEmpty()
         val previous = chat(id)
         if (selectedSession != id || !foreground || !chatOnline(tab) || !previous.accepts(action, remote)) return
+        if (action is ChatAction.Terminal && (!files(tab).available || files(tab).items.isNotEmpty())) return
         val epoch = remoteConnectionEpoch
+        if (action is ChatAction.Send && (!files(tab).available || action.files != files(tab).items ||
+            action.files.isNotEmpty() && !supportsFiles(tab))) return
         val next = previous.begin(action)
         chats[id] = next
         // A user action may supersede a poll. Neither an earlier poll nor a
@@ -299,7 +408,10 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
             val result = try {
                 check(foreground && (!remote || epoch == remoteConnectionEpoch) &&
                     selectedSession == id && sessions.any { it == tab }) { "对话已切换，操作已取消" }
-                val data = chatRequest(tab, action)
+                val data = chatRequest(tab, action) {
+                    foreground && selectedSession == id && (!remote || epoch == remoteConnectionEpoch) &&
+                        sessions.any { it == tab } && chats[id]?.sequence == next.sequence
+                }
                 Result.success(ChatSnapshot.parse(data, tab.remoteId.ifEmpty { id }, remote))
             } catch (e: Exception) { Result.failure(e) }
             main.post {
@@ -308,7 +420,20 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 chats[id] = if (!foreground || remote && epoch != remoteConnectionEpoch) {
                     current.disconnected("正在重新同步")
                 } else try {
-                    current.receive(result.getOrThrow())
+                    val received = current.receive(result.getOrThrow())
+                    if (received.snapshot?.terminal == true && !remote) {
+                        // Same bridge and session ID. No second tab, no input replay.
+                        sessions = sessions.map { if (it == tab) it.copy(isChat = false, localConversation = true,
+                            conversationDraft = received.draft) else it }
+                        chats.remove(id)
+                        saveSessions()
+                        if (selectedSession == id) terminalRevealVersion++
+                        return@post
+                    }
+                    received.also {
+                        if (current.pending != null && received.snapshot?.lastInputId == current.pending.id &&
+                            current.pending.files == files(tab).items) clearFiles(tab)
+                    }
                 } catch (e: Exception) {
                     if (e is java.net.ConnectException && tab.bridgePort == termux.currentPort) needsProbe = true
                     current.disconnected(safeError(e))
@@ -1620,6 +1745,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     }
     fun close(id: String) {
         val closingSession = sessions.firstOrNull { it.id == id } ?: return
+        if (closingSession.isChat && chat(id).switching) { message("正在接续原会话，请稍后再关闭"); return }
         val release = closingSession.isChat && closingSession.remoteTarget.isNotEmpty()
         val owned = release && (chat(id).snapshot?.canWrite == true || chat(id).running == ChatAction.Claim)
         worker.execute {
@@ -1629,6 +1755,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 } else termux.request("/sessions/$id", "DELETE", bridgePort = closingSession.bridgePort)
             }.exceptionOrNull()
             main.post {
+                clearFiles(closingSession)
                 chats.remove(id)
                 sessions = sessions.filterNot { it.id == id }
                 if (selectedSession == id) selectedSession = sessions.lastOrNull()?.id.orEmpty()
@@ -1753,6 +1880,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         }
     }
     override fun onCleared() {
+        attachments.values.forEach { it.clear() }; attachments.clear()
         computerDiscovery.cancel()
         runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
         timer.shutdownNow(); worker.shutdownNow(); inputWorker.shutdownNow()

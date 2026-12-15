@@ -20,6 +20,7 @@ pub(crate) async fn codex_queue_message(
     thread_id: String,
     input_id: String,
     text: String,
+    attachments: Option<Vec<String>>,
 ) -> Result<Value, String> {
     let handle = state
         .terminals
@@ -32,6 +33,7 @@ pub(crate) async fn codex_queue_message(
         thread_id,
         input_id,
         text,
+        attachments: attachments.unwrap_or_default(),
     };
     request.validate()?;
     tauri::async_runtime::spawn_blocking(move || submit(handle, request, None))
@@ -56,6 +58,7 @@ pub(super) fn remote_send(
     tab: &str,
     client: &str,
     payload: &Value,
+    attachments: Vec<String>,
 ) -> Result<Value, String> {
     let revision = payload["revision"]
         .as_str()
@@ -67,6 +70,7 @@ pub(super) fn remote_send(
         input_id: Uuid::parse_str(token)
             .map_err(|_| "消息标识无效")?
             .to_string(),
+        attachments,
         text: payload["text"].as_str().ok_or("消息内容无效")?.to_owned(),
     };
     request.validate()?;
@@ -100,6 +104,7 @@ struct Submission {
     thread_id: String,
     input_id: String,
     text: String,
+    attachments: Vec<String>,
 }
 
 impl Submission {
@@ -109,7 +114,11 @@ impl Submission {
                 return Err("会话或消息标识无效。".into());
             }
         }
-        if self.text.trim().is_empty() || self.text.contains('\0') || self.text.len() > 16_384 {
+        if (self.text.trim().is_empty() && self.attachments.is_empty())
+            || self.attachments.len() > crate::chat_attachments::LIMIT
+            || self.text.contains('\0')
+            || self.text.len() > 16_384
+        {
             return Err("请检查消息内容，单次最多 16 KiB。".into());
         }
         Ok(())
@@ -131,7 +140,8 @@ fn receive(reader: &mut impl BufRead, seq: u64) -> Option<Value> {
         let mut line = Vec::new();
         reader
             .by_ref()
-            .take(1024 * 1024)
+            // Codex may echo the submitted image as a data URL in the ACK.
+            .take(32 * 1024 * 1024)
             .read_until(b'\n', &mut line)
             .ok()?;
         if line.last() != Some(&b'\n') {
@@ -164,10 +174,11 @@ fn exchange(
         return Err("Codex 会话目录不匹配，消息未发送。".into());
     }
     write(json!({"method":"initialized","params":{}})).map_err(|_| UNAVAILABLE)?;
+    let (items, _) = crate::chat_attachments::prepare(&request.text, &request.attachments, true)?;
     verify()?;
     write(json!({"id":2,"method":"thread/queue/add","params":{
         "threadId":request.thread_id,"clientUserMessageId":request.input_id,
-        "input":[{"type":"text","text":request.text,"text_elements":[]}]}}))
+        "input":items}}))
     .map_err(|_| UNCERTAIN)?;
     let result = receive(&mut reader, 2).ok_or(UNCERTAIN)?;
     if result["error"].is_object() {
@@ -299,6 +310,7 @@ mod tests {
 
     fn request() -> Submission {
         Submission {
+            attachments: Vec::new(),
             thread_id: Uuid::new_v4().to_string(),
             input_id: Uuid::new_v4().to_string(),
             text: "你好\n第二行".into(),
@@ -347,6 +359,25 @@ mod tests {
             UNCERTAIN
         );
         assert_eq!(uncertain.as_slice().lines().count(), 3);
+    }
+
+    #[test]
+    fn image_receipt_over_one_megabyte_is_recognized_without_echoing_it() {
+        let req = request();
+        let home = std::env::temp_dir();
+        let response = responses(&home, &req.input_id).replace(
+            "\"id\":\"queued\"",
+            &format!(
+                r#""id":"queued","input":[{{"type":"image","url":"data:image/png;base64,{}"}}]"#,
+                "a".repeat(1_100_000)
+            ),
+        );
+        assert!(response.len() > 1_048_576);
+        let receipt = exchange(Vec::new(), response.as_bytes(), &home, &req, || Ok(())).unwrap();
+        assert_eq!(
+            receipt,
+            json!({"thread_id":req.thread_id, "input_id":req.input_id})
+        );
     }
 
     #[test]

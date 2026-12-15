@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { ArrowDown, ArrowUp, Eye, TerminalSquare } from "lucide-react";
+import { useChatAttachments } from "./ChatAttachments";
 import { Reply } from "./ChatPane";
 import icon from "./assets/harness_codex.png";
 
@@ -95,9 +96,10 @@ interface Pending extends Receipt { text: string }
 
 // Each terminal instance owns its draft. Revalidate the thread when switching back
 // from the terminal, where the TUI can change threads independently of its tab.
-export function ConversationPane({ sessionId, running, active, remoteControl, model, back }: {
+export function ConversationPane({ sessionId, running, active, remoteControl, model, back, inlineTerminal = false, toggleTerminal }: {
   sessionId: string; running: boolean; active: boolean; remoteControl: boolean;
   model: string; back: () => void;
+  inlineTerminal?: boolean; toggleTerminal?: () => void;
 }) {
   const [data, setData] = useState<Transcript | null>();
   const [failed, setFailed] = useState(false);
@@ -157,33 +159,35 @@ export function ConversationPane({ sessionId, running, active, remoteControl, mo
   const latest = data?.messages[data.messages.length - 1]?.id;
   useLayoutEffect(() => {
     if (active && following && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [latest, active, following]);
+  }, [latest, active, following, inlineTerminal]);
   useLayoutEffect(() => {
     if (!field.current) return;
     field.current.style.height = "auto";
     field.current.style.height = field.current.scrollHeight + "px";
-  }, [active, draft, data?.id]);
-  useEffect(() => { if (active) field.current?.focus(); }, [active, data?.id]);
+  }, [active, draft, data?.id, inlineTerminal]);
+  useEffect(() => { if (active && !inlineTerminal) field.current?.focus(); }, [active, data?.id, inlineTerminal]);
 
   const interrupted = data?.phase === "interrupted";
   const known = data?.phase === "completed" || data?.phase === "failed" || data?.phase === "working";
   const tooLong = draft.length > 16384 || new TextEncoder().encode(draft).length > 16384;
-  const canSend = active && running && data?.id && known && draft.trim() && !tooLong &&
+  const files = useChatAttachments(sessionId, active && !inlineTerminal && running && !!data?.id && !writing && !remoteControl, owner.current);
+  const canSend = active && !inlineTerminal && running && data?.id && known && (draft.trim() || files.labels.length > 0) && !tooLong && !files.loading &&
     !remoteControl && !pending && !writing;
   async function send() {
-    if (!canSend || !data || submitting.current) return;
+    if (!canSend || !data || submitting.current || !files.canSubmit()) return;
     submitting.current = true;
     setWriting(true);
     setIssue("");
     const threadId = data.id;
     const inputId = crypto.randomUUID();
     try {
-      const result = await invoke<Receipt>("codex_queue_message", { sessionId, threadId, inputId, text: draft });
+      const result = await invoke<Receipt>("codex_queue_message", { sessionId, threadId, inputId, text: draft, ...files.payload });
       if (owner.current !== threadId) return;
       if (result?.thread_id !== threadId || result.input_id !== inputId) throw new Error();
       setDraft(before => before === draft ? "" : before);
+      files.clear();
       setOverdue(false);
-      setPending({ thread_id: threadId, input_id: inputId, text: draft });
+      setPending({ thread_id: threadId, input_id: inputId, text: [draft, ...files.labels].filter(Boolean).join("\n") });
       setFollowing(true);
     } catch (e) {
       if (owner.current === threadId) setIssue(typeof e === "string" ? e : "未确认是否已排队，请先在原终端核对，避免重复发送。");
@@ -194,7 +198,8 @@ export function ConversationPane({ sessionId, running, active, remoteControl, mo
   }
   if (!active) return null;
   const status = writing ? "正在提交…" : tooLong ? "消息超过 16 KiB" :
-    remoteControl ? "移动端正在控制" : interrupted ? "已中断，请回终端继续" :
+    remoteControl ? "移动端正在控制" : interrupted ? "已中断，请在终端交互中继续" :
+    data?.phase === "awaiting_approval" ? "请在终端交互中核对并选择" :
     !known ? "请在终端确认当前状态" : pending ? "等待原会话接收" :
     data?.phase === "working" ? "处理中 · Enter 排队" : "Enter 发送 · Shift + Enter 换行";
   return <section className="chat-pane" aria-label="终端图形对话">
@@ -209,7 +214,7 @@ export function ConversationPane({ sessionId, running, active, remoteControl, mo
             : <Reply key={row.id} text={row.text} />)}
         </div> : <div className="chat-welcome"><img width="26" src={icon} alt="" />还没有可显示的消息</div>}
       </div>
-      <div className="chat-bottom">
+      {!inlineTerminal && <div className="chat-bottom">
         {!following && <button className="chat-latest" title="回到最新消息" onClick={() => setFollowing(true)}><ArrowDown size={16} /></button>}
         {issue && <p role="alert">{issue}</p>}
         {pending && <div className="chat-queue-notice" role="status">
@@ -220,24 +225,34 @@ export function ConversationPane({ sessionId, running, active, remoteControl, mo
           <button onClick={back}>返回终端</button>
         </div>}
         <div className="chat-composer">
-          <textarea ref={field} value={draft} rows={1} aria-label="对话输入框" placeholder="继续当前对话…"
+          {files.strip}
+          <textarea ref={field} onPaste={files.paste} value={draft} rows={1} aria-label="对话输入框" placeholder="继续当前对话…"
             onChange={e => setDraft(e.currentTarget.value)} onKeyDown={e => {
               if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
               e.preventDefault();
               if (!e.repeat) void send();
             }} />
           <div>
+            {files.button}
             <img width="17" src={icon} alt="" /><span>{model || "Codex"}</span>
             {(!known || remoteControl || issue) && !pending && <button className="chat-reclaim" onClick={back}>返回终端</button>}
             <small role="status">{status}</small>
             <button className="chat-submit" aria-label="发送消息" title="发送至当前终端会话" onClick={() => void send()} disabled={!canSend}><ArrowUp size={19} /></button>
           </div>
         </div>
-      </div>
+      </div>}
     </> : <div className="terminal-empty">
       <Eye size={20} />
       <strong>{!running ? "终端已结束" : failed ? "对话读取失败" : data === undefined ? "正在读取对话…" : "尚未确认当前会话"}</strong>
-      <button onClick={back}><TerminalSquare size={14} />返回终端</button>
+      {!inlineTerminal && <button onClick={back}><TerminalSquare size={14} />返回终端</button>}
+    </div>}
+    {toggleTerminal && running && <div className="chat-terminal-toggle">
+      <button className="chat-terminal-button" aria-expanded={inlineTerminal} onClick={toggleTerminal}>
+        <TerminalSquare size={14} />{inlineTerminal ? "收起终端" : "终端交互"}
+      </button>
+      <span>{inlineTerminal
+        ? remoteControl ? "在下方终端输入将收回移动端控制。" : "请核对下方原终端的选项，按提示确认或拒绝。"
+        : "展开原终端，处理确认、拒绝和其他交互"}</span>
     </div>}
   </section>;
 }

@@ -28,6 +28,8 @@ struct ChatSnapshot: Codable, Equatable, Sendable {
     var revision = ""
     var thread_id = ""
     var last_input_id = ""
+    var rejected_input_id: String?
+    var finished_turn_id: String?
     var closed = false
 
     var busy: Bool { phase == .working || phase == .approval }
@@ -47,16 +49,16 @@ struct ChatSnapshot: Codable, Equatable, Sendable {
 
 enum ChatAction: Equatable, Sendable {
     static let textLimit = 16_384
-    case send(id: String, text: String)
+    case send(id: String, text: String, attachments: [ChatAttachment] = [])
     case stop(turn: String)
     case decision(request: String, allow: Bool)
 
     // Only these fields may cross the SSH -> harness boundary.
-    static func parse(_ request: [String: Any]) throws -> Self {
+    static func parse(_ request: [String: Any], resolved: [ChatAttachment] = []) throws -> Self {
         switch request["action"] as? String {
         case "send":
             if let id = request["input_id"] as? String, let text = request["text"] as? String {
-                return .send(id: id, text: text)
+                return .send(id: id, text: text, attachments: resolved)
             }
         case "stop":
             if let turn = request["turn_id"] as? String { return .stop(turn: turn) }
@@ -72,14 +74,18 @@ enum ChatAction: Equatable, Sendable {
 
     func line(for snapshot: ChatSnapshot) throws -> Data {
         guard !snapshot.closed else { throw RemoteWorkbenchError.invalid("对话已结束。") }
-        let payload: [String: Any]
+        var payload: [String: Any]
         switch self {
-        case .send(let id, let text):
+        case .send(let id, let text, let attachments):
             guard snapshot.canSend, UUID(uuidString: id) != nil, id != snapshot.last_input_id,
-                  text.utf8.count <= Self.textLimit, !text.contains("\0"), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                  text.utf8.count <= Self.textLimit, !text.contains("\0"), (!attachments.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) else {
                 throw RemoteWorkbenchError.invalid("当前无法发送，请检查会话状态和消息长度。")
             }
+            try ChatAttachment.validate(attachments)
             payload = ["action": "send", "input_id": id, "text": text]
+            if !attachments.isEmpty {
+                payload["attachments"] = attachments.map { ["kind": $0.kind.rawValue, "path": $0.path] }
+            }
         case .stop(let turn):
             guard snapshot.canStop && turn == snapshot.turn_id else {
                 throw RemoteWorkbenchError.invalid("该轮对话已结束或已切换。")
@@ -99,7 +105,7 @@ enum ChatAction: Equatable, Sendable {
     func acknowledged(by state: ChatSnapshot) -> Bool {
         if state.closed || state.phase == .failed { return true }
         switch self {
-        case .send(let id, _): return state.last_input_id == id
+        case .send(let id, _, _): return state.last_input_id == id || state.rejected_input_id == id
         case .stop(let turn): return !state.busy || state.turn_id != turn
         case .decision(let id, _): return state.approval?.id != id
         }
@@ -131,6 +137,7 @@ extension TerminalLaunchSpec {
     @Published private(set) var pending: ChatAction?
     @Published private(set) var localError = ""
     @Published var draft = ""
+    @Published var attachments: [ChatAttachment] = []
     private(set) var lastUpdate = Date()
     private var process: Process?
     private var writer: FileHandle?
@@ -209,8 +216,9 @@ extension TerminalLaunchSpec {
     private func receive(_ next: ChatSnapshot) {
         guard !snapshot.closed else { return }
         if let pending, pending.acknowledged(by: next) || (!next.error.isEmpty && next.error != snapshot.error) {
-            if pendingLocal, case let .send(id, text) = pending, next.last_input_id == id, draft == text {
-                draft = ""
+            if pendingLocal, case let .send(id, text, files) = pending, next.last_input_id == id {
+                if draft == text { draft = "" }
+                attachments.removeAll { files.contains($0) }
             }
             self.pending = nil
         }
@@ -220,7 +228,16 @@ extension TerminalLaunchSpec {
 
     var canSendDraft: Bool {
         snapshot.canSend && pending == nil && draft.utf8.count <= ChatAction.textLimit && !draft.contains("\0") &&
-            !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            (!attachments.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    var terminalBlocker: String? {
+        if snapshot.closed { return "图形对话已结束，可从历史记录恢复。" }
+        if lease.hasRemoteControl { return "请先收回移动端的输入控制。" }
+        if pending != nil || !snapshot.canSend { return "请先完成当前操作或停止本轮。" }
+        if !draft.isEmpty || !attachments.isEmpty { return "请先发送或清空草稿和附件。" }
+        if snapshot.finished_turn_id?.isEmpty != false { return "请先完成一轮对话，保存会话记录。" }
+        return nil
     }
 
     func perform(_ action: ChatAction) {
@@ -240,7 +257,7 @@ extension TerminalLaunchSpec {
         let data = try action.line(for: snapshot)
         if let client {
             var inputID: String?
-            if case .send(let id, _) = action { inputID = id }
+            if case .send(let id, _, _) = action { inputID = id }
             guard try lease.requireControl(client, inputID: inputID) else {
                 throw RemoteWorkbenchError.invalid("此消息已经提交，请刷新对话。")
             }
@@ -261,7 +278,7 @@ extension TerminalLaunchSpec {
         }
     }
 
-    func remote(_ request: [String: Any], sessionID: String, client: String) async throws -> [String: Any] {
+    func remote(_ request: [String: Any], sessionID: String, client: String, uploads: RemoteAttachments? = nil) async throws -> [String: Any] {
         guard !client.isEmpty else { throw RemoteWorkbenchError.invalid("控制端标识无效。") }
         switch request["action"] as? String {
         case "state": break
@@ -273,7 +290,11 @@ extension TerminalLaunchSpec {
             objectWillChange.send()
             lease.claim(client)
         default:
-            let action = try ChatAction.parse(request)
+            guard lease.controlsInput(client) else {
+                throw RemoteWorkbenchError.invalid("请先接管会话输入。")
+            }
+            let files = try RemoteAttachments.resolve(request, store: uploads, session: sessionID, owner: client)
+            let action = try ChatAction.parse(request, resolved: files)
             try submit(action, client: client)
             // Usually the acknowledgement follows in milliseconds. Never resend on timeout.
             for _ in 0..<50 where pending == action {

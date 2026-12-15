@@ -1003,6 +1003,12 @@ private fun usageCompact(value: UsageSummary): String = if (value.inputTokens ==
     val supportsConversation = session.localConversation || currentRemote && session.client == "codex" && (
         model.remoteWorkbench?.capabilities?.contains("conversation") ?: session.conversationOpen)
     val conversation = supportsConversation && session.conversationOpen
+    var terminalExpanded by remember(session.id, conversation) { mutableStateOf(false) }
+    fun expandTerminal(show: Boolean) {
+        // A recreated WebView must never replay a paste or reopen the keyboard.
+        pasteRequest = 0; copyRequest = 0; bottomRequest = 0; scrollRequest = 0; keyboardRequest = 0
+        terminalExpanded = show
+    }
     fun switchView(show: Boolean, reply: Boolean = false) {
         // Remounting the terminal must not repeat an earlier paste or shortcut.
         pasteRequest = 0; copyRequest = 0; bottomRequest = 0; scrollRequest = 0
@@ -1055,21 +1061,32 @@ private fun usageCompact(value: UsageSummary): String = if (value.inputTokens ==
             }
         }
         if (conversation) {
-            if (session.localConversation) {
-                TextButton(onClick = { switchView(false) }, enabled = !session.transferringDraft) { Text("返回终端") }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                if (session.localConversation) {
+                    TextButton(onClick = { switchView(false) }, enabled = !session.transferringDraft) { Text("返回终端") }
+                }
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = { expandTerminal(!terminalExpanded) },
+                    enabled = !session.transferringDraft && session.exitCode == null) {
+                    Text(if (terminalExpanded) "收起原终端" else "展开原终端")
+                }
             }
-            TerminalConversationPane(model, session, { switchView(false) }, Modifier.weight(1f).fillMaxWidth())
-            return@Column
+            TerminalConversationPane(model, session, { switchView(false) }, terminalExpanded, { expandTerminal(true) },
+                Modifier.weight(if (terminalExpanded) .7f else 1f).fillMaxWidth())
+            if (!terminalExpanded) return@Column
+            HorizontalDivider()
         }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (session.localConversation && session.exitCode == null) {
+            if (!conversation && session.localConversation && session.exitCode == null) {
                 TextButton(onClick = { switchView(true) }, modifier = Modifier.height(38.dp)) { Text("对话") }
             }
-            if (session.client in agentClients) ActionIcon(R.drawable.ic_tune, "思考强度", session.canWrite && session.exitCode == null) { model.selectedSession = session.id; reasoningOpen = true }
-            ActionIcon(R.drawable.ic_copy, "复制文本") { copyRequest++ }
-            ActionIcon(R.drawable.ic_paste, "粘贴", session.canWrite) { pasteRequest++ }
+            if (!conversation && session.client in agentClients) ActionIcon(R.drawable.ic_tune, "思考强度", session.canWrite && session.exitCode == null) { model.selectedSession = session.id; reasoningOpen = true }
+            if (!conversation) {
+                ActionIcon(R.drawable.ic_copy, "复制文本") { copyRequest++ }
+                ActionIcon(R.drawable.ic_paste, "粘贴", session.canWrite) { pasteRequest++ }
+            }
             ActionIcon(R.drawable.ic_keyboard, "键盘", session.canWrite) { keyboardRequest++ }
-            listOf("回车" to "\r", "↑" to "\u001b[A", "↓" to "\u001b[B", "←" to "\u001b[D", "→" to "\u001b[C", "Esc" to "\u001b", "Tab" to "\t", "Ctrl+C" to "\u0003").forEach { (title, value) ->
+            listOf("回车" to "\r", "↑" to "\u001b[A", "↓" to "\u001b[B", "Esc" to "\u001b", "←" to "\u001b[D", "→" to "\u001b[C", "Tab" to "\t", "Ctrl+C" to "\u0003").forEach { (title, value) ->
                 TextButton(onClick = { model.send(session.id, value) }, enabled = session.canWrite, contentPadding = PaddingValues(horizontal = 7.dp), modifier = Modifier.height(38.dp).widthIn(min = 40.dp)) { Text(title, fontSize = 11.sp) }
             }
             TextButton(onClick = { scrollRequest-- }, contentPadding = PaddingValues(horizontal = 7.dp), modifier = Modifier.height(38.dp).widthIn(min = 40.dp)) { Text("上翻", fontSize = 11.sp) }
@@ -1175,7 +1192,7 @@ private class TerminalCursor(var serial: Long = 0, var fontDelta: Int = 0, var s
         browser.removeJavascriptInterface("Workbench"); browser.destroy()
     } }
     LaunchedEffect(ready, session.canWrite) {
-        if (ready && session.canWrite) {
+        if (ready && session.canWrite && !session.conversationOpen) {
             browser.requestFocus()
             browser.evaluateJavascript("window.focusTerminal()", null)
             context.getSystemService(android.view.inputmethod.InputMethodManager::class.java).restartInput(browser)

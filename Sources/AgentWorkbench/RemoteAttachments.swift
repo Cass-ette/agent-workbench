@@ -51,3 +51,25 @@ final class RemoteAttachments {
         uploads.removeValue(forKey: id)
     }
 }
+
+extension RemoteAttachments {
+    /// Wire requests may refer only to completed uploads in this lease and tab.
+    static func resolve(_ request: [String: Any], store: RemoteAttachments?, session: String, owner: String) throws -> [ChatAttachment] {
+        guard request["attachments"] == nil else {
+            throw RemoteWorkbenchError.invalid("请先上传附件。")
+        }
+        guard let raw = request["attachment_ids"] else { return [] }
+        guard let ids = raw as? [String], ids.count <= ChatAttachment.limit, Set(ids).count == ids.count,
+              let store else { throw RemoteWorkbenchError.invalid("附件列表无效。") }
+        return try ids.map { id in
+            let path = try store.path(id: id, session: session, owner: owner)
+            let file = URL(fileURLWithPath: path)
+            guard file.resolvingSymlinksInPath() == store.root.resolvingSymlinksInPath().appendingPathComponent(file.lastPathComponent),
+                  let upload = store.uploads[id],
+                  try file.resourceValues(forKeys: [.fileSizeKey]).fileSize == upload.total else {
+                throw RemoteWorkbenchError.invalid("附件已变化，请重新上传。")
+            }
+            return try ChatAttachment.local(file)
+        }
+    }
+}

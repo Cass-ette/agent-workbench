@@ -109,6 +109,15 @@ impl Uploads {
             .ok_or("附件尚未传输完成")?;
         Ok(upload.path.to_string_lossy().into_owned())
     }
+    fn resolve(&self, request: &Value, session: &str, owner: &str) -> Result<Vec<String>, String> {
+        if request.get("attachments").is_some() {
+            return Err("远程附件须先上传到当前会话。".into());
+        }
+        let Some(ids) = request.get("attachment_ids") else { return Ok(vec![]); };
+        let ids = ids.as_array().filter(|ids| ids.len() <= crate::chat_attachments::LIMIT)
+            .ok_or("附件列表无效，最多 8 个附件。")?;
+        ids.iter().map(|id| self.path(id.as_str().ok_or("附件标识无效")?, session, owner)).collect()
+    }
     fn cancel(&mut self, id: &str, session: &str, owner: &str) {
         if self
             .files
@@ -464,7 +473,7 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
         let config = state.config.lock().map_err(|_| "配置不可用")?.clone();
         let sessions = session_rows(&state)?;
         return Ok(
-            json!({"schema":1,"platform":"windows","clients":["claude","codex","agy"],"capabilities":["sessions","observe","conversation","conversation-send","chat-v1","launch","system-cli","official-codex","history","history-archive","history-projects","history-project-archive","reasoning-effort","models","attachments"],
+            json!({"schema":1,"platform":"windows","clients":["claude","codex","agy"],"capabilities":["sessions","observe","conversation","conversation-send","chat-v1","chat-attachments-v1","launch","system-cli","official-codex","history","history-archive","history-projects","history-project-archive","reasoning-effort","models","attachments"],
             "profiles":config.profiles,"workspace":config.workspace,"workspaces":[],"profile_id":config.selected_profile_id,
             "client":config.client,"model":config.model,"permissions":config.remote_permissions,"sessions":sessions}),
         );
@@ -639,7 +648,26 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
     }
     let id = text("session_id");
     if op == "chat" {
-        return crate::chat::action(&state, id, &request, Some(client_id));
+        let mut body = request.clone();
+        if text("action") == "send" {
+            let paths = state.remote_uploads.lock().map_err(|_| "附件状态不可用")?
+                .resolve(&request, id, client_id)?;
+            body["attachments"] = json!(paths);
+        }
+        return crate::chat::action(&state, id, &body, Some(client_id));
+    }
+    if matches!(op, "attachment" | "attachment-cancel") {
+        let chat = state.chats.lock().map_err(|_| "会话不可用")?.get(id).cloned();
+        if let Some(chat) = chat {
+            if op == "attachment" {
+                chat.require_upload_control(client_id)?;
+                return state.remote_uploads.lock().map_err(|_| "附件状态不可用")?
+                    .receive(root.join("attachments/remote"), &request, id, client_id);
+            }
+            state.remote_uploads.lock().map_err(|_| "附件状态不可用")?
+                .cancel(text("upload_id"), id, client_id);
+            return Ok(json!({"ok":true}));
+        }
     }
     if op == "output" {
         let output = state
@@ -671,7 +699,9 @@ fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
         if !controls {
             return Err("请先接续并控制这条电脑会话。".into());
         }
-        return crate::terminal_queue::remote_send(handle, id, client_id, &request);
+        let paths = state.remote_uploads.lock().map_err(|_| "附件状态不可用")?
+            .resolve(&request, id, client_id)?;
+        return crate::terminal_queue::remote_send(handle, id, client_id, &request, paths);
     }
     let mut replay = handle.replay.lock().map_err(|_| "终端输出不可用")?;
     match op {
@@ -820,6 +850,8 @@ mod tests {
                 .receive(root.clone(), &request, "other", "phone")
                 .is_err()
         );
+        let refs = json!({"attachment_ids":[id]});
+        assert!(uploads.resolve(&refs, "session", "phone").is_err());
         request["offset"] = json!(2);
         request["data"] = json!(STANDARD.encode([3, 4]));
         assert_eq!(
@@ -830,6 +862,10 @@ mod tests {
         );
         let path = PathBuf::from(uploads.path(&id, "session", "phone").unwrap());
         assert_eq!(path.parent().unwrap(), root);
+        assert_eq!(uploads.resolve(&refs, "session", "phone").unwrap(), vec![path.to_string_lossy()]);
+        assert!(uploads.resolve(&refs, "session", "other").is_err());
+        assert!(uploads.resolve(&refs, "other", "phone").is_err());
+        assert!(uploads.resolve(&json!({"attachments":["C:/invalid"]}), "session", "phone").is_err());
         assert_eq!(fs::read(&path).unwrap(), vec![1, 2, 3, 4]);
         assert!(uploads.path(&id, "other", "phone").is_err());
         fs::remove_dir_all(root).unwrap();

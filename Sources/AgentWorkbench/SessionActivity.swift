@@ -10,6 +10,7 @@ struct TranscriptRequest: Encodable {
     let workspace: String
     let source: String?
     let fork: String?
+    var checkInteraction: Bool?
 
     @MainActor init?(_ session: TerminalSession) {
         guard session.isRunning, session.client == .codex, session.chat == nil,
@@ -28,11 +29,12 @@ struct TranscriptTarget: Decodable, Equatable, Sendable {
     let path: String
     let id: String
     var live: Bool?
+    var interaction: ConversationPhase?
 }
 
 struct VerifiedTranscript: Equatable, Sendable {
     let id: String
-    let snapshot: ConversationSnapshot
+    var snapshot: ConversationSnapshot
 }
 
 struct TranscriptWatch: Equatable, Sendable {
@@ -116,7 +118,14 @@ struct SessionActivity: Equatable {
     var unread = false
     var output: Date?
     var lastActivity: Date? { transcript?.snapshot.lastActivity ?? output }
-    var phase: ConversationPhase { chatPhase ?? transcript?.snapshot.phase ?? .unknown }
+    var phase: ConversationPhase {
+        if let chatPhase { return chatPhase }
+        if let watch, watch.target.id == transcript?.id,
+           let hint = watch.target.interaction, hint == .awaitingApproval || hint == .awaitingReply {
+            return hint
+        }
+        return transcript?.snapshot.phase ?? .unknown
+    }
     var needsAttention: Bool { unread || phase == .awaitingApproval || phase == .awaitingReply }
 
     mutating func update(_ current: VerifiedTranscript?, openedAt: Date, viewed: Bool) {

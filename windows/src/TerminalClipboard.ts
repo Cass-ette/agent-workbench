@@ -1,6 +1,6 @@
 const maxBytes = 20 * 1024 * 1024;
 
-async function pngBytes(file: File): Promise<number[]> {
+export async function pngBytes(file: File): Promise<number[]> {
   if (file.size > maxBytes) throw new Error("截图超过 20 MB，请保存文件后再拖入。");
   if (file.type === "image/png") return Array.from(new Uint8Array(await file.arrayBuffer()));
   const bitmap = await createImageBitmap(file);

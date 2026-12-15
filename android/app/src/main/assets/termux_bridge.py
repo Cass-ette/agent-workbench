@@ -440,6 +440,8 @@ def launch_spec(payload, home=None, bundle=None, conversation=None):
         # A unique one-use file survives proot's environment clearing. The guest
         # reads and removes it before launching, so no key enters argv/profile.d.
         launch_file = config / ("launch-" + uuid.uuid4().hex + ".json")
+        if conversation is not None and conversation.get("home"):
+            conversation["launch_file"] = launch_file
         private_write(launch_file, json.dumps({"args": args, "workspace": str(workspace), "chat": chat,
             "history_seed": str(seed) if seed else None,
             "tools_root": str(tool_root), "client": client, "agent_home": str(config),
@@ -465,9 +467,13 @@ def launch_spec(payload, home=None, bundle=None, conversation=None):
 
 
 class Session:
-    def __init__(self, payload, bundle=None):
-        self.conversation = {}
-        args, env, workspace = launch_spec(payload, bundle=bundle, conversation=self.conversation)
+    def __init__(self, payload, bundle=None, *, prepared=None):
+        if prepared is None:
+            self.conversation = {}
+            args, env, workspace = launch_spec(payload, bundle=bundle, conversation=self.conversation)
+        else:
+            (args, env, workspace), self.conversation = prepared
+        self.resumed_thread = payload.get("history_id") if prepared is not None else None
         self.id = uuid.uuid4().hex
         self.lock = threading.Lock()
         self.output, self.base, self.exit_code = bytearray(), 0, None
@@ -545,12 +551,20 @@ class ChatSession:
     PHASES = ("starting", "idle", "working", "approval", "failed", "interrupted")
 
     def __init__(self, payload, bundle):
+        from chat_uploads import ChatUploads
+        self.uploads = ChatUploads(vm=payload.get("environment") == "vm")
         if payload.get("chat") is not True:
             raise ValueError("缺少图形对话标识")
         args, env, workspace = launch_spec(payload, bundle=bundle)
         # Both launch paths end in the one-use config. Also remove it when
         # proot/VM setup fails before the guest reads it.
         self.launch_file = Path(args[-1])
+        # Preserve launch choices, never a second copy of the credential.
+        self.terminal_profile = "" if self.uploads.vm else payload.get("profile_id") or ""
+        self.original = {k: payload[k] for k in ("profile_id", "model", "gateway", "codex_compatibility",
+                                                 "permission_mode", "reasoning_effort") if k in payload}
+        self.original["workspace"] = workspace
+        self.sent_id = ""
         self.id = uuid.uuid4().hex
         self.changed = threading.Condition()
         self.writer = threading.Lock()
@@ -584,6 +598,8 @@ class ChatSession:
                         continue
                     with self.changed:
                         self.state = value
+                        if value.get("rejected_input_id") == self.sent_id:
+                            self.sent_id = value["last_input_id"]
                         self.changed.notify_all()
         finally:
             with self.changed:
@@ -595,11 +611,62 @@ class ChatSession:
             self.stop()
             self.exit_code = self.process.wait()
 
+    def snapshot(self):
+        return dict(self.state, session_id=self.id, chat_attachments=True, terminal_profile=self.terminal_profile)
+
+    def to_terminal(self, payload, bundle):
+        """Prepare an exact Debian resume before retiring the only chat writer."""
+        import session_history
+        with self.writer:
+            with self.changed:
+                state = self.state
+                thread = state.get("thread_id")
+                if (not self.terminal_profile or self.stopped or state["closed"] or not thread
+                        or payload.get("thread_id") != thread or payload.get("revision") != state["revision"]
+                        or state["phase"] not in ("idle", "failed", "interrupted") or state["turn_id"]
+                        or state.get("approval") or self.sent_id != state.get("last_input_id")
+                        or self.uploads.pending):
+                    raise HistoryUnavailable("会话已变化或仍有待处理的操作，请刷新后重试")
+            home = self.launch_file.parent
+            history = [row for row in session_history.scan_history([(home, "", "")], [], workspace=self.original["workspace"])
+                       if row["id"] == thread]
+            if len(history) != 1 or not state.get("last_input_id"):
+                raise HistoryUnavailable("未找到唯一的原对话记录，请先完成一轮对话")
+            if payload.get("gateway") != self.original["gateway"]:
+                raise HistoryUnavailable("原网关已变化，请保留当前对话")
+            fingerprint = history[0].get("_key_fingerprint")
+            if (not fingerprint or not isinstance(payload.get("key"), str)
+                    or fingerprint != session_history.key_fingerprint(payload["key"])):
+                raise HistoryUnavailable("无法确认仍在使用原调用配置，请保留当前对话")
+            # 'original' requires matching profile, key fingerprint, model and
+            # directory. Never fork or resume whichever session ran last.
+            launch = dict(self.original, client="codex", mode="resume", history_action="original",
+                          history_id=thread, history_ref=history[0]["history_ref"], key=payload.get("key"))
+            conversation = {}
+            spec = launch_spec(launch, bundle=bundle, conversation=conversation)
+            try:
+                with self.changed:
+                    if (self.state is not state or self.stopped or conversation.get("home") != home.resolve()
+                            or not conversation.get("launch_file")):
+                        raise HistoryUnavailable("无法确认原会话或 Debian 环境，请刷新后重试")
+                    self.stop()
+                if self.process.wait(timeout=6) != 0:
+                    raise HistoryUnavailable("图形进程未正常退出，未启动第二个进程，请核对历史")
+                terminal = Session(launch, prepared=(spec, conversation))
+                terminal.id = self.id
+                return terminal
+            except Exception as error:
+                if conversation.get("launch_file"):
+                    conversation["launch_file"].unlink(missing_ok=True)
+                if isinstance(error, (subprocess.TimeoutExpired, OSError)):
+                    raise HistoryUnavailable("终端未启动，请检查运行环境后从历史恢复") from None
+                raise
+
     def action(self, payload):
         operation = payload.get("action")
         if operation == "state":
             with self.changed:
-                return dict(self.state, session_id=self.id)
+                return self.snapshot()
         # Never forward generic JSON-RPC, terminal bytes, or arbitrary fields.
         with self.writer:
             with self.changed:
@@ -608,15 +675,23 @@ class ChatSession:
                     raise HistoryUnavailable("该对话已经结束")
                 if operation == "send":
                     text, identity = payload.get("text"), payload.get("input_id")
-                    if (not isinstance(text, str) or not text.strip() or len(text.encode()) > 16384
+                    ids = payload.get("attachment_ids", [])
+                    if ("attachments" in payload or not isinstance(text, str) or "\0" in text or
+                            not (text.strip() or ids) or len(text.encode()) > 16384
                             or not isinstance(identity, str) or str(uuid.UUID(identity)) != identity.lower()):
                         raise ValueError("消息无效")
                     if identity == state["last_input_id"]:
-                        return dict(state, session_id=self.id)
+                        return self.snapshot()
                     if state["phase"] not in ("idle", "failed", "interrupted") or state["turn_id"]:
                         raise HistoryUnavailable("当前对话还未准备好，请等待本轮结束")
                     request = dict(action=operation, text=text, input_id=identity)
-                    def accepted(): return self.state["last_input_id"] == identity
+                    attachments = self.uploads.resolve(ids)
+                    if attachments:
+                        request["attachments"] = attachments
+                        for key in ids:
+                            self.uploads.pending.pop(key)
+                    self.sent_id = identity
+                    def accepted(): return identity in (self.state["last_input_id"], self.state.get("rejected_input_id"))
                 elif operation == "stop":
                     turn = payload.get("turn_id")
                     if not turn or turn != state["turn_id"] or state["phase"] not in ("working", "approval"):
@@ -637,7 +712,7 @@ class ChatSession:
             with self.changed:
                 # Never retry a write. A slow guest may acknowledge on a later poll.
                 self.changed.wait_for(lambda: self.stopped or self.state["closed"] or accepted(), timeout=.8)
-                return dict(self.state, session_id=self.id)
+                return self.snapshot()
 
     def stop(self):
         with self.changed:
@@ -735,6 +810,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "POST":
                 length = int(self.headers.get("Content-Length", 0))
                 limit = 1024 * 1024 if uri.path.startswith("/remote/") and uri.path.endswith("/rpc") else MAX_REQUEST
+                if re.fullmatch(r"/sessions/[0-9a-f]{32}/attachment", uri.path):
+                    limit = 192 * 1024
                 if not 0 <= length <= limit: return self.reply(413, {"error": "请求过大"})
                 payload = json.loads(self.rfile.read(length) or b"{}")
                 if not isinstance(payload, dict): raise ValueError("请求格式错误")
@@ -867,6 +944,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, result)
             if uri.path == "/sessions" and self.command == "POST":
                 with self.server.guard:
+                    if (payload.get("client") == "codex" and payload.get("history_action") == "original"
+                            and payload.get("history_id")):
+                        thread = payload["history_id"]
+                        for existing in self.server.sessions.values():
+                            if existing.exit_code is None and (getattr(existing, "resumed_thread", None) == thread
+                                    or isinstance(existing, ChatSession) and existing.state.get("thread_id") == thread):
+                                raise HistoryUnavailable("原会话已在运行，请切回对应标签")
                     if sum(s.exit_code is None for s in self.server.sessions.values()) >= 8:
                         return self.reply(409, {"error": "最多同时运行 8 个终端"})
                     session_class = ChatSession if payload.get("chat") is True else Session
@@ -888,15 +972,37 @@ class Handler(BaseHTTPRequestHandler):
                     if directory.is_dir() and not any(directory.iterdir()):
                         directory.rmdir()
                 return self.reply(200, {"ok": True})
-            match = re.fullmatch(r"/sessions/([0-9a-f]{32})(/input|/resize|/terminate|/chat|/conversation)?", uri.path)
+            match = re.fullmatch(r"/sessions/([0-9a-f]{32})(/input|/resize|/terminate|/chat|/conversation|/attachment)?", uri.path)
             if not match: return self.reply(404, {"error": "接口不存在"})
             session = self.server.sessions.get(match.group(1))
+            if self.command == "POST" and match.group(2) == "/chat" and payload.get("action") in ("state", "terminal"):
+                # Only serialize chat transitions. Other PTYs must keep polling,
+                # resizing and accepting input while the helper exits.
+                with self.server.guard:
+                    session = self.server.sessions.get(match.group(1))
+                    if isinstance(session, ChatSession) and payload.get("action") == "terminal":
+                        session = session.to_terminal(payload, self.server.bundle)
+                        self.server.sessions[session.id] = session
+                # Reconcile a lost handoff reply via the same tab ID.
+                if isinstance(session, Session) and session.resumed_thread:
+                    return self.reply(200, dict(session_id=session.id, terminal=True,
+                                                thread_id=session.resumed_thread))
             if session is None: return self.reply(404, {"error": "终端不存在，Termux 可能已重启"})
             if isinstance(session, ChatSession):
+                if self.command == "POST" and match.group(2) == "/attachment":
+                    with session.writer:
+                        if session.stopped or session.state["closed"]:
+                            raise HistoryUnavailable("该对话已经结束")
+                        try:
+                            return self.reply(200, session.uploads.receive(payload))
+                        except subprocess.SubprocessError:
+                            raise HistoryUnavailable("未能传输附件至 Linux VM，请检查连接") from None
                 if self.command == "POST" and match.group(2) == "/chat":
                     return self.reply(200, session.action(payload))
                 if self.command == "DELETE" and not match.group(2):
                     with self.server.guard:
+                        if self.server.sessions.get(session.id) is not session:
+                            raise HistoryUnavailable("会话类型已变化，请刷新后重试")
                         self.server.sessions.pop(session.id, None)
                     session.stop()
                     return self.reply(200, {"stopping": True})

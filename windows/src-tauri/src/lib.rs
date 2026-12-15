@@ -3,6 +3,7 @@ mod history;
 mod transcript;
 mod live_session;
 mod terminal_queue;
+pub mod external_resume;
 #[cfg(any(windows, test))]
 mod conpty;
 mod agy;
@@ -10,6 +11,7 @@ mod official;
 mod remote;
 mod discovery;
 mod attachments;
+mod chat_attachments;
 mod pricing;
 mod reasoning;
 #[cfg(windows)]
@@ -211,6 +213,7 @@ struct ExitNotice {
 }
 
 struct TerminalHandle {
+    external: external_resume::Guards,
     conversation: live_session::View,
     replay: Arc<Mutex<remote::Replay>>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
@@ -774,9 +777,18 @@ async fn assign_history_project(app: tauri::AppHandle, history_ref: String, proj
 
 #[tauri::command(async)]
 fn start_terminal(
+    request: StartTerminalRequest,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<TerminalInfo, String> {
+    start_terminal_inner(request, app, state, None)
+}
+
+fn start_terminal_inner(
     mut request: StartTerminalRequest,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
+    handoff: Option<chat::Handoff>,
 ) -> Result<TerminalInfo, String> {
     if request.chat && (request.client != "codex" || request.session_mode != "new" ||
         request.history_ref.is_some() || request.history_id.is_some() || request.history_action.is_some()) {
@@ -798,20 +810,30 @@ fn start_terminal(
     let config_root = app.path().app_config_dir().map_err(|error| error.to_string())?;
     let original = request.history_action.as_deref() == Some("original");
     let force_fork = request.history_action.as_deref() == Some("fork");
-    let source = match (&request.history_ref, &request.history_id) {
-        (None, None) if !original && !force_fork => None,
-        (Some(reference), Some(id)) if request.session_mode == "resume" => {
-            Some(history::scan_project(&config_root, &workspace).into_iter().find(|entry| {
-                entry.history_ref == *reference && entry.id == *id && entry.client == request.client
-            }).ok_or("在原项目目录找不到这条会话，请刷新对话历史")?)
+    let source = if let Some(transfer) = &handoff {
+        let row = transfer.source(&config_root)?;
+        request.history_ref = Some(row.history_ref.clone());
+        Some(row)
+    } else {
+        match (&request.history_ref, &request.history_id) {
+            (None, None) if !original && !force_fork => None,
+            (Some(reference), Some(id)) if request.session_mode == "resume" => {
+                Some(history::scan_project(&config_root, &workspace).into_iter().find(|entry| {
+                    entry.history_ref == *reference && entry.id == *id && entry.client == request.client
+                }).ok_or("在原项目目录找不到这条会话，请刷新对话历史")?)
+            }
+            _ => return Err("历史会话标识无效".into()),
         }
-        _ => return Err("历史会话标识无效".into()),
     };
-    if let Some(entry) = source.as_ref().filter(|_| original) {
+    if let Some(entry) = source.as_ref().filter(|_| original && handoff.is_none()) {
         if let Some(info) = chat::running(&state, entry)? { return Ok(info); }
     }
     if original {
         let entry = source.as_ref().ok_or("缺少原对话")?;
+        if entry.client == "codex" && state.remote_sessions.lock().map_err(|_| "会话状态不可用")?.values()
+            .any(|row| row["running"] == true && row["history_ref"] == entry.history_ref) {
+            return Err("这条对话已在终端运行，请从运行列表切回。".into());
+        }
         if entry.scope == "global" {
             // The system launcher acquires the update guard itself.
             drop(closing);
@@ -822,7 +844,7 @@ fn start_terminal(
         request.agy_protocol.clone_from(&entry.agy_protocol);
     }
     if request.profile_id == official::PROFILE || (original && source.as_ref().is_some_and(|row| row.scope == "official")) {
-        return official::launch(&config_root, workspace, request, source, app, &state);
+        return official::launch(&config_root, workspace, request, source, app, &state, handoff);
     }
     if request.model.trim().is_empty() {
         return Err(if original { "无法识别原模型，可从当前项目的历史创建分支" } else { "请选择模型" }.into());
@@ -933,7 +955,13 @@ fn start_terminal(
             .map(|arg| quote_powershell(arg))
             .collect::<Vec<_>>()
             .join(" ");
-        format!("& 'codex' {command_args}")
+        if handoff.is_some() {
+            let context = official::Context::for_home(selected_home.clone())?;
+            let cli = quote_powershell(&context.cli.to_string_lossy());
+            format!("& {cli} {command_args}")
+        } else {
+            format!("& 'codex' {command_args}")
+        }
     } else if request.client == "claude" {
         let claude_home = selected_home.clone();
         fs::create_dir_all(&claude_home)
@@ -1038,6 +1066,9 @@ fn start_terminal(
     let watch = (info.client == "codex").then(|| live_session::Watch::new(
         selected_home, workspace, source.as_ref().map(|entry| entry.id.as_str()), needs_fork,
     ));
+    if let Some(transfer) = handoff {
+        transfer.stop(&state, source.as_ref().ok_or("缺少原对话")?)?;
+    }
     launch_terminal(shell, command_text, source.is_none(), !restoring, info, watch, app, &state)
 }
 
@@ -1108,7 +1139,12 @@ fn launch_terminal(
     state: &AppState,
 ) -> Result<TerminalInfo, String> {
     let mut terminals = state.terminals.lock().map_err(|_| "终端会话锁异常")?;
-    let (handle, reader, mut child) = spawn_terminal(shell, &command, load_profiles, keep_shell)?;
+    let guards = external_resume::Guards::default();
+    if let Some(id) = watch.as_ref().and_then(|w| w.original_id()) {
+        guards.hold(state.config_path.parent().ok_or("工作台目录无效")?, id)?;
+    }
+    let (mut handle, reader, mut child) = spawn_terminal(shell, &command, load_profiles, keep_shell)?;
+    handle.external = guards;
     let handle = Arc::new(handle);
     let id = info.id.clone();
     let mut metadata = serde_json::to_value(&info).map_err(|e| e.to_string())?;
@@ -1223,6 +1259,7 @@ fn spawn_terminal(
     }
     drop(pair.slave);
     let handle = TerminalHandle {
+        external: external_resume::Guards::default(),
         conversation: live_session::View::default(),
         replay: Arc::new(Mutex::new(remote::Replay::opened())),
         writer: Mutex::new(Some(writer)),
@@ -1373,6 +1410,8 @@ pub fn run() {
             save_preferences,
             remove_profile,
             start_terminal,
+            chat::resume_chat_in_terminal,
+            external_resume::codex_resume_command,
             chat::chat_action,
             official::official_codex_account,
             start_global_terminal,
@@ -1396,6 +1435,7 @@ pub fn run() {
             assign_history_project,
             write_terminal,
             attachments::stage_clipboard_image,
+            chat_attachments::chat_attachment_preview,
             resize_terminal,
             stop_terminal,
             tools::tools_get,

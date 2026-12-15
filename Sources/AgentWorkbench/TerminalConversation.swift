@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Only queue text on an already verified Codex thread. This never owns a second
+/// Only queue verified inputs on an already verified Codex thread. This never owns a second
 /// session and never writes to the (possibly hidden) terminal's input buffer.
 @MainActor
 final class TerminalConversation: ObservableObject {
@@ -11,18 +11,26 @@ final class TerminalConversation: ObservableObject {
         let text: String
         let interrupted_turn_id: String?
         var require_live: Bool?
+        var attachments: [ChatAttachment]?
+        var queue_fingerprint: String?
+        var summary: String {
+            let names = (attachments ?? []).map(\.label)
+            return (names + [text]).filter { !$0.isEmpty }.joined(separator: " · ")
+        }
     }
 
     struct Receipt: Decodable {
         struct Head: Decodable {
             let input_id: String
             let text: String
+            var attachments: [ChatAttachment]?
         }
 
         let thread_id: String
         let input_id: String
         var queue_notice: String?
         var paused_head: Head?
+        var queue_fingerprint: String?
     }
 
     struct PausedInput: Equatable {
@@ -31,6 +39,7 @@ final class TerminalConversation: ObservableObject {
     }
 
     @Published var draft = ""
+    @Published var attachments: [ChatAttachment] = []
     @Published private(set) var pending = false
     @Published private(set) var queued: [Submission] = []
     @Published private(set) var error = ""
@@ -50,12 +59,12 @@ final class TerminalConversation: ObservableObject {
         threadID != nil && !pending && pausedInput == nil && queued.count < 32
     }
 
-    private static func valid(_ text: String) -> Bool {
+    private static func valid(_ text: String, _ attachments: [ChatAttachment]) -> Bool {
         !text.contains("\0") && text.utf8.count <= ChatAction.textLimit
-            && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (!attachments.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
-    var canSend: Bool { acceptsInput && Self.valid(draft) }
+    var canSend: Bool { acceptsInput && Self.valid(draft, attachments) }
 
     func observe(_ transcript: VerifiedTranscript) {
         if threadID != transcript.id {
@@ -64,6 +73,7 @@ final class TerminalConversation: ObservableObject {
             attempt = nil
             pending = false
             draft = ""
+            attachments = []
             error = ""
             queueNotice = nil
             starting = nil
@@ -94,16 +104,21 @@ final class TerminalConversation: ObservableObject {
             guard resume == pausedInput, starting == nil, let first = queued.first,
                   first.terminal.instance == terminal.instance, first.terminal.pid == terminal.pid else { return }
             request = Submission(terminal: terminal, thread_id: thread, input_id: first.input_id,
-                                 text: first.text, interrupted_turn_id: resume.turn)
+                                 text: first.text, interrupted_turn_id: resume.turn, attachments: first.attachments,
+                                 queue_fingerprint: first.queue_fingerprint)
         } else {
             guard canSend else { return }
             request = Submission(terminal: terminal, thread_id: thread, input_id: UUID().uuidString.lowercased(),
-                                 text: draft, interrupted_turn_id: interruptedTurnID)
+                                 text: draft, interrupted_turn_id: interruptedTurnID,
+                                 attachments: attachments.isEmpty ? nil : attachments)
         }
         error = ""
         do {
             let reply = try await dispatch(request, resuming: resume != nil, using: send)
-            if reply.paused_head == nil && resume == nil && draft == request.text { draft = "" }
+            if reply.paused_head == nil && resume == nil {
+                if draft == request.text { draft = "" }
+                attachments.removeAll { request.attachments?.contains($0) == true }
+            }
         } catch {
             if threadID == thread && !received.contains(request.input_id) {
                 if resume != nil { queueNotice = error.localizedDescription }
@@ -114,18 +129,21 @@ final class TerminalConversation: ObservableObject {
 
     /// Remote messages share the queue and receipts, never the desktop draft.
     func submitRemote(to terminal: TranscriptRequest, thread: String, id: String, text: String,
+                      attachments: [ChatAttachment] = [],
                       using send: (Submission) async throws -> Receipt) async throws -> Receipt {
-        guard acceptsInput, thread == threadID, UUID(uuidString: id) != nil, Self.valid(text),
+        guard acceptsInput, thread == threadID, UUID(uuidString: id) != nil, Self.valid(text, attachments),
               !received.contains(id), !queued.contains(where: { $0.input_id == id }) else {
             throw RemoteWorkbenchError.invalid("消息重复、内容无效或队列暂不可用，请先核对对话。")
         }
         let request = Submission(terminal: terminal, thread_id: thread, input_id: id, text: text,
-                                 interrupted_turn_id: interruptedTurnID, require_live: true)
+                                 interrupted_turn_id: interruptedTurnID, require_live: true,
+                                 attachments: attachments.isEmpty ? nil : attachments)
         return try await dispatch(request, resuming: false, using: send)
     }
 
     private func dispatch(_ request: Submission, resuming: Bool,
                           using send: (Submission) async throws -> Receipt) async throws -> Receipt {
+        if !resuming, let files = request.attachments { try ChatAttachment.validate(files) }
         let id = request.input_id
         attempt = id
         pending = true
@@ -154,11 +172,15 @@ final class TerminalConversation: ObservableObject {
                 queued.removeAll { $0.input_id == head.input_id }
                 queued.insert(Submission(terminal: request.terminal, thread_id: request.thread_id,
                                          input_id: head.input_id, text: head.text,
-                                         interrupted_turn_id: interruptedTurnID), at: 0)
+                                         interrupted_turn_id: interruptedTurnID, attachments: head.attachments), at: 0)
                 queueNotice = reply.queue_notice
             }
         } else if !received.contains(id) {
-            if !resuming { queued.append(request) }
+            if !resuming {
+                var entry = request
+                entry.queue_fingerprint = reply.queue_fingerprint
+                queued.append(entry)
+            }
             if queued.first?.input_id == id {
                 queueNotice = reply.queue_notice
                 if reply.queue_notice == nil, let pausedInput, request.interrupted_turn_id == pausedInput.turn {
@@ -176,6 +198,7 @@ struct TerminalConversationPane: View {
     @ObservedObject var conversation: TerminalConversation
     @Environment(\.workbenchPalette) private var palette
     private var activity: SessionActivity { model.activity(session) }
+    private var interacting: Bool { model.interactiveTabs.contains(session.id) }
 
     private func showTerminal() { model.showConversation(false, for: session) }
 
@@ -188,10 +211,10 @@ struct TerminalConversationPane: View {
                     ChatTimeline(state: transcript.snapshot.chatDisplay, client: .codex)
                         .id(transcript.id)
                 }
-                if session.isRunning {
-                    composer(thread: transcript.id)
-                } else {
+                if !session.isRunning {
                     Text("终端已退出").foregroundStyle(.secondary).padding()
+                } else if !interacting {
+                    composer(thread: transcript.id)
                 }
             } else {
                 ContentUnavailableView {
@@ -202,10 +225,42 @@ struct TerminalConversationPane: View {
                     Button("返回终端", action: showTerminal)
                 }
             }
+            if interacting && session.isRunning { terminalKeys }
+        }
+        .onChange(of: activity.phase, initial: true) { _, phase in
+            if phase == .awaitingApproval || phase == .awaitingReply {
+                model.showInteraction(true, for: session)
+            }
+        }
+        .onChange(of: session.isRunning) { _, running in
+            if !running { model.showInteraction(false, for: session) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundStyle(palette.color("text"))
         .background(palette.color("base"))
+    }
+
+    private var terminalKeys: some View {
+        HStack(spacing: 8) {
+            Text("按原终端提示选择允许或拒绝").lineLimit(1)
+            Spacer()
+            if session.control.replay.hasRemoteControl {
+                Button("收回控制") {
+                    session.control.replay.release()
+                    conversation.objectWillChange.send()
+                }
+            } else {
+                ForEach(EmbeddedTerminalControl.InteractionKey.allCases, id: \.self) { key in
+                    Button(key.title) {
+                        guard model.selectedTerminal === session, interacting, session.isRunning else { return }
+                        session.control.sendVisibleKey(key)
+                    }
+                }
+            }
+            Button("返回输入框") { model.showInteraction(false, for: session) }
+        }
+        .font(.caption).controlSize(.small).padding(.horizontal, 14).padding(.vertical, 7)
+        .background(palette.color("mantle"))
     }
 
     private func composer(thread: String) -> some View {
@@ -239,12 +294,12 @@ struct TerminalConversationPane: View {
                 }
                 DisclosureGroup("\(paused == nil ? "已排队" : "待发送") · \(conversation.queued.count)") {
                     ForEach(conversation.queued, id: \.input_id) { item in
-                        Text(verbatim: item.text).lineLimit(2).textSelection(.enabled)
+                        Text(verbatim: item.summary).lineLimit(2).textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }.font(.callout)
             }
-            ChatComposer(draft: $conversation.draft, client: .codex, model: session.model,
+            ChatComposer(draft: $conversation.draft, attachments: $conversation.attachments, client: .codex, model: session.model,
                          status: remote ? "移动端控制中" : conversation.pending ? "正在提交" :
                              conversation.starting != nil ? "正在启动" : conversation.pausedInput != nil ? "队列已暂停" :
                              busy ? "本轮结束后发送" : "⌘ ↩ 发送",
@@ -252,11 +307,7 @@ struct TerminalConversationPane: View {
                          closed: false, canSend: !remote && conversation.canSend,
                          send: { Task { await model.replyInTerminal(session, thread: thread) } },
                          reclaim: reclaim)
-            HStack {
-                Spacer()
-                Button("前往终端审批或停止", action: showTerminal)
-                    .buttonStyle(.borderless).font(.caption).foregroundStyle(palette.color("muted"))
-            }
+                .id(thread)
         }
         .frame(maxWidth: 780)
         .padding(.horizontal, 28).padding(.vertical, 14)

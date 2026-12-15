@@ -443,6 +443,39 @@ pub fn scan(root: &Path) -> Vec<Conversation> {
     scan_matching(root, None)
 }
 
+// Only parse matching rollouts. Do not substitute the newest session, even
+// when two homes contain the same thread ID (e.g. an imported branch).
+pub(super) fn resume_candidates(root: &Path, id: &str) -> Vec<Conversation> {
+    let mut homes = Vec::new();
+    let base = root.join("codex");
+    if crate::agy::safe_path(root, &base) {
+        for home in fs::read_dir(&base).into_iter().flatten().flatten() {
+            if home.file_type().is_ok_and(|t| t.is_dir()) {
+                let scope = if home.file_name() == crate::official::PROFILE { "official" } else { "workbench" };
+                homes.push((home.path(), scope));
+            }
+        }
+    }
+    if let Some(system) = crate::live_session::system_home().filter(|h| !h.starts_with(&base)) {
+        homes.push((system, "global"));
+    }
+    let mut rows = Vec::new();
+    for (home, scope) in homes {
+        let mut files = Vec::new();
+        if !crate::agy::safe_path(home.parent().unwrap_or(&home), &home.join("sessions")) { continue; }
+        candidates(&home.join("sessions"), 3, &mut files);
+        for (updated, path) in files {
+            if !path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with(id))
+                || !crate::agy::safe_path(&home, &path) { continue; }
+            let Some(mut row) = read("codex", home.clone(), &path, updated, "", scope) else { continue };
+            if row.id != id { continue; }
+            if scope == "official" { row.profile_id = crate::official::PROFILE.into(); }
+            rows.push(row);
+        }
+    }
+    rows
+}
+
 fn scan_matching(root: &Path, workspace: Option<&Path>) -> Vec<Conversation> {
     let target = workspace.and_then(|path| fs::canonicalize(path).ok());
     if workspace.is_some() && target.is_none() { return Vec::new() }

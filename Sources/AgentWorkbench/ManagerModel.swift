@@ -326,6 +326,20 @@ private func shellQuote(_ value: String) -> String {
     "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
 }
 
+enum CodexResumeCommand {
+    static func make(python: String, script: String, entry: LocalHistoryEntry, terminalPID: Int32?) throws -> String {
+        guard entry.clientKind == .codex, UUID(uuidString: entry.sessionID)?.uuidString.lowercased() == entry.sessionID,
+              entry.history_ref.utf8.count == 32, entry.history_ref.allSatisfy(\.isHexDigit),
+              [script, python].allSatisfy({ $0.hasPrefix("/") && $0.rangeOfCharacter(from: .controlCharacters) == nil })
+        else { throw BackendError(message: "无法确认这条 Codex 记录，未复制命令。") }
+        // Neither the project path nor any launch environment data belongs in shell history.
+        var command = "\(shellQuote(python)) -I \(shellQuote(script)) codex-open --session-id \(entry.sessionID) --history-ref \(entry.history_ref)"
+        if entry.isGlobal { command += " --system-history" }
+        else if let terminalPID, terminalPID > 1 { command += " --terminal-pid \(terminalPID)" }
+        return command
+    }
+}
+
 struct TerminalLaunchSpec: Equatable {
     let id = UUID()
     let executable: String
@@ -402,6 +416,34 @@ final class TerminalSession: ObservableObject, Identifiable {
     func processDidExit(_ code: Int32?) {
         exitCode = code
         isRunning = false
+    }
+
+    /// Reuse only the launcher's original environment, not the current setup form.
+    /// The replacement gets a new tab identifier so old mobile clients cannot write to it.
+    func resumedTerminal(history: LocalHistoryEntry, turn: String, mode: AgentPermissionMode) throws -> TerminalSession {
+        let official = OfficialCodex.owns(history)
+        let args = launchSpec.arguments.drop(while: { $0 == "-I" })
+        guard client == .codex, !isGlobal, let chat, chat.terminalBlocker == nil,
+              chat.snapshot.finished_turn_id == turn, owns(history), chat.snapshot.thread_id == history.sessionID,
+              !history.isArchived, history.profile_id == profileID,
+              URL(fileURLWithPath: workspace).resolvingSymlinksInPath().path ==
+                URL(fileURLWithPath: history.workspace).resolvingSymlinksInPath().path,
+              let script = args.first, args.dropFirst().first == (official ? "codex-official-launch" : "codex-launch"),
+              permissions == mode.label(for: .codex), official || (history.configured_model ?? history.model) == model
+        else { throw BackendError(message: "会话、权限或调用配置已变化，已保留图形对话。") }
+        var options = ["-I", script, official ? "codex-official-launch" : "history-resume-original",
+                       "--workspace", workspace, "--client", "codex", "--permission-mode", mode.rawValue,
+                       "--history-ref", history.history_ref, "--session-id", history.sessionID, "--finished-turn", turn]
+        if let index = args.firstIndex(of: "--reasoning-effort"), index + 1 < args.endIndex {
+            options += ["--reasoning-effort", args[index + 1]]
+        }
+        let spec = TerminalLaunchSpec(executable: launchSpec.executable, arguments: options,
+                                      workspace: workspace, environment: launchSpec.environment)
+        let profile = KeyProfile(id: profileID, name: profileName, gateway: gateway)
+        return TerminalSession(client: .codex, profile: profile, model: model, workspace: workspace,
+                               sessionMode: .resume, gateway: gateway, launchSpec: spec,
+                               sourceHistoryRef: history.history_ref, customTitle: customTitle ?? history.title,
+                               permissions: permissions)
     }
 }
 
@@ -754,6 +796,9 @@ final class ManagerModel: ObservableObject {
     @Published var terminalSessions: [TerminalSession] = []
     @Published private(set) var selectedTerminalID: UUID?
     @Published private(set) var conversationTabs: Set<UUID> = []
+    @Published private(set) var interactiveTabs: Set<UUID> = []
+    @Published private(set) var checkingTerminal: Set<UUID> = []
+    private var terminalHandoffs: [UUID: TerminalSession] = [:]
     @Published private(set) var activities: [UUID: SessionActivity] = [:]
     private let transcriptMonitor = TranscriptMonitor()
     private var refreshingActivities = false
@@ -857,7 +902,7 @@ final class ManagerModel: ObservableObject {
         if op == "ping" { return ["schema": 1] }
         guard let backend else { throw RemoteWorkbenchError.invalid("电脑工作台正在读取配置") }
         if op == "state" {
-            return ["schema": 1, "platform": "macos", "clients": ClientKind.allCases.map(\.rawValue), "capabilities": ["sessions", "observe", "conversation", "conversation-send", "chat-v1", "launch", "system-cli", "official-codex", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
+            return ["schema": 1, "platform": "macos", "clients": ClientKind.allCases.map(\.rawValue), "capabilities": ["sessions", "observe", "conversation", "conversation-send", "chat-v1", "chat-attachments-v1", "launch", "system-cli", "official-codex", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
                     "profiles": profiles.map { ["id": $0.id, "name": $0.name, "gateway": $0.gateway ?? defaultGateway, "model_catalog_url": $0.model_catalog_url ?? ""] },
                     "workspace": workspace, "workspaces": workspaces, "client": activeClient.rawValue,
                     "profile_id": selectedProfileID, "model": selectedModel,
@@ -977,25 +1022,28 @@ final class ManagerModel: ObservableObject {
         }
         guard let id = UUID(uuidString: text("session_id")), let session = terminalSessions.first(where: { $0.id == id }) else { throw RemoteWorkbenchError.invalid("电脑会话已结束或不存在，请刷新") }
         let clientID = text("client_id")
+        if op == "attachment" || op == "attachment-cancel" {
+            if op == "attachment-cancel" {
+                remoteAttachments.cancel(id: text("upload_id"), session: id.uuidString, owner: clientID)
+                return ["ok": true]
+            }
+            guard session.isRunning else { throw RemoteWorkbenchError.invalid("会话已结束。") }
+            _ = try session.control.replay.requireControl(clientID)
+            return try remoteAttachments.receive(request, session: id.uuidString, owner: clientID)
+        }
         if let chat = session.chat {
             guard op == "chat" else { throw RemoteWorkbenchError.invalid("请使用图形对话接续此会话。") }
-            return try await chat.remote(request, sessionID: id.uuidString, client: clientID)
+            return try await chat.remote(request, sessionID: id.uuidString, client: clientID, uploads: remoteAttachments)
         }
         switch op {
         case "conversation", "conversation-send":
             return try await RemoteConversation.handle(request, sending: op == "conversation-send",
-                                                        session: session, activity: activity(session)) { submission in
+                                                        session: session, activity: activity(session), uploads: remoteAttachments) { submission in
                 let data = try await backend.run(["codex-queue-stdin"], stdin: JSONEncoder().encode(submission))
                 return try JSONDecoder().decode(TerminalConversation.Receipt.self, from: data)
             }
-        case "attachment":
-            _ = try session.control.replay.requireControl(clientID)
-            return try remoteAttachments.receive(request, session: text("session_id"), owner: clientID)
-        case "attachment-cancel":
-            remoteAttachments.cancel(id: text("upload_id"), session: text("session_id"), owner: clientID)
-            return ["ok": true]
         case "attachment-paste":
-            let path = try remoteAttachments.path(id: text("upload_id"), session: text("session_id"), owner: clientID)
+            let path = try remoteAttachments.path(id: text("upload_id"), session: id.uuidString, owner: clientID)
             let input = "\u{1b}[200~" + shellQuote(path) + " " + "\u{1b}[201~"
             try session.control.remoteInput(Data(input.utf8), client: clientID, inputID: text("upload_id"))
             return ["attached": true]
@@ -1057,15 +1105,24 @@ final class ManagerModel: ObservableObject {
         guard selectedTerminalID != id else { return }
         selectedTerminal?.control.setSelected(false)
         selectedTerminalID = id
-        if let id { selectedTerminal?.control.setSelected(!conversationTabs.contains(id)) }
+        if let id { selectedTerminal?.control.setSelected(!conversationTabs.contains(id) || interactiveTabs.contains(id)) }
     }
 
     func showConversation(_ visible: Bool, for session: TerminalSession) {
         guard selectedTerminal === session, session.client == .codex, session.chat == nil else { return }
+        interactiveTabs.remove(session.id)
         session.control.setSelected(!visible)
         if visible { conversationTabs.insert(session.id) }
         else { conversationTabs.remove(session.id) }
         markViewed(session.id)
+    }
+
+    func showInteraction(_ visible: Bool, for session: TerminalSession) {
+        guard selectedTerminal === session, session.chat == nil, session.client == .codex,
+              conversationTabs.contains(session.id), !visible || session.isRunning else { return }
+        if visible { interactiveTabs.insert(session.id) }
+        else { interactiveTabs.remove(session.id) }
+        session.control.setSelected(visible)
     }
 
     var viewingConversation: Bool {
@@ -1119,7 +1176,14 @@ final class ManagerModel: ObservableObject {
         guard !refreshingActivities else { return }
         refreshingActivities = true
         defer { refreshingActivities = false }
-        let requests = terminalSessions.compactMap(TranscriptRequest.init)
+        let requests = terminalSessions.compactMap { session -> TranscriptRequest? in
+            guard var request = TranscriptRequest(session) else { return nil }
+            if (selectedTerminal === session && conversationTabs.contains(session.id))
+                || session.control.replay.hasRemoteControl {
+                request.checkInteraction = true
+            }
+            return request
+        }
         var targets: [String: TranscriptTarget] = [:]
         if let backend, !requests.isEmpty,
            let data = try? await backend.run(["codex-transcripts-stdin"], stdin: JSONEncoder().encode(requests)) {
@@ -1773,6 +1837,59 @@ final class ManagerModel: ObservableObject {
         }
     }
 
+    func copyResumeCommand(session: TerminalSession? = nil, history: LocalHistoryEntry? = nil) async throws -> Bool {
+        guard let backend else { throw BackendError(message: "本机后端尚未就绪。") }
+        let entry: LocalHistoryEntry
+        var pid: Int32?
+        if let session {
+            let thread = session.chat?.snapshot.thread_id ?? activity(session).transcript?.id
+            guard let thread, !thread.isEmpty else { throw BackendError(message: "请先发送一条消息，等待工作台识别原会话。") }
+            let action = session.isGlobal ? "history-list-global" : "history-list"
+            let matches = try await readDesktopHistory([action, "--workspace", session.workspace, "--include-archived"], client: .codex)
+                .filter { $0.sessionID == thread && $0.isGlobal == session.isGlobal && $0.profile_id == session.profileID }
+            guard selectedTerminal === session, matches.count == 1, let match = matches.first,
+                  thread == (session.chat?.snapshot.thread_id ?? activity(session).transcript?.id)
+            else { throw BackendError(message: "未找到唯一的原会话记录，或当前标签已切换。请稍后重试。") }
+            entry = match
+            if activity(session).watch?.target.live == true { pid = TranscriptRequest(session)?.pid }
+        } else if let history {
+            entry = history
+        } else { throw BackendError(message: "未选择会话。") }
+        let command = try CodexResumeCommand.make(python: backend.pythonPath, script: backend.scriptURL.path,
+                                                   entry: entry, terminalPID: pid)
+        NSPasteboard.general.clearContents()
+        guard NSPasteboard.general.setString(command, forType: .string) else {
+            throw BackendError(message: "无法写入剪贴板，请重试。")
+        }
+        return pid != nil
+    }
+
+    func transferToTerminal(_ session: TerminalSession, turn: String) async throws {
+        guard selectedTerminal === session, let chat = session.chat, let backend,
+              !installingApplicationUpdate, let mode = agentPermissions?.mode(for: .codex),
+              checkingTerminal.insert(session.id).inserted else { throw BackendError(message: "当前会话暂时无法切换。") }
+        defer { checkingTerminal.remove(session.id) }
+        let rows = try await readDesktopHistory(["history-list", "--workspace", session.workspace], client: .codex)
+        let matches = rows.filter(session.owns)
+        guard matches.count == 1, let history = matches.first else {
+            throw BackendError(message: "尚未找到唯一的原会话记录。请稍后重试，或在历史中检查是否已归档。")
+        }
+        let terminal = try session.resumedTerminal(history: history, turn: turn, mode: mode)
+        let arguments = Array(terminal.launchSpec.arguments.dropFirst(2))
+        _ = try await backend.run(arguments + ["--check-resume"])
+        // The user may have sent another message or switched tabs during either read.
+        guard selectedTerminal === session, !installingApplicationUpdate, !Task.isCancelled,
+              session.isRunning, chat.terminalBlocker == nil, chat.snapshot.finished_turn_id == turn,
+              agentPermissions?.mode(for: .codex) == mode, session.owns(history),
+              !terminalSessions.contains(where: { $0 !== session && ($0.owns(history) ||
+                  ($0.isRunning && activity($0).transcript?.id == history.sessionID)) }) else {
+            throw BackendError(message: "当前对话或输入状态已变化，未切换终端。")
+        }
+        // Only processDidExit can install the replacement, after the helper reaps its child.
+        terminalHandoffs[session.id] = terminal
+        chat.close()
+    }
+
     func requestLaunch(chat: Bool = false) {
         guard !installingApplicationUpdate else { return }
         guard !chat || (supportsChat && canLaunch) else { return }
@@ -2286,6 +2403,21 @@ final class ManagerModel: ObservableObject {
         guard let session = terminalSessions.first(where: { $0.id == sessionID }) else { return }
         pendingTerminalNames.removeValue(forKey: sessionID)?.cancel()
         session.processDidExit(exitCode)
+        if let terminal = terminalHandoffs.removeValue(forKey: sessionID) {
+            guard exitCode == 0, !installingApplicationUpdate,
+                  let index = terminalSessions.firstIndex(where: { $0 === session }) else {
+                setError("未确认图形进程正常退出，未启动新终端。可从历史记录恢复原会话。")
+                return
+            }
+            let selected = selectedTerminalID == sessionID
+            session.control.setSelected(false)
+            activities[sessionID] = nil
+            terminalSessions[index] = terminal
+            if selected { selectTerminal(terminal.id) }
+            statusMessage = "正在用原会话打开终端。点「对话」可切回图形视图。"
+            isStatusError = false
+            return
+        }
         activities[sessionID]?.remote = false
         Task { await refreshUsage() }
         if let exitCode, exitCode != 0 {
@@ -2305,6 +2437,8 @@ final class ManagerModel: ObservableObject {
         terminalSessions.removeAll { $0.id == session.id }
         activities[session.id] = nil
         conversationTabs.remove(session.id)
+        interactiveTabs.remove(session.id)
+        terminalHandoffs[session.id] = nil
     }
 
     private func setError(_ message: String) {

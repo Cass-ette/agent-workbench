@@ -1,4 +1,5 @@
 """Exercise the local chat API with the actual runners and an offline fake CLI."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ASSETS = ROOT / "android/app/src/main/assets"
 sys.path[:0] = [str(ASSETS), str(ROOT / "backend")]
 import chat_runtime
+import chat_uploads
 import linux_vm
 import termux_bridge as bridge
 
@@ -45,6 +47,10 @@ for line in sys.stdin:
         send(id=identity, result=dict(thread=dict(id="thread"), model=params["model"],
              sandbox=dict(type="workspaceWrite", networkAccess=True), approvalPolicy="on-request"))
     elif method == "turn/start":
+        inputs = request["params"]["input"]
+        if len(inputs) > 1:
+            assert inputs[0]["type"] == "localImage" and inputs[0]["path"].endswith("示例.png")
+            assert inputs[1]["type"] == "text" and "notes.txt" in inputs[1]["text"]
         send(id=identity, result=dict(turn=dict(id="one")))
         send(method="item/commandExecution/requestApproval", id="check", params=dict(
             threadId="thread", turnId="one", command="echo preview", reason="test"))
@@ -147,9 +153,84 @@ class ChatTests(unittest.TestCase):
         wait_for(lambda value: value["messages"][-1] == {"role": "assistant", "text": "decline"})
         action(action="stop", turn_id="one")
         wait_for(lambda value: value["phase"] == "interrupted")
+        host.uploads = chat_uploads.ChatUploads(home=self.home)
+        image, document = str(uuid.uuid4()), str(uuid.uuid4())
+        for key, name, data in [(image, "示例.png", b"\x89PNG\r\n\x1a\nsample"), (document, "notes.txt", b"private")]:
+            for offset, part in [(0, data[:4]), (4, data[4:])]:
+                response = request(path + "/attachment", dict(op="attachment", upload_id=key, name=name, size=len(data),
+                                   offset=offset, data=base64.b64encode(part).decode()))
+                self.assertEqual(response["complete"], offset == 4)
+                if offset == 0:
+                    with self.assertRaises(ValueError):
+                        host.uploads.resolve([key])
+        for bad in ({"attachments": [{"path": "/unrelated", "kind": "file"}]},
+                    {"attachment_ids": [image, image]}, {"attachment_ids": [str(uuid.uuid4())]}):
+            with self.assertRaises(HTTPError):
+                action(action="send", text="text", input_id=str(uuid.uuid4()), **bad)
+        broken, rejected = str(uuid.uuid4()), str(uuid.uuid4())
+        request(path + "/attachment", dict(op="attachment", upload_id=broken, name="bad.jpg",
+                                           size=3, offset=0, data="YWJj"))
+        action(action="send", text="", input_id=rejected, attachment_ids=[broken])
+        rejected_state = wait_for(lambda value: value.get("rejected_input_id") == rejected)
+        self.assertEqual(rejected_state["last_input_id"], send["input_id"])
+        self.assertEqual(host.sent_id, send["input_id"])
+        send = dict(action="send", input_id=str(uuid.uuid4()), text="", attachment_ids=[image, document])
+        action(**send)
+        current = wait_for(lambda value: value["phase"] == "approval")
+        self.assertEqual(current["messages"][-1]["text"], "📷 示例.png\n📎 notes.txt")
+        self.assertEqual(action(**send)["messages"], current["messages"])
+        self.assertNotIn(str(self.home), str(current))
+        self.assertFalse(host.uploads.pending)
         self.assertTrue(request(path, method="DELETE")["stopping"])
         self.assertNotIn(host.id, server.sessions)
         self.assertEqual(host.process.wait(timeout=5), 0)
+
+    def test_terminal_handoff_validates_exact_original_and_quiesces_writer_before_resume(self):
+        # Use real profile creation, history resolution and launch composition.
+        # Only stand in for the Android process boundary on the host.
+        from unittest.mock import Mock
+        thread = str(uuid.uuid4())
+        launch = dict(LAUNCH, profile_id="selected")
+        with patch.object(bridge.Path, "home", return_value=self.home), \
+             patch.object(bridge.shutil, "which", side_effect=lambda name, **kw: "/bin/" + name), \
+             patch.object(bridge, "threading", wraps=threading) as threads, \
+             patch.object(bridge.subprocess, "Popen") as popen:
+            threads.Thread = Mock()
+            threads.Condition, threads.Lock = threading.Condition, threading.Lock
+            chat = bridge.ChatSession(launch, ASSETS)
+            popen.return_value.wait.return_value = 0
+            config = chat.launch_file.parent
+            chat.launch_file.unlink()
+            path = config / "sessions" / ("rollout-test-" + thread + ".jsonl")
+            path.parent.mkdir()
+            path.write_text(json.dumps(dict(type="session_meta", payload=dict(
+                id=thread, cwd=str(self.home / "projects")))) + "\n")
+            chat.state.update(phase="interrupted", revision="4", thread_id=thread, last_input_id="ack")
+            chat.sent_id = "ack"
+            transfer = dict(thread_id=thread, revision="4", key=launch["key"], gateway=launch["gateway"])
+            for change in [dict(thread_id="other"), dict(revision="3"), dict(key="changed"), dict(gateway="elsewhere")]:
+                with self.assertRaises(bridge.HistoryUnavailable):
+                    chat.to_terminal({**transfer, **change}, ASSETS)
+            for field, bad in [("phase", "approval"), ("turn_id", "active"), ("last_input_id", "pending")]:
+                with patch.dict(chat.state, {field: bad}), self.assertRaises(bridge.HistoryUnavailable):
+                    chat.to_terminal(transfer, ASSETS)
+            self.assertFalse(chat.stopped)
+            self.assertFalse(list(config.glob("launch-*.json")))
+            def fork():
+                popen.return_value.stdin.close.assert_called_once()
+                popen.return_value.wait.assert_called_with(timeout=6)
+                return 100, -1
+            with patch.object(bridge.pty, "fork", side_effect=fork), patch.object(bridge.Session, "resize"):
+                terminal = chat.to_terminal(transfer, ASSETS)
+            self.assertEqual(terminal.id, chat.id)
+            self.assertEqual(terminal.resumed_thread, thread)
+            self.assertTrue(chat.stopped)
+            received = json.loads(terminal.conversation["launch_file"].read_text())
+            self.assertEqual(received["args"][:3], ["codex", "resume", thread])
+            self.assertFalse(received["chat"])
+            self.assertIn("on-request", received["args"])
+            self.assertNotIn(launch["key"], str(chat.original))
+            self.assertNotIn(launch["key"], str(chat.snapshot()))
 
     def test_vm_uses_pipes_and_transfers_matching_runtime_with_private_config(self):
         projects = self.home / "projects"

@@ -7,6 +7,7 @@ import json
 import os
 import queue
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -49,6 +50,70 @@ def launch_spec(command, workspace):
 
 def clipped(text, limit):
     return text if len(text) <= limit else text[:limit] + "\n…（内容过长，仅展示部分）"
+
+
+class AttachmentError(ValueError):
+    """Only fixed, public diagnostics are safe to forward over the desktop relay."""
+
+
+def compose_input(text, attachments):
+    """Build Codex input and a compact display string from host-resolved local files.
+
+    The host owns the picker/upload mapping. No paths accepted from SSH clients
+    are passed through directly. Binary image data stays out of UI snapshots.
+    """
+    if not isinstance(attachments, list) or len(attachments) > 8:
+        raise AttachmentError("每条消息最多添加 8 个附件。")
+    if (not isinstance(text, str) or "\0" in text or len(text.encode()) > 16384
+            or (not text.strip() and not attachments)):
+        raise AttachmentError("请输入消息或添加附件，文字最多 16 KiB。")
+    inputs, paths, labels, seen = [], [], [], set()
+    image_bytes = 0
+    for item in attachments:
+        if not isinstance(item, dict) or item.get("kind") not in ("image", "file"):
+            raise AttachmentError("无法识别附件类型，请重新选择。")
+        path = item.get("path")
+        if (not isinstance(path, str) or not os.path.isabs(path) or any(ord(c) < 32 for c in path)
+                or len(path.encode()) > 4096):
+            raise AttachmentError("附件路径无效，请重新选择。")
+        if path in seen:
+            raise AttachmentError("请移除重复的附件。")
+        seen.add(path)
+        try:
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode) or not os.access(path, os.R_OK):
+                raise AttachmentError("附件不可读，请重新选择普通文件。")
+            if not 0 < info.st_size <= 20 * 1024 * 1024:
+                raise AttachmentError("请选择非空文件，单个附件不能超过 20 MiB。")
+            name = os.path.basename(path)
+            if item["kind"] == "image":
+                image_bytes += info.st_size
+                if image_bytes > 20 * 1024 * 1024:
+                    raise AttachmentError("单条消息的图片合计不能超过 20 MiB。")
+                with open(path, "rb") as stream:
+                    header = stream.read(12)
+                if not (header.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff"))
+                        or (header[:4] == b"RIFF" and header[8:12] == b"WEBP")):
+                    raise AttachmentError("图片格式无法识别，请使用 PNG、JPEG 或 WebP。")
+                inputs.append(dict(type="localImage", path=path))
+                labels.append("📷 " + name)
+            else:
+                paths.append(path)
+                labels.append("📎 " + name)
+        except OSError:
+            raise AttachmentError("找不到附件或没有读取权限，请重新选择。") from None
+    prompt = "\n".join([text] + ["📷 " + os.path.basename(x["path"]) for x in inputs]) if inputs else text
+    if not text.strip():
+        prompt = prompt.lstrip()
+    if paths:
+        # A path is a reference for the CLI's tools. Never inline file contents.
+        prompt = (prompt + "\n\n" if prompt else "") + "📎 文件路径 " + json.dumps(paths, ensure_ascii=False)
+    if len(prompt.encode()) > 16384:
+        raise AttachmentError("消息与附件路径合计不能超过 16 KiB。")
+    if prompt.strip():
+        inputs.append(dict(type="text", text=prompt, text_elements=[]))
+    display = "\n".join(([text] if text.strip() else []) + labels)
+    return inputs, display
 
 
 class Conversation:
@@ -124,16 +189,23 @@ class CodexChat(Conversation):
                 raise ValueError("无效消息标识。") from None
             if identity in self.accepted:
                 return
-            if not isinstance(text, str) or not text.strip() or len(text.encode()) > 16384:
-                raise ValueError("请输入消息，单次最多 16 KiB。")
+            try:
+                inputs, display = compose_input(text, request.get("attachments", []))
+            except AttachmentError:
+                # Repeated validation failures can have identical messages.
+                # Correlate them to the draft without reporting it as accepted.
+                state["rejected_input_id"] = key
+                raise
             if not state["thread_id"] or state["phase"] not in ("idle", "failed", "interrupted"):
                 raise ValueError("请等待当前操作结束。")
             self.accepted.add(identity)
+            state.pop("rejected_input_id", None)
             self.items.clear()
             self.changes.clear()
-            self.message("user", text)
+            self.message("user", display)
             state.update(phase="working", last_input_id=key, diff="", activities=[], error="")
-            self.call("turn/start", threadId=state["thread_id"], input=[dict(type="text", text=text)])
+            state.pop("finished_turn_id", None)
+            self.call("turn/start", threadId=state["thread_id"], input=inputs)
         elif action == "stop":
             turn = state["turn_id"]
             if not turn or request.get("turn_id") != turn or "turn/interrupt" in self.pending.values():
@@ -291,7 +363,7 @@ class CodexChat(Conversation):
             return False
         elif method == "turn/completed":
             phase = {"completed": "idle", "interrupted": "interrupted"}.get(turn["status"], "failed")
-            state.update(phase=phase, turn_id="", error="")
+            state.update(phase=phase, finished_turn_id=state["turn_id"], turn_id="", error="")
             state.pop("approval", None)
             self.approvals.clear()
             self.changes.clear()
@@ -311,20 +383,26 @@ class CodexChat(Conversation):
 
 def _read(fd, source, inbox):
     # Raw reads avoid a buffered stdin lock during interpreter shutdown.
+    # A user-message notification may contain all images encoded as data URLs.
+    limit = 32 * 1024 * 1024 if source == "cli" else 128 * 1024
     buffer = bytearray()
     try:
         while True:
             data = os.read(fd, 65536)
             if not data:
                 break
-            buffer.extend(data)
-            lines = buffer.split(b"\n")
-            buffer = lines.pop()
-            if len(buffer) > (16 * 1024 * 1024 if source == "cli" else 128 * 1024):
+            # Split only new bytes. Rescanning a large partial image per read is quadratic.
+            lines = data.split(b"\n")
+            for line in lines[:-1]:
+                buffer.extend(line)
+                if len(buffer) > limit:
+                    return
+                if buffer.strip():
+                    inbox.put((source, json.loads(buffer)))
+                buffer.clear()
+            buffer.extend(lines[-1])
+            if len(buffer) > limit:
                 break
-            for line in lines:
-                if line.strip():
-                    inbox.put((source, json.loads(line)))
     except (OSError, ValueError, RecursionError):
         pass
     finally:
@@ -369,6 +447,8 @@ def _serve(chat, process):
                 chat.action(value)
                 if previous != chat.state["last_input_id"]:
                     deadline = now + 60
+            except AttachmentError as exc:
+                chat.state["error"] = str(exc)
             except ValueError:
                 chat.state["error"] = "操作无效或已过期，请检查当前会话。"
             dirty, last = True, 0

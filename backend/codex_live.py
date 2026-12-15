@@ -10,13 +10,16 @@ import subprocess
 import sys
 import time
 
+# queue/add and queue/list can echo up to 20 MiB of local images as data URLs.
+MAX_QUEUE_PACKET = 32 * 1024 * 1024
+
 
 def address(root, launcher):
     return root / "run" / f"codex-{launcher}.sock"
 
 
-def _peer(sock, path):
-    sock.settimeout(3)
+def _peer(sock, path, timeout=3):
+    sock.settimeout(timeout)
     sock.connect(str(path))
     # Darwin sys/un.h: SOL_LOCAL, LOCAL_PEERPID.
     return sock.getsockopt(0, 2)
@@ -165,7 +168,7 @@ class LocalQueue:
                 raise ValueError()
             if size >= 126:
                 size = int.from_bytes(self.read(2 if size == 126 else 8), "big")
-            if size + len(message) > 1024 * 1024:
+            if size + len(message) > MAX_QUEUE_PACKET:
                 raise ValueError()
             payload = self.read(size)
             if flags == 0x89 and size <= 125:
@@ -181,11 +184,60 @@ class LocalQueue:
             started = True
 
 
-def submit(endpoint, send):
+def submit(endpoint, send, *, timeout=3):
     path, server_pid = endpoint
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock, sock.makefile("rb") as reader:
         # Recheck after connecting, before sending any message.
-        if _peer(sock, path) != server_pid:
+        if _peer(sock, path, timeout) != server_pid:
             raise RuntimeError("终端进程已变更，消息未发送。")
         queue = LocalQueue(sock, reader)
+        queue.deadline = min(queue.deadline, time.monotonic() + 2 * timeout)
         return send(queue.write, queue.receive)
+
+
+def _thread_status(target, timeout):
+    """Read metadata only. Never subscribe, resume or decide."""
+    thread = target["id"]
+
+    def probe(write, receive):
+        def call(seq, method, params):
+            write(json.dumps(dict(id=seq, method=method, params=params)).encode())
+            while True:
+                reply = receive()
+                if "method" not in reply and reply.get("id") == seq:
+                    return reply["result"]
+
+        info = call(1, "initialize", dict(clientInfo=dict(name="agent_workbench", version="1.0")))
+        if not Path(target["path"]).is_relative_to(Path(info["codexHome"]).resolve() / "sessions"):
+            return None
+        write(b'{"method":"initialized","params":{}}')
+        row = call(2, "thread/read", dict(threadId=thread, includeTurns=False))["thread"]
+        return row["status"] if row["id"] == thread else None
+
+    return submit(target["endpoint"], probe, timeout=timeout)
+
+
+def verify_join(target):
+    try:
+        if (_thread_status(target, 1) or {}).get("type") in ("idle", "active"):
+            return
+    except (KeyError, TypeError, AttributeError, ValueError, OSError, RuntimeError, EOFError):
+        pass
+    raise RuntimeError("原终端未确认该会话已加载，未启动新进程。请回到原标签检查。")
+
+
+def interaction(target):
+    try:
+        status = _thread_status(target, .15)
+        if not status or status["type"] != "active":
+            return None
+        flags = status.get("activeFlags", [])
+        if "waitingOnApproval" in flags:
+            return "awaitingApproval"
+        if "waitingOnUserInput" in flags:
+            return "awaitingReply"
+        return None
+
+    except (KeyError, TypeError, AttributeError, ValueError, OSError, RuntimeError, EOFError):
+        # The PTY and transcript remain usable on older CLIs and transient failures.
+        return None

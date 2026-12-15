@@ -105,21 +105,24 @@ internal data class RemoteConversation(
 
     fun matches(id: String, version: String) = sessionId == id && revision == version
 
-    fun acceptsSend(tab: TerminalSession) = canSend && !awaitingApproval(phase) && revision.isNotBlank() &&
+    fun acceptsSend(tab: TerminalSession, attached: Boolean = false) = canSend && !awaitingApproval(phase) && revision.isNotBlank() &&
         sessionId.isNotBlank() && sessionId == tab.remoteId && tab.remoteTarget.isNotBlank() &&
         tab.client == "codex" && tab.canWrite && tab.conversationOpen && !tab.transferringDraft &&
-        !tab.confirmConversationDraft && validChatText(tab.conversationDraft)
+        !tab.confirmConversationDraft && validChatText(tab.conversationDraft, attached)
 }
 
 @Composable internal fun TerminalConversationPane(
     model: WorkbenchModel,
     session: TerminalSession,
     terminal: () -> Unit,
+    terminalExpanded: Boolean,
+    expandTerminal: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var conversation by remember(session.id, session.remoteTarget, session.remoteId) { mutableStateOf<RemoteConversation?>(null) }
     var status by remember(session.id, session.remoteTarget, session.remoteId) { mutableStateOf("正在读取对话…") }
-    val task = model.remoteWorkbench?.tasks?.firstOrNull { it.id == session.remoteId }
+    val task = if (session.remoteTarget == model.sshTarget?.id)
+        model.remoteWorkbench?.tasks?.firstOrNull { it.id == session.remoteId } else null
     var atBottom by remember(session.id) { mutableStateOf(false) }
     var jump by remember(session.id) { mutableIntStateOf(0) }
     val online = model.connected && (if (session.localConversation) session.exitCode == null else task?.running == true) &&
@@ -167,14 +170,31 @@ internal data class RemoteConversation(
         }
         val selected = model.selectedSession == session.id
         val approval = awaitingApproval(current?.phase.orEmpty()) || awaitingApproval(task?.phase.orEmpty())
+        val attention = approval || listOf(current?.phase, task?.phase).any {
+            it in listOf("awaitingReply", "awaiting_reply", "awaiting_input")
+        }
+        // The transcript can signal attention, but cannot identify which option
+        // a key would pick. Display the original PTY and let the user choose.
+        LaunchedEffect(attention, selected, online, session.transferringDraft) {
+            if (attention && online && selected && !session.transferringDraft && !terminalExpanded) expandTerminal()
+        }
+        if (terminalExpanded) {
+            Text(if (session.canWrite) "请核对下方终端提示，用方向键选择，回车确认" else "接管输入后可操作原终端",
+                style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+            return@Column
+        }
         val ready = online && status.isEmpty() && current != null && session.canWrite && selected && !approval
         if (ready) {
             val draft = session.conversationDraft
             val direct = current?.canSend == true
-            val valid = if (direct) validChatText(draft) else draftPaste(draft) != null
+            val files = model.files(session)
+            val supported = direct && model.supportsFiles(session)
+            val valid = if (direct) validChatText(draft, files.items.isNotEmpty()) else draftPaste(draft) != null
             val editable = !session.transferringDraft && !session.confirmConversationDraft
+            ChatAttachmentStrip(model, session, editable)
             Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (supported) ChatAttachmentPicker(model, session, editable && !files.loading)
                 OutlinedTextField(value = draft, onValueChange = { model.editConversationDraft(session.id, it) },
                     enabled = editable, singleLine = !direct, maxLines = if (direct) 5 else 1, modifier = Modifier.weight(1f),
                     label = { Text(if (direct) "继续对话…" else "回复草稿") }, isError = draft.isNotBlank() && !valid)
@@ -183,7 +203,7 @@ internal data class RemoteConversation(
                         model.sendConversationDraft(session, current)
                         jump++
                     } else if (current != null) model.transferConversationDraft(session, current)
-                }, enabled = valid && editable) {
+                }, enabled = valid && editable && files.available && (files.items.isEmpty() || supported)) {
                     Text(when {
                         session.transferringDraft -> "处理中…"
                         direct -> "发送"
@@ -192,6 +212,7 @@ internal data class RemoteConversation(
                 }
             }
             val hint = when {
+                files.items.isNotEmpty() && !supported -> "当前会话无法发送附件，草稿已保留"
                 draft.isNotBlank() && !valid && direct -> "消息不能含空字符，最多 16 KiB"
                 draft.isNotBlank() && !valid -> "请用单行纯文本，最多 4096 字，不能包含控制字符。"
                 direct -> remotePhaseLabel(current?.phase.orEmpty()).orEmpty()
@@ -201,13 +222,13 @@ internal data class RemoteConversation(
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
         } else Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(when {
-                approval -> "等待审批，请在终端确认"
+                approval -> "等待审批，请展开原终端"
                 status.isNotEmpty() -> "完整输出请查看终端"
                 !session.canWrite -> "接管输入后可填写回复草稿"
                 else -> "选中此标签后可填写回复草稿"
             }, modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelSmall)
-            TextButton(onClick = terminal, enabled = !session.transferringDraft) {
-                Text("查看终端")
+            TextButton(onClick = if (attention) expandTerminal else terminal, enabled = !session.transferringDraft) {
+                Text(if (attention) "处理请求" else "查看终端")
             }
         }
     }

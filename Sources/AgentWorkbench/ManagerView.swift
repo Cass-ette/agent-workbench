@@ -871,6 +871,9 @@ private struct HistoryPickerSheet: View {
             }
         } label: { Image(systemName: "folder") }
         .help("整理到项目")
+        if entry.clientKind == .codex {
+            ResumeCommandButton(model: model, history: entry)
+        }
         Button {
             renameDraft = entry.title
             renameEntry = entry

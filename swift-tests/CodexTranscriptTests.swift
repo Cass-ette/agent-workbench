@@ -48,6 +48,25 @@ final class CodexTranscriptTests: XCTestCase {
         XCTAssertEqual(try read(), snapshot)
     }
 
+    func testImageReceiptSurvivesLargeRolloutWithoutRetainingBase64() throws {
+        let token = UUID().uuidString.lowercased()
+        try append("{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"开头\"}}\n")
+        _ = try read()
+        let data = String(repeating: "a", count: 5 * 1024 * 1024)
+        try append("""
+        {"type":"event_msg","payload":{"type":"task_started","turn_id":"q"}}
+        {"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,\(data)"},{"type":"input_text","text":"📷 原图.png"}]}}
+        {"type":"event_msg","payload":{"type":"item_completed","turn_id":"q","item":{"type":"UserMessage","client_id":"\(token)","content":[{"type":"image","url":"data:image/png;base64,\(data)"},{"type":"text","text":"📷 原图.png"}]}}}
+        {"type":"event_msg","payload":{"type":"task_complete","turn_id":"q"}}
+
+        """)
+        let result = try read()
+        XCTAssertEqual(result.receivedInputs, [token])
+        XCTAssertEqual(result.messages.map(\.text), ["开头", "📷 原图.png"])
+        XCTAssertEqual(result.phase, .completed)
+        XCTAssertEqual(try read(), result)
+    }
+
     func testLegacyRowsAndIncrementalRead() throws {
         try append("""
         {"type":"event_msg","payload":{"type":"task_started","turn_id":"A"}}

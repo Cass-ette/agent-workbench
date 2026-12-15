@@ -89,7 +89,7 @@ pub(super) struct Context {
 }
 
 impl Context {
-    fn new(root: &Path) -> Result<Self, String> {
+    pub(super) fn new(root: &Path) -> Result<Self, String> {
         Self::for_home(private_home(root)?)
     }
     pub(super) fn for_home(home: PathBuf) -> Result<Self, String> {
@@ -194,7 +194,7 @@ impl Context {
         }
         cmd
     }
-    fn status(&self) -> Result<Status, String> {
+    pub(super) fn status(&self) -> Result<Status, String> {
         let mut child = self
             .auth_command(Action::Status)
             .spawn()
@@ -351,6 +351,7 @@ pub(super) fn launch(
     source: Option<Conversation>,
     app: tauri::AppHandle,
     state: &AppState,
+    handoff: Option<crate::chat::Handoff>,
 ) -> Result<TerminalInfo, String> {
     validate(root, &workspace, &request, source.as_ref())?;
     let _guard = ACCOUNT.try_lock().map_err(|_| BUSY)?;
@@ -382,6 +383,9 @@ pub(super) fn launch(
         source.as_ref().map(|r| r.id.as_str()),
         false,
     );
+    if let Some(transfer) = handoff {
+        transfer.stop(state, source.as_ref().ok_or("缺少原对话")?)?;
+    }
     launch_terminal(shell, command, false, false, info, Some(watch), app, state)
 }
 

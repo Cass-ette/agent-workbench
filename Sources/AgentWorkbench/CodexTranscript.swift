@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-enum ConversationPhase: String, Sendable {
+enum ConversationPhase: String, Sendable, Decodable {
     case unknown, working, awaitingApproval, awaitingReply, completed, failed, interrupted
 }
 
@@ -30,7 +30,10 @@ struct ConversationSnapshot: Equatable, Sendable {
 /// One reader per tab. The caller supplies the verified rollout path, never a project directory.
 struct CodexTranscriptReader: Sendable {
     private typealias Record = [String: Any]
-    private static let tailLimit = 8 * 1024 * 1024
+    // Codex logs an image twice (response_item and item_completed). A 20 MiB
+    // selection can therefore append over 53 MiB before the next poll.
+    private static let maxImageRecord = 32 * 1024 * 1024
+    private static let tailLimit = 2 * maxImageRecord
     private static let maxLine = 2 * 1024 * 1024
     private static let maxMessages = 200
     private static let maxText = 16_384
@@ -85,7 +88,7 @@ struct CodexTranscriptReader: Sendable {
         }
         if size == offset { return snapshot }
         // A cold read of a huge rollout only needs its recent complete lines.
-        let count = min(Int(size - offset), Self.tailLimit)
+        let count = min(Int(size - offset), Self.tailLimit + 1)
         let start = size - UInt64(count)
         try file.seek(toOffset: start)
         let data = try file.read(upToCount: count) ?? Data()
@@ -95,7 +98,8 @@ struct CodexTranscriptReader: Sendable {
             cursor = end + 1
         }
         while let end = data[cursor...].firstIndex(of: 10) {
-            if end - cursor <= Self.maxLine, let row = Self.record(data[cursor..<end]) {
+            let line = data[cursor..<end]
+            if line.count <= Self.maxLine || Self.mayHaveImageReceipt(line), let row = Self.record(line) {
                 do {
                     try consume(row, position: start + UInt64(cursor))
                 } catch {
@@ -115,6 +119,14 @@ struct CodexTranscriptReader: Sendable {
 
     private static func record(_ data: Data) -> Record? {
         (try? JSONSerialization.jsonObject(with: data)) as? Record
+    }
+
+    private static func mayHaveImageReceipt(_ data: Data) -> Bool {
+        // Skip oversized tool results and the duplicate response_item. Only
+        // event_msg carries the client ID that removes this input from the queue.
+        guard data.count <= maxImageRecord else { return false }
+        let marker = Data("\"event_msg\"".utf8)
+        return data.prefix(256).range(of: marker) != nil || data.suffix(256).range(of: marker) != nil
     }
 
     private mutating func consume(_ row: Record, position: UInt64) throws {

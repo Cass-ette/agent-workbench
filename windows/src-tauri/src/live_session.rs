@@ -181,6 +181,21 @@ fn plain(path: &Path) -> Option<fs::Metadata> {
 }
 
 impl Watch {
+    pub(super) fn original_id(&self) -> Option<&str> {
+        if self.fork { None } else { self.source.as_deref() }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn current_id(&self, handle: &TerminalHandle) -> Option<String> {
+        let identity = || handle.job.try_lock().ok()?.codex_identity();
+        let owner = identity()?;
+        let current = self.read(&mut transcript::Reader::default(), |path| opened_by(path, owner))?;
+        (identity() == Some(owner)).then_some(current.id)
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn current_id(&self, _: &TerminalHandle) -> Option<String> { None }
+
     pub fn new(home: PathBuf, workspace: PathBuf, source: Option<&str>, fork: bool) -> Self {
         Self {
             home,

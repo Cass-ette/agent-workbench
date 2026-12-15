@@ -10,6 +10,7 @@ import {
   Activity,
   Check,
   ChevronDown,
+  Copy,
   CircleHelp,
   FolderOpen,
   KeyRound,
@@ -40,6 +41,7 @@ import { ToolBridge } from "./ToolBridge";
 import { installImagePaste } from "./TerminalClipboard";
 import { reorderSessions, tabDropTarget } from "./SessionOrder";
 import { ConversationPane, phaseLabel, useSessionActivity } from "./SessionActivity";
+import { dropInChat } from "./ChatAttachments";
 import { ChatPane } from "./ChatPane";
 import { ClientPicker, clients, clientName, type ClientKind } from "./ClientPicker";
 import { AppearancePicker, terminalTheme, useAppearance } from "./Appearance";
@@ -125,6 +127,7 @@ interface Session extends TerminalInfo {
   official?: boolean;
   permissions?: string;
   conversation?: boolean;
+  inlineTerminal?: boolean;
 }
 
 interface TerminalOutput {
@@ -197,6 +200,7 @@ function App() {
   const starting = useRef(false);
   const closing = useRef(new Map<string, Promise<boolean>>());
   const [closingIds, setClosingIds] = useState<string[]>([]);
+  const [copyingResume, setCopyingResume] = useState(false);
   const [showProfileDialog, setShowProfileDialog] = useState(false);
   const [editingConnection, setEditingConnection] = useState<KeyProfile | null>(null);
   const [terminalFullscreen, setTerminalFullscreen] = useState(false);
@@ -260,15 +264,16 @@ function App() {
     setSelectedSessionId(id);
   }
 
-  function showConversation(id: string, visible: boolean) {
+  function showConversation(id: string, visible: boolean, inlineTerminal = false) {
     if (id !== currentSessionId.current) return;
     setSessions(current => current.map(tab => tab.id === id && tab.client === "codex"
-      ? { ...tab, conversation: visible } : tab));
+      ? { ...tab, conversation: visible, inlineTerminal: visible && inlineTerminal } : tab));
   }
 
   const canReceiveInput = useCallback((id: string) =>
     currentSessionId.current === id && !closing.current.has(id) &&
-    sessionsRef.current.some(tab => tab.id === id && tab.exitCode === null && !tab.chat && !tab.conversation), []);
+    sessionsRef.current.some(tab => tab.id === id && tab.exitCode === null && !tab.chat &&
+      (!tab.conversation || tab.inlineTerminal)), []);
 
   useEffect(() => {
     window.localStorage.setItem("launchScope", launchScope);
@@ -351,13 +356,28 @@ function App() {
     if (!isNativeTauri() || !loaded) return;
     let cancelled = false;
     let unlisten: (() => void) | undefined;
+    let entered: string | undefined;
     getCurrentWebview().onDragDropEvent((event) => {
-      if (cancelled || event.payload.type !== "drop") return;
+      if (cancelled) return;
+      if (event.payload.type === "enter") entered = currentSessionId.current;
+      if (event.payload.type === "leave") entered = undefined;
+      if (event.payload.type !== "drop") return;
+      const target = entered;
+      entered = undefined;
+      if (target !== undefined && target !== currentSessionId.current) {
+        setNotice("标签已切换，请重新拖入附件。");
+        return;
+      }
       const { paths } = event.payload;
       if (!paths.length) return;
       const sessionId = currentSessionId.current;
       if (!sessionId) {
         setNotice("请先启动终端，再拖入文件。");
+        return;
+      }
+      const tab = sessionsRef.current.find(t => t.id === sessionId);
+      if (tab && (tab.chat || tab.conversation)) {
+        if (!dropInChat(sessionId, paths)) setNotice("当前对话暂时无法接收附件，请稍后重试。");
         return;
       }
       if (!canReceiveInput(sessionId)) {
@@ -578,6 +598,54 @@ function App() {
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
+      starting.current = false;
+      pendingExits.current.clear();
+      setIsStarting(false);
+    }
+  }
+
+  async function copyResumeCommand(session: Session) {
+    const id = session.id;
+    if (copyingResume || currentSessionId.current !== id || closing.current.has(id)) return;
+    setError("");
+    setCopyingResume(true);
+    try {
+      const command = await invoke<string>("codex_resume_command", { sessionId: id });
+      if (currentSessionId.current !== id || closing.current.has(id) ||
+          !sessionsRef.current.some(tab => tab.id === id && tab.exitCode === null)) return;
+      if (!command) throw new Error("未能确认当前会话。");
+      await navigator.clipboard.writeText(command);
+      setNotice("已复制 PowerShell 接续命令。请结束本轮并关闭原标签，再在本机 PowerShell 粘贴运行。");
+    } catch (cause) {
+      if (currentSessionId.current === id) setError(typeof cause === "string" ? cause : "复制失败，请检查剪贴板权限后重试。");
+    } finally {
+      setCopyingResume(false);
+    }
+  }
+
+  async function resumeInTerminal(session: Session, threadId: string, revision: string) {
+    if (starting.current || closing.current.has(session.id) || currentSessionId.current !== session.id) return;
+    if (!window.confirm("在终端接续这条对话？\n将关闭当前图形对话进程，按原配置在同一标签恢复已保存的历史。之后仍可切到「对话」查看排版和发送消息，审批在原终端内处理。")) return;
+    setError("");
+    setNotice("正在核对原会话并启动终端…");
+    starting.current = true;
+    setIsStarting(true);
+    setClosingIds(ids => [...ids, session.id]);
+    try {
+      const info = await invoke<TerminalInfo>("resume_chat_in_terminal", { sessionId: session.id, threadId, revision });
+      if (!info.id || info.chat !== false || !info.history_ref) throw new Error("无法确认终端状态，请先检查运行列表。");
+      const next: Session = {
+        ...session, ...info, mode: "resume", originalHistoryRef: info.history_ref,
+        exitCode: pendingExits.current.get(info.id) ?? null,
+      };
+      setSessions(current => current.map(tab => tab.id === session.id ? next : tab));
+      if (currentSessionId.current === session.id) selectSession(info.id);
+      setNotice("已在原标签启动终端，请核对恢复的对话。");
+    } catch (cause) {
+      setNotice("");
+      setError(errorMessage(cause));
+    } finally {
+      setClosingIds(ids => ids.filter(id => id !== session.id));
       starting.current = false;
       pendingExits.current.clear();
       setIsStarting(false);
@@ -1008,6 +1076,13 @@ function App() {
                   <button aria-pressed={!activeSession.conversation} onClick={() => showConversation(activeSession.id, false)}>终端</button>
                   <button aria-pressed={!!activeSession.conversation} title="在当前终端中查看并继续对话" onClick={() => showConversation(activeSession.id, true)}>对话</button>
                 </div>}
+                {activeSession?.client === "codex" && activeSession.exitCode === null &&
+                  <button className="new-terminal-button copy-resume" aria-label="复制接续命令"
+                    title="复制本机 PowerShell 接续命令，请先结束本轮并关闭原标签后再运行"
+                    disabled={copyingResume || closingIds.includes(activeSession.id)}
+                    onClick={() => void copyResumeCommand(activeSession)}>
+                    <Copy size={14} /><span>{copyingResume ? "核对中…" : "复制接续命令"}</span>
+                  </button>}
                 {activeSession && activeSession.client !== "agy" && !activeSession.chat && !activeSession.conversation && activeSession.exitCode === null &&
                   <button className="secondary-button" onClick={() => {
                     if (activeSession.client !== "agy") setReasoningTarget({ id: activeSession.id, client: activeSession.client });
@@ -1083,7 +1158,7 @@ function App() {
               </div>
             )}
 
-            <div className="terminal-stage">
+            <div className={`terminal-stage${activeSession?.inlineTerminal ? " with-inline-terminal" : ""}`}>
               {!sessions.length && (
                 <div className="terminal-empty">
                   <div className="empty-icon"><TerminalSquare size={22} /></div>
@@ -1095,12 +1170,14 @@ function App() {
               {sessions.map((session) => session.chat ? (
                 <ChatPane key={session.id} sessionId={session.id} project={pathBasename(session.workspace)}
                   model={session.model} active={session.id === selectedSessionId}
+                  onResume={(thread, revision) => resumeInTerminal(session, thread, revision)}
+                  starting={isStarting}
                   running={session.exitCode === null && !closingIds.includes(session.id)} />
               ) : (
                 <TerminalPane
                   key={session.id}
                   session={session}
-                  active={session.id === selectedSessionId && !session.conversation}
+                  active={session.id === selectedSessionId && (!session.conversation || !!session.inlineTerminal)}
                   theme={appearance.resolved}
                   register={registerTerminal}
                   unregister={unregisterTerminal}
@@ -1112,6 +1189,8 @@ function App() {
                   active={session.id === selectedSessionId && !!session.conversation}
                   remoteControl={!!activity.activity.get(session.id)?.remote_control}
                   running={session.exitCode === null && !closingIds.includes(session.id)}
+                  inlineTerminal={session.inlineTerminal}
+                  toggleTerminal={() => showConversation(session.id, true, !session.inlineTerminal)}
                   back={() => showConversation(session.id, false)} />)}
             </div>
           </section>
@@ -1484,7 +1563,8 @@ function TerminalPane({
     };
   }, [register, session.id, session.title, session.workspace, unregister, canReceiveInput]);
 
-  return <div className={`terminal-pane ${active ? "visible" : "hidden"}`} aria-hidden={!active} inert={!active}>
+  return <div className={`terminal-pane ${active ? "visible" : "hidden"}`} aria-hidden={!active} inert={!active}
+    role="region" aria-label={session.inlineTerminal ? "原终端交互" : "终端输出"}>
     {pasteError && <div className="terminal-paste-error" role="alert">粘贴图片失败：{pasteError}</div>}
     <div ref={host} style={{ width: "100%", height: "100%" }} />
   </div>;

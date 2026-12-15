@@ -5,6 +5,7 @@ import App from "../src/App";
 import { permissionStorageKey } from "../src/AgentPermissions";
 
 const { invoke, onDragDropEvent, terminalPaste, terminalOptions, terminalDispose } = vi.hoisted(() => ({ invoke: vi.fn(), onDragDropEvent: vi.fn(), terminalPaste: vi.fn(), terminalOptions: [] as { theme?: { background?: string }; minimumContrastRatio?: number }[], terminalDispose: vi.fn() }));
+const terminalInputs = vi.hoisted(() => new Set<(data: string) => void>());
 
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
@@ -16,7 +17,10 @@ vi.mock("@xterm/xterm", () => ({
     constructor(options: { theme?: { background?: string }; minimumContrastRatio?: number }) { this.options = options; terminalOptions.push(this.options); }
     loadAddon() {}
     open() {}
-    onData() { return { dispose() {} }; }
+    onData(input: (data: string) => void) {
+      terminalInputs.add(input);
+      return { dispose: () => terminalInputs.delete(input) };
+    }
     writeln() {}
     paste(text: string) { terminalPaste(text); }
     dispose() { terminalDispose(); }
@@ -354,6 +358,7 @@ describe("工作会话配置", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     await screen.findByText("echo hello");
     expect(input.value).toBe("");
+    expect(screen.getByRole<HTMLButtonElement>("button", {name:"转到终端"}).disabled).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "仅允许这一次" }));
     await screen.findByText("已收到");
     expect(screen.getByText("本轮文件改动").closest("details")?.open).toBe(false);
@@ -366,6 +371,101 @@ describe("工作会话配置", () => {
     ]);
     expect(terminalOptions).toHaveLength(0);
     expect(invoke.mock.calls.some(([c]) => ["write_terminal", "resize_terminal", "codex_transcript"].includes(c))).toBe(false);
+  });
+
+  it.each([true, false])("复制本机 PowerShell 命令只引用当前标签，不关闭会话 (图形 %s)", async chat => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    const normal = invoke.getMockImplementation()!;
+    const command = "Start-Process -FilePath 'workbench.exe' -ArgumentList '--resume-codex a b' -NoNewWindow -Wait";
+    invoke.mockImplementation(async (name: string, args: any) => {
+      if (name === "start_terminal") return { id: "tab1", title:"Codex", workspace:"C:\\work", chat };
+      if (name === "terminal_activity") return [];
+      if (name === "chat_action") return { session_id: "tab1", phase:"idle", messages:[], thread_id:"thread", revision:"2" };
+      if (name === "codex_resume_command") return command;
+      return normal(name, args);
+    });
+    await openApp();
+    expect(screen.queryByLabelText("复制接续命令")).toBeNull();
+    fireEvent.click(screen.getByRole("button", {name:"Codex"}));
+    fireEvent.click(screen.getByRole("button", {name:chat?"图形对话":"新建会话"}));
+    fireEvent.click(await screen.findByLabelText("复制接续命令"));
+    await screen.findByText(/已复制 PowerShell 接续命令/);
+    expect(invoke).toHaveBeenCalledWith("codex_resume_command", {sessionId:"tab1"});
+    expect(writeText).toHaveBeenCalledWith(command);
+    expect(invoke.mock.calls.some(([c]) => ["stop_terminal","write_terminal","resume_chat_in_terminal"].includes(c))).toBe(false);
+  });
+
+  it("转到终端要先处理草稿并确认，按原会话和版本接续同一标签", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    vi.stubGlobal("confirm", vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true));
+    const normal = invoke.getMockImplementation()!;
+    const info = { id: "chat", title: "Codex", workspace: "C:\\work", chat: true };
+    invoke.mockImplementation(async (command: string, args: any) => {
+      if (command === "start_terminal") return info;
+      if (command === "terminal_activity") return [];
+      if (command === "chat_action") return { session_id: "chat", thread_id: "t", revision: "13",
+        phase: "idle", messages: [{role: "user", text: "测试原对话"}], activities: [] };
+      if (command === "resume_chat_in_terminal") return { ...info, id: "pty", chat: false, history_ref: "ref" };
+      if (command === "codex_transcript") return { id: "t", phase: "completed", messages: [{ id:"1", role:"user", text:"测试原对话" }] };
+      return normal(command, args);
+    });
+    await openApp();
+    fireEvent.click(screen.getByRole("button", { name: "Codex" }));
+    fireEvent.click(screen.getByRole("button", { name: "图形对话" }));
+    await screen.findByText("测试原对话");
+    const trigger = screen.getByRole<HTMLButtonElement>("button", {name:"转到终端"});
+    const input = screen.getByLabelText("对话输入框");
+    fireEvent.change(input, {target:{value:"稍后发送"}});
+    expect(trigger.disabled).toBe(true);
+    fireEvent.change(input, {target:{value:""}});
+    fireEvent.click(trigger);
+    expect(invoke.mock.calls.some(([c]) => c === "resume_chat_in_terminal")).toBe(false);
+    fireEvent.click(trigger);
+    await screen.findByLabelText("终端输出");
+    expect(screen.getAllByRole("tab")).toHaveLength(1);
+    expect(invoke).toHaveBeenCalledWith("resume_chat_in_terminal", {sessionId:"chat", threadId:"t", revision:"13"});
+    expect(invoke.mock.calls.filter(([c]) => c === "start_terminal")).toHaveLength(1);
+    expect(invoke.mock.calls.some(([c]) => c === "stop_terminal")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "对话" }));
+    await screen.findByText("测试原对话");
+    expect(invoke).toHaveBeenCalledWith("codex_transcript", {sessionId:"pty"});
+  });
+
+  it("在对话中展开原终端可操作审批，收起后保留草稿并阻止隐藏终端输入", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const normal = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (command: string, args: any) => {
+      if (command === "start_terminal") return { id: "term-1", title:"Codex", workspace:"C:\\work" };
+      if (command === "terminal_activity") return [];
+      if (command === "codex_transcript") return { id:"t", phase:"working", messages:[{ id:"m", role:"user", text:"已有消息" }] };
+      return normal(command, args);
+    });
+    await openApp();
+    fireEvent.click(screen.getByRole("button", { name: "Codex" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建会话" }));
+    fireEvent.click(await screen.findByRole("button", { name: "对话" }));
+    fireEvent.change(await screen.findByLabelText("对话输入框"), {target:{value:"待发送"}});
+    expect(terminalInputs.size).toBe(1);
+    const input = Array.from(terminalInputs)[0];
+    input("hidden");
+    fireEvent.click(screen.getByRole("button", { name: "终端交互" }));
+    expect(screen.getByRole("region", { name: "原终端交互" })).toBeTruthy();
+    expect(screen.getByText("已有消息")).toBeTruthy();
+    expect(screen.queryByLabelText("对话输入框")).toBeNull();
+    expect(invoke.mock.calls.some(([c]) => c === "write_terminal")).toBe(false);
+    input("\u001b[B");
+    input("\r");
+    fireEvent.click(screen.getByRole("button", {name:"收起终端"}));
+    input("hidden");
+    expect(screen.getByLabelText<HTMLTextAreaElement>("对话输入框").value).toBe("待发送");
+    expect(terminalInputs.has(input)).toBe(true);
+    expect(invoke.mock.calls.filter(([c]) => ["write_terminal", "chat_action", "codex_queue_message"].includes(c)))
+      .toEqual([
+        ["write_terminal", {sessionId:"term-1",data:[27,91,66]}],
+        ["write_terminal", {sessionId:"term-1",data:[13]}],
+      ]);
   });
 
   it("图形对话遇到不确定的发送结果保留草稿，状态刷新不重试提交", async () => {

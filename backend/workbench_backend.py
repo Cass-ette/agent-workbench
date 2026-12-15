@@ -2,6 +2,7 @@
 """Isolated Claude Code / Codex launcher for Anthropic- and OpenAI-compatible gateways. Stdlib only."""
 
 import argparse
+import base64
 from contextlib import closing
 import getpass
 import hashlib
@@ -837,16 +838,20 @@ def official_codex_auth(action):
 
 
 def launch_official_codex(workspace_value, history_ref=None, session_id=None,
-                          permission_mode="restricted", reasoning_effort=None, chat=False):
+                          permission_mode="restricted", reasoning_effort=None, chat=False, check_only=False, finished_turn=None):
     home, environment, command = official_codex_context()
     if not workspace_value or not Path(workspace_value).is_dir():
         raise RuntimeError("请选择存在的项目目录。")
     workspace = Path(workspace_value).resolve(strict=True)
     if history_ref or session_id:
-        history_module().resolve_history(history_ref, session_id, "codex",
+        row = history_module().resolve_history(history_ref, session_id, "codex",
             [(home, OFFICIAL_CODEX, OFFICIAL_CODEX_LABEL)], [], workspace=workspace)
+        if finished_turn:
+            _check_handoff(row, finished_turn)
     if official_codex_status(home, environment, command) != "signedIn":
         raise RuntimeError("未能确认工作台的 ChatGPT 登录状态，请在电脑上打开「官方账号」检查。")
+    if check_only:
+        return 0
     if session_id:
         command += ["resume", session_id]
     command += ["--cd", str(workspace), "--no-alt-screen", "--no-daemon",
@@ -1124,8 +1129,13 @@ def codex_transcript_targets(rows):
     return result
 
 
-def _same_interruption(path, expected):
-    """A stop is a boundary. Do not wake a different or more recent stop."""
+def _check_handoff(row, turn):
+    if not _same_interruption(row["_path"], turn, handoff=True):
+        raise RuntimeError("最后一轮尚未保存或已变化，请稍后再试。")
+
+
+def _same_interruption(path, expected, *, handoff=False):
+    """Match the latest turn boundary. Handoffs also accept completed turns."""
     with Path(path).open("rb") as stream:
         length = stream.seek(0, os.SEEK_END)
         start = max(0, length - 256 * 1024)
@@ -1143,6 +1153,8 @@ def _same_interruption(path, expected):
             continue
         event = row["payload"]
         kind = event.get("type")
+        if handoff and kind in ("task_complete", "turn_complete", "turn_aborted", "turn_failed"):
+            return event.get("turn_id") == expected
         if kind == "turn_aborted":
             return (event.get("turn_id") or f"offset-{position}") == expected
         if kind in ("task_started", "turn_started", "task_complete", "turn_complete",
@@ -1151,20 +1163,59 @@ def _same_interruption(path, expected):
     return False
 
 
+def _queue_projection(token, inputs):
+    """Compare normalized image bytes. Never open any path supplied by the queue."""
+    text, images = "", []
+    if not isinstance(inputs, list) or not 1 <= len(inputs) <= 9:
+        return None
+    for part in inputs:
+        if not isinstance(part, dict):
+            return None
+        if part.get("type") == "image" and not text and part.get("detail") is None and len(images) < 8:
+            url = part.get("url")
+            if not isinstance(url, str) or not url.startswith("data:image/") or ";base64," not in url:
+                return None
+            try:
+                data = base64.b64decode(url.split(";base64,", 1)[1], validate=True)
+            except ValueError:
+                return None
+            if not data:
+                return None
+            images.append(hashlib.sha256(data).hexdigest())
+        elif part.get("type") == "text" and not text and not part.get("text_elements"):
+            text = part.get("text")
+            if not isinstance(text, str) or not text.strip() or "\0" in text or len(text.encode()) > 16384:
+                return None
+        else:
+            return None
+    if not text:
+        return None
+    result = dict(input_id=token, text=text)
+    if images:
+        result["image_digests"] = images
+    return result
+
+
+def _queue_fingerprint(request, queued_id, projection):
+    # The CLI may resize a local image. Bind the exact bytes in its queue/add
+    # receipt to this submission so retry never has to reopen the source file.
+    parts = [request["thread_id"], request["input_id"], request["text"],
+             request.get("attachments", []), queued_id, projection]
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
 def _queue_head(rpc, thread, seq):
     rows = rpc("thread/queue/list", dict(threadId=thread, limit=1), seq)["data"]
     if not rows:
         return None
     item = rows[0]
-    inputs = item["input"]
+    projection = _queue_projection(item.get("clientUserMessageId"), item["input"])
     if (not isinstance(item.get("id"), str) or not item["id"]
             or not isinstance(item.get("clientUserMessageId"), str)
             or not history_module()._valid_id(item["clientUserMessageId"])
-            or len(inputs) != 1 or inputs[0].get("type") != "text" or inputs[0].get("text_elements")
-            or not isinstance(inputs[0].get("text"), str) or not inputs[0]["text"].strip()
-            or len(inputs[0]["text"].encode()) > 16384):
+            or projection is None):
         raise RuntimeError("队首含无法核对的内容，未操作队列。请回到原终端检查。")
-    return item["id"], dict(input_id=item["clientUserMessageId"], text=inputs[0]["text"])
+    return item["id"], projection
 
 
 def codex_queue_message(request, *, start_only=False):
@@ -1180,9 +1231,7 @@ def codex_queue_message(request, *, start_only=False):
     if (not isinstance(row, dict) or not isinstance(row.get("pid"), int) or row["pid"] < 2
             or not isinstance(row.get("instance"), str) or not row["instance"]
             or not isinstance(thread, str) or not history_module()._valid_id(thread)
-            or not isinstance(token, str) or not history_module()._valid_id(token)
-            or not isinstance(text, str) or not text.strip() or "\0" in text
-            or len(text.encode("utf-8")) > 16384):
+            or not isinstance(token, str) or not history_module()._valid_id(token)):
         raise RuntimeError("请检查会话和消息内容，单次最多 16 KiB。")
 
     # Don't trust a cached transcript, a user-supplied path or the current UI profile.
@@ -1195,6 +1244,16 @@ def codex_queue_message(request, *, start_only=False):
         raise RuntimeError("未找到原终端的实时连接，消息未发送。")
     if interrupted and not endpoint:
         raise RuntimeError("原终端已中断，当前连接不支持启动队列。消息未发送，请在原终端操作。")
+    fingerprint = request.get("queue_fingerprint") if start_only else None
+    if fingerprint is not None:
+        if not isinstance(fingerprint, str) or len(fingerprint) != 64 or not isinstance(text, str):
+            raise RuntimeError("无法确认原消息，请在原终端核对。")
+    else:
+        import chat_runtime
+        try:
+            inputs, _ = chat_runtime.compose_input(text, request.get("attachments", []))
+        except chat_runtime.AttachmentError as exc:
+            raise RuntimeError(str(exc)) from None
 
     def send(write, receive):
         def rpc(method, params, seq=None):
@@ -1227,25 +1286,38 @@ def codex_queue_message(request, *, start_only=False):
                 raise RuntimeError("对话状态已经变化，请刷新后核对原会话。")
             head = _queue_head(rpc, thread, 4)
             if start_only:
-                if not head or head[1] != dict(input_id=token, text=text):
+                if fingerprint is not None:
+                    matches = head and head[1]["input_id"] == token and _queue_fingerprint(request, *head) == fingerprint
+                else:
+                    matches = head and head[1] == _queue_projection(token, inputs)
+                if not matches:
                     raise RuntimeError("队首消息已变化，未启动其他消息。请在原终端核对。")
                 queued_id = head[0]
             elif head:
+                if "image_digests" in head[1]:
+                    raise RuntimeError("队首已有图片，当前草稿已保留。请先在原终端核对并处理。")
                 return dict(receipt, paused_head=head[1], queue_notice="有更早的待发消息，已保留当前草稿。")
         if not start_only:
             result = rpc("thread/queue/add", dict(threadId=thread, clientUserMessageId=token,
-                                                  input=[dict(type="text", text=text, text_elements=[])]), 2)
+                                                  input=inputs), 2)
             item = result["queuedSubmission"]
-            if item.get("clientUserMessageId") != token or not item.get("id"):
+            if item.get("clientUserMessageId") != token or not isinstance(item.get("id"), str) or not item["id"]:
                 raise ValueError()
             queued_id = item["id"]
+            if len(inputs) > 1:  # Images precede the text part.
+                expected = _queue_projection(token, item.get("input"))
+                if (not expected or expected["text"] != inputs[-1]["text"]
+                        or len(expected.get("image_digests", [])) != len(inputs) - 1):
+                    return dict(receipt, queue_notice="消息已入队，无法核对图片。请到原终端检查，勿重复发送。")
+                receipt["queue_fingerprint"] = _queue_fingerprint(request, queued_id, expected)
+            else:
+                expected = _queue_projection(token, inputs)
         if interrupted:
             # Interrupted Codex threads intentionally ignore queue/add. Only
             # start the exact FIFO head on an explicit user gesture. A race
             # with automatic dispatch must never enqueue a second copy.
             try:
-                if not start_only and _queue_head(rpc, thread, 5) != (
-                        queued_id, dict(input_id=token, text=text)):
+                if not start_only and _queue_head(rpc, thread, 5) != (queued_id, expected):
                     return dict(receipt, queue_notice="队列已变化，正在等待原会话确认，请勿重复发送。")
                 if not _same_interruption(target["path"], interrupted):
                     return dict(receipt, queue_notice="对话状态已变化，消息已入队，请勿重复发送。")
@@ -1285,7 +1357,7 @@ def _legacy_queue(home, row, send):
         timeout = threading.Timer(12, process.kill)
         timeout.start()
         try:
-            return send(write, lambda: json.loads(process.stdout.readline(1024 * 1024)))
+            return send(write, lambda: json.loads(process.stdout.readline(codex_live.MAX_QUEUE_PACKET)))
         finally:
             try:
                 process.stdin.close()
@@ -1365,7 +1437,8 @@ def history_projects(include_archived=False):
 
 
 def launch_history(history_ref, session_id, client, profile_id, model, workspace_value,
-                   gateway_value=None, include_global=False, *, original=False, force_fork=False, permission_mode="restricted", reasoning_effort=None):
+                   gateway_value=None, include_global=False, *, original=False, force_fork=False,
+                   permission_mode="restricted", reasoning_effort=None, check_only=False, finished_turn=None):
     agent_reasoning.normalize(reasoning_effort)
     session_history = history_module()
     codex_roots, claude_roots = history_roots()
@@ -1405,6 +1478,10 @@ def launch_history(history_ref, session_id, client, profile_id, model, workspace
     matches = session_history.can_resume_in_place(row, profile_id, model, gateway, fingerprint)
     if original and not matches:
         raise RuntimeError("无法确认原 Key 或网关仍可用；可从当前项目的历史创建分支。")
+    if finished_turn:
+        _check_handoff(row, finished_turn)
+    if check_only:
+        return 0
     same_config = matches and not force_fork
     if same_config:
         home, seed = Path(row["_home"]), Path(row["_path"])
@@ -1865,6 +1942,64 @@ def menu():
             print("未完成：" + str(exc), file=sys.stderr)
 
 
+def _require_unused_rollout(handle):
+    """Require a successful scan, including our own descriptor, before restoring."""
+    try:
+        result = subprocess.run(["/usr/sbin/lsof", "-nP", "-Fpa", "--", handle.name],
+                                capture_output=True, check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError("未能确认原会话是否空闲，请稍后再试。") from None
+    fields = result.stdout.splitlines()
+    if b"p%d" % os.getpid() not in fields or any(field.startswith(b"a") and field != b"ar" for field in fields):
+        raise RuntimeError("这条对话仍在使用。请等本轮结束并关闭原标签，再执行同一条命令。")
+
+
+def open_external_codex(ref, thread, pid=0, *, system=False):
+    """A copied command refers to one local history record. Never inherit an arbitrary CODEX_HOME."""
+    import fcntl
+    history = history_module()
+    roots, _ = global_history_roots() if system else history_roots()
+    row = history.resolve_history(ref, thread, "codex", roots, [])
+    path, home = Path(row["_path"]), Path(row["_home"])
+    workspace = row["workspace"]
+    if not workspace or not Path(workspace).is_absolute() or not Path(workspace).is_dir():
+        raise RuntimeError("原项目目录不可用，请在工作台核对。")
+    binding = {"pid": pid, "instance": "external", "profile": row["profile_id"],
+               "global": system, "workspace": workspace, "source": ref}
+    confirmed = codex_transcript_target(binding, path)
+    if not confirmed or confirmed.get("path") != str(path) or confirmed["id"] != thread:
+        raise RuntimeError("未能确认原会话，已取消接续。")
+    if pid > 1 and not system:
+        target = codex_transcript_targets([binding]).get("external")
+        if target and target.get("endpoint") and target["id"] == thread and target["path"] == str(path):
+            endpoint, _ = target["endpoint"]
+            codex_live.verify_join(target)
+            env = dict(os.environ, CODEX_HOME=str(home))
+            for name in ("CODEX_SQLITE_HOME", "OPENAI_API_KEY", "OPENAI_BASE_URL", "WORKBENCH_GATEWAY_KEY", "CCH_API_KEY"):
+                env.pop(name, None)
+            print("正在连接原终端。请保留工作台标签，两边共用同一条对话。", flush=True)
+            os.chdir(workspace)
+            os.execve(CODEX, [str(CODEX), "--remote", "unix://" + str(endpoint), "resume", thread,
+                               "--cd", workspace, "--no-alt-screen"], env)
+            return
+    with path.open("rb") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise RuntimeError("另一个终端已在接续此会话。") from None
+        _require_unused_rollout(handle)
+        if system:
+            os.chdir(workspace)
+            os.set_inheritable(handle.fileno(), True)
+            os.execvpe("codex", ["codex", "resume", thread, "--cd", workspace],
+                       dict(os.environ, CODEX_HOME=str(home)))
+            return
+        print("将使用原账号和项目恢复历史，默认限制联网并按需审批。", flush=True)
+        if row["profile_id"] == OFFICIAL_CODEX:
+            return launch_official_codex(workspace, ref, thread)
+        return launch_history(ref, thread, "codex", None, None, workspace, original=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="独立启动 Claude / Codex，不修改原客户端配置")
     parser.add_argument("action", nargs="?", default="menu", choices=[
@@ -1875,11 +2010,14 @@ def main():
         "profile-models", "add-profile-stdin", "remove-profile", "set-gateway-stdin",
         "set-profile-gateway-stdin", "launch", "codex-launch", "agy-launch", "agy-history",
         "tools-get", "tools-save", "tools-import",
-        "screen-probe", "codex-transcripts-stdin", "codex-queue-stdin", "codex-queue-start-stdin", "codex-official-status",
+        "screen-probe", "codex-open", "codex-transcripts-stdin", "codex-queue-stdin", "codex-queue-start-stdin", "codex-official-status",
         "codex-official-login", "codex-official-logout", "codex-official-launch",
     ])
     parser.add_argument("--terminal-pid", type=int, default=0)
+    parser.add_argument("--system-history", action="store_true")
     parser.add_argument("--chat", action="store_true")
+    parser.add_argument("--check-resume", action="store_true")
+    parser.add_argument("--finished-turn")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--profile-id")
     parser.add_argument("--workspace")
@@ -1902,10 +2040,24 @@ def main():
                            or arguments.session_id or arguments.fork_history
                            or arguments.client not in (None, "codex")):
         parser.error("图形对话目前只支持在工作台新建 Codex 会话。")
+    if (arguments.check_resume or arguments.finished_turn) and (arguments.action not in ("history-resume-original", "codex-official-launch")
+                                   or not arguments.history_ref or not arguments.session_id or arguments.chat):
+        parser.error("请指定原会话以检查接续条件。")
+    if arguments.action == "codex-open":
+        return open_external_codex(arguments.history_ref, arguments.session_id, arguments.terminal_pid,
+                                   system=arguments.system_history)
     if arguments.action == "codex-transcripts-stdin":
-        targets = codex_transcript_targets(json.load(sys.stdin))
-        print(json.dumps({k: {"path": v["path"], "id": v["id"], "live": bool(v.get("endpoint"))}
-                          for k, v in targets.items()}))
+        requests = json.load(sys.stdin)
+        targets = codex_transcript_targets(requests)
+        visible = {row["instance"] for row in requests if row.get("checkInteraction")}
+        views = {}
+        for key, target in targets.items():
+            live = bool(target.get("endpoint"))
+            page = dict(path=target["path"], id=target["id"], live=live)
+            if live and key in visible:
+                page["interaction"] = codex_live.interaction(target)
+            views[key] = page
+        print(json.dumps(views))
         return 0
     if arguments.action in ("codex-queue-stdin", "codex-queue-start-stdin"):
         print(json.dumps(codex_queue_message(json.load(sys.stdin),
@@ -1914,7 +2066,8 @@ def main():
     migrate_legacy_layout()
     if arguments.action == "codex-official-launch":
         return launch_official_codex(arguments.workspace, arguments.history_ref, arguments.session_id,
-                                     arguments.permission_mode, arguments.reasoning_effort, chat=arguments.chat)
+                                     arguments.permission_mode, arguments.reasoning_effort, chat=arguments.chat,
+                                     check_only=arguments.check_resume, finished_turn=arguments.finished_turn)
     if arguments.action.startswith("codex-official-"):
         return official_codex_auth(arguments.action.removeprefix("codex-official-"))
     if arguments.action.startswith("tools-"):
@@ -1975,7 +2128,9 @@ def main():
         if not all((arguments.history_ref, arguments.session_id, arguments.client, arguments.workspace)):
             raise RuntimeError("恢复会话缺少历史来源或工作目录。")
         return launch_history(arguments.history_ref, arguments.session_id, arguments.client,
-                              None, None, arguments.workspace, original=True, permission_mode=arguments.permission_mode, reasoning_effort=arguments.reasoning_effort)
+                              None, None, arguments.workspace, original=True, permission_mode=arguments.permission_mode,
+                              reasoning_effort=arguments.reasoning_effort, check_only=arguments.check_resume,
+                              finished_turn=arguments.finished_turn)
     if arguments.action in {"history-launch", "history-import-launch"}:
         if not all((arguments.history_ref, arguments.session_id, arguments.client,
                     arguments.profile_id, arguments.workspace)):

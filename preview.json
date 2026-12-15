@@ -1,50 +1,50 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.36 测试版（Pre-release）\n\n## 三端测试版 · Codex 图形对话、Markdown 和 TeX\n\n- Windows 和 Android 的图形对话沿用 Mac 的离线排版。支持标题、列表、表格、代码块、行内公式和独立公式，复制回复可取回原文。\n- Mac 修复中断后消息停在队列的问题。使用实时连接时可以直接发新消息，已有待发消息时先点「继续发送」，保留新草稿。\n- Windows 的 Codex 终端切到「对话」后可直接发多行消息。兼容队列可能需要约 10 秒。已中断时请回终端继续，避免重复入队。\n- Android 接续电脑后，先「接管输入」。电脑确认会话支持时，直接点「发送」。只显示「填入终端」时，核对草稿后在终端按回车。\n- Android 更新桥接后新开的 Debian 或 Termux Codex 终端可切到「对话」查看已确认的会话，支持填入草稿。完整 Linux VM 请从「新建对话」进入图形模式。\n- 建议等运行中的任务完成再升级。配置与历史沿用原目录，升级后可从「恢复最近对话」接续。\n\n\n源码提交：c2b9753a144417a031b36482119193f828122d00",
+  "notes": "1.2.0-beta.37 测试版（Pre-release）\n\n## 三端测试版 · 从图形对话接续到终端\n\n- Mac 和 Windows 在 Codex 标签上方点「复制接续命令」，粘贴到本机终端或 Windows PowerShell。命令不包含密钥。Mac 支持实时连接的终端可以保留原标签，其他情况请等本轮结束、处理草稿并关闭原标签后再运行。\n- 从终端打开「对话」后，点「终端交互」即可在同一页操作原终端。Android 点「展开原终端」。按实际提示选择允许、拒绝或回答问题，收起后继续编辑原草稿。\n- Mac、Windows 和 Android 本地 Debian 的独立 Codex 图形对话可以在完成一轮后转到终端。工作台核对原会话与配置，等图形进程退出再恢复同一条历史。已保存的消息会保留，临时进程状态会结束。\n- 支持附件的对话输入框可以预览、移除和发送图片与文件。PNG、JPEG 和 WebP 会作为图像发送，其他文件向 Codex 提供主机路径。Mac 中断后继续发送会核对原队首，避免重复提交。\n- 建议等运行中的任务完成再升级。手机使用本地 Debian 新功能前请更新桥接。升级保留原配置和历史。\n\n\n源码提交：be4ee24f10994a4ebbb489a10c00f302fcfbe8d8",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49358924946-1/Agent-Workbench-macos-universal-1.2.0-beta.36.zip",
-      "size": 7322274,
-      "sha256": "d84002fe224318dd75c2c997713284942155a0c53e1723bd12580eaeb6e9d111",
-      "release_version": "1.2.0-beta.36"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49513144662-1/Agent-Workbench-macos-universal-1.2.0-beta.37.zip",
+      "size": 7535837,
+      "sha256": "ce0cefddc5627f78a0aaf5a47db5419da4910c25af7f0755ef33bddd2c24e6a8",
+      "release_version": "1.2.0-beta.37"
     },
     {
       "platform": "windows",
       "arch": "x64",
       "channel": "preview",
-      "version": "0.1.97",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49358924946-1/Agent-Workbench-windows-x64-1.2.0-beta.36-setup.exe",
-      "size": 4133925,
-      "sha256": "6ecce2cd1e5ac7c60f4db7ae3c42c1ee6485da21dbcf3cc34224149d49184fde",
-      "release_version": "1.2.0-beta.36"
+      "version": "0.1.98",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49513144662-1/Agent-Workbench-windows-x64-1.2.0-beta.37-setup.exe",
+      "size": 4166944,
+      "sha256": "89cd3f43c75dd26f02cd79c77ca8fceec05a71277072fe756882ea91639f06c1",
+      "release_version": "1.2.0-beta.37"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.144",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49358924946-1/Agent-Workbench-android-universal-1.2.0-beta.36.apk",
-      "size": 10014738,
-      "sha256": "fd497c75731bbb4f950ebef685d6194115f3dbdad5e30b7581184b58a9e6b567",
-      "build": 146,
+      "version": "0.1.145",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49513144662-1/Agent-Workbench-android-universal-1.2.0-beta.37.apk",
+      "size": 10053738,
+      "sha256": "c8de2c8dc6da9235cb32a3310dcc868d3b6b430a9a90f33efc6b0608013f033b",
+      "build": 147,
       "signing": "development",
-      "release_version": "1.2.0-beta.36"
+      "release_version": "1.2.0-beta.37"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.144",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49358924946-1/Agent-Workbench-android-universal-1.2.0-beta.36.apk",
-      "size": 10014738,
-      "sha256": "fd497c75731bbb4f950ebef685d6194115f3dbdad5e30b7581184b58a9e6b567",
-      "build": 146,
+      "version": "0.1.145",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-49513144662-1/Agent-Workbench-android-universal-1.2.0-beta.37.apk",
+      "size": 10053738,
+      "sha256": "c8de2c8dc6da9235cb32a3310dcc868d3b6b430a9a90f33efc6b0608013f033b",
+      "build": 147,
       "signing": "release",
-      "release_version": "1.2.0-beta.36"
+      "release_version": "1.2.0-beta.37"
     }
   ]
 }

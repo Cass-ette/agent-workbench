@@ -380,3 +380,13 @@ button { color: inherit; }
 .manual-model input { background: var(--ctp-base); color: var(--ctp-text); border: 1px solid var(--line); border-radius: 6px; }
 input[type="checkbox"], input[type="radio"] { accent-color: var(--ctp-accent); }
 .brand-mark { color: var(--ctp-accent); background: var(--ctp-mantle); }
+
+.profile-dialog.update-dialog { width: min(590px, 100%); gap: 12px; }
+.update-dialog > * { flex-shrink: 0; }
+.update-dialog .update-notes { max-height: 16vh; }
+.desktop-clients { border-top: 1px solid var(--line); padding-top: 12px; display: grid; gap: 12px; line-height: 1.5; font-size: 13px; }
+.desktop-clients > div, .desktop-clients label { display: flex; align-items: center; gap: 10px; justify-content: space-between; }
+.desktop-clients label span:first-of-type { min-width: 0; flex: 1; }
+.desktop-clients label span:last-of-type { font-size: 12px; }
+.desktop-clients small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ctp-muted); }
+.desktop-clients p { white-space: pre-line; overflow-wrap: anywhere; }

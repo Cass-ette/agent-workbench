@@ -28,6 +28,7 @@ stage_app() {
     mkdir -p "$app/Contents/Resources/Harness"
     cp Resources/Harness/*.pdf Resources/Harness/LICENSE "$app/Contents/Resources/Harness"
     cp Resources/AppIcon.icns "$app/Contents/Resources/"
+    cp backend/desktop_clients.py shared/desktop-clients.json backend/agent_reasoning.py backend/codex_live.py "$app/Contents/Resources/backend/"
     cp backend/{agy_history,session_history,usage_records,gateway_billing,model_pricing,pricing_service}.py "$app/Contents/Resources/backend/"
     cp backend/{pricing_reference,deepseek_reference}.json "$app/Contents/Resources/backend/"
     # Each test copy has its own settings and history directory alongside the app.

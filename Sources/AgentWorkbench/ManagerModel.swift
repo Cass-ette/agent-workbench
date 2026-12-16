@@ -447,7 +447,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     }
 }
 
-private struct BackendClient: Sendable {
+struct BackendClient: Sendable {
     let scriptURL: URL
     let pythonPath: String
 
@@ -468,7 +468,8 @@ private struct BackendClient: Sendable {
             .split(separator: ":")
             .map { String($0) + "/python3" }
         // Finder's PATH often selects the system Python with an older TLS stack first.
-        let candidates = configuredPython
+        let runtime = Bundle.main.resourceURL?.appendingPathComponent("Python/run-python").path
+        let candidates = configuredPython + (runtime.map { [$0] } ?? [])
             + ["/opt/homebrew/bin/python3", "/usr/local/bin/python3",
                NSHomeDirectory() + "/miniconda3/bin/python3"]
             + pathCandidates
@@ -477,6 +478,11 @@ private struct BackendClient: Sendable {
             throw BackendError(message: "找不到 Python 3；无法启动隔离后端。")
         }
         pythonPath = python
+    }
+
+    func desktopClients(install: String? = nil) async throws -> [DesktopClient] {
+        let args = install.map { ["clients-install", "--client", $0] } ?? ["clients-list"]
+        return try JSONDecoder().decode([DesktopClient].self, from: await run(args))
     }
 
     func run(_ arguments: [String], stdin: Data? = nil) async throws -> Data {
@@ -2336,7 +2342,7 @@ final class ManagerModel: ObservableObject {
             setError(entry == nil ? "请选择调用 Key、模型和工作目录。" : "无法确认这条历史的原调用配置。请选回原配置、模型和目录后启动一次，再恢复。")
             return
         }
-        guard AntigravityCLI.executable != nil else { setError("找不到 agy，请先安装 Antigravity CLI。"); return }
+        guard AntigravityCLI.executable != nil else { setError("请到「更新与客户端」安装 Antigravity。"); return }
         let protocolName = entry?.agy_protocol ?? agyProtocols[profile.id] ?? "openai"
         guard ["openai", "genai"].contains(protocolName) else { setError("无法确认原网关协议。"); return }
         var args = [backend.scriptURL.path, "agy-launch", "--profile-id", profile.id, "--model", model,
@@ -2378,7 +2384,7 @@ final class ManagerModel: ObservableObject {
         } ?? "/bin/zsh"
         var command = [client.rawValue]
         if client == .agy {
-            guard let executable = AntigravityCLI.executable else { setError("找不到 agy，请先安装 Antigravity CLI。"); return }
+            guard let executable = AntigravityCLI.systemExecutable else { setError("系统 CLI 模式需要系统安装的 agy，请改用工作台配置或安装系统版。"); return }
             command = [executable]
             if let history {
                 guard UUID(uuidString: history.sessionID) != nil else { setError("agy 会话 ID 无效。"); return }

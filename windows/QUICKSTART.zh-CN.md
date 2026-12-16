@@ -14,10 +14,7 @@ Agent 工作台把 Claude Code、Codex 和 Antigravity 放在同一窗口的独�
 
 1. 打开 [GitHub Releases](https://github.com/Cass-ette/agent-workbench/releases)，下载 `Agent-Workbench-Windows-x64-*-setup.exe`，在 Windows 10/11 x64 上运行安装。
 2. 安装包需要 Microsoft WebView2；系统缺少它时，安装程序会联网安装。此版本未做商业代码签名，首次运行可能出现发布者确认，请核对下载来源及发布页提供的 SHA-256。
-3. 提前安装准备使用的客户端，安装后重新打开工作台，让它读取更新后的 PATH：
-   - [Claude Code 官方安装说明](https://code.claude.com/docs/en/setup)。
-   - [Codex CLI 官方安装说明](https://developers.openai.com/codex/cli/)。
-   - Antigravity 用户需安装 Google 的 Windows 版 CLI。将 `agy.exe`、`agy.cmd` 或 `agy.ps1` 所在目录加入 PATH，在 PowerShell 中确认能运行 `agy --version`。只使用其他客户端时无需安装。
+3. 在空白工作区点「安装客户端」，或从右上角「更新与客户端」勾选需要的客户端，核对版本后确认。请保持联网。工作台会下载原生程序并校验，安装完成后可直接创建会话。已有系统版时沿用原渠道更新。只有使用「系统 CLI」模式才需另行配置系统命令和 PATH。
 4. 普通使用无需 Rust、Visual Studio 或源码构建。源码 ZIP 不能当作 Windows 安装包运行。
 
 ## 第一次启动任务

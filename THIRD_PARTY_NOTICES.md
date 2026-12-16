@@ -3,6 +3,10 @@
 The root MIT license covers this project's original code. Third-party projects
 retain their own licenses and copyright notices.
 
+- The macOS client includes CPython 3.12.16 from
+  [python-build-standalone](https://github.com/astral-sh/python-build-standalone/releases/tag/20261215).
+  The PSF license is in each runtime's `lib/python3.12/LICENSE.txt`.
+  The original runtimes retain their third-party notices.
 - The macOS client vendors [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm).
   Its MIT license and source revision are in `Vendor/SwiftTerm/LICENSE` and
   `Vendor/SwiftTerm/UPSTREAM.md`.

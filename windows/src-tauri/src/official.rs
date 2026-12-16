@@ -70,17 +70,6 @@ fn private_home(root: &Path) -> Result<PathBuf, String> {
     Ok(home)
 }
 
-fn cli_path(dirs: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf, String> {
-    for dir in dirs.into_iter().filter(|d| d.is_absolute()) {
-        for name in ["codex.exe", "codex.cmd", "codex.ps1"] {
-            let path = dir.join(name);
-            if path.is_file() {
-                return Ok(path);
-            }
-        }
-    }
-    Err("找不到 Codex CLI，请先安装并将其添加到 PATH。".into())
-}
 
 pub(super) struct Context {
     pub(super) home: PathBuf,
@@ -93,16 +82,8 @@ impl Context {
         Self::for_home(private_home(root)?)
     }
     pub(super) fn for_home(home: PathBuf) -> Result<Self, String> {
-        let mut dirs: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
-            .filter(|p| p.is_absolute())
-            .collect();
-        if let Some(user) = env::var_os("USERPROFILE") {
-            dirs.push(PathBuf::from(user).join(".local/bin"));
-        }
-        if let Some(appdata) = env::var_os("APPDATA") {
-            dirs.push(PathBuf::from(appdata).join("npm"));
-        }
-        let cli = cli_path(dirs.iter().cloned())?;
+        let dirs = crate::desktop_clients::directories();
+        let cli = crate::desktop_clients::resolve("codex")?;
         let mut env: Vec<_> = [
             "SystemRoot",
             "WINDIR",
@@ -416,7 +397,7 @@ mod tests {
             Context {
                 env: vec![("CODEX_HOME", home.as_os_str().to_owned())],
                 home,
-                cli: cli_path([cli_dir]).unwrap(),
+                cli: crate::desktop_clients::find_in("codex", [cli_dir]).unwrap(),
             }
         }
     }

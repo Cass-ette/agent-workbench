@@ -474,10 +474,13 @@ final class WorkbenchUpdates: ObservableObject {
 struct WorkbenchUpdateSheet: View {
     @ObservedObject var updates: WorkbenchUpdates
     let manager: ManagerModel
+    @State private var clientBusy = false
+    @State private var confirmInstall = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("工作台更新").font(.headline)
+            Text("更新与客户端").font(.title2.bold())
+            Text("Agent Workbench").font(.headline)
             Toggle("接收测试版更新", isOn: Binding(
                 get: { updates.receivePreviewUpdates },
                 set: { updates.setReceivePreviewUpdates($0) }
@@ -493,7 +496,7 @@ struct WorkbenchUpdateSheet: View {
                 .foregroundStyle(.secondary)
             if updates.nextVersion != nil {
                 ScrollView { Text(updates.notes.isEmpty ? "此版本暂无更新说明。" : updates.notes).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
-                    .frame(maxHeight: 230)
+                    .frame(height: 90)
             }
             if updates.downloading { ProgressView(value: updates.progress) }
             if updates.checking || updates.installing { ProgressView().controlSize(.small) }
@@ -504,12 +507,12 @@ struct WorkbenchUpdateSheet: View {
                 if updates.downloading {
                     Button("取消下载") { updates.cancel() }
                 } else {
-                    Button("稍后") { updates.show = false }.disabled(updates.installing)
+                    Button("稍后") { updates.show = false }.disabled(updates.installing || clientBusy)
                     if updates.installed {
                         Button("重启工作台") { updates.restart() }.buttonStyle(.borderedProminent)
                     } else if updates.archive != nil {
                         Button("丢弃安装包") { updates.discardDownload() }.disabled(updates.installing || updates.checking)
-                        Button("安装并重启") { updates.install(manager: manager) }.buttonStyle(.borderedProminent).disabled(updates.installing || updates.checking)
+                        Button("安装并重启") { confirmInstall = true }.buttonStyle(.borderedProminent).disabled(updates.installing || updates.checking || clientBusy)
                     } else if updates.nextVersion != nil {
                         Button("重新检查") { Task { await updates.check(manual: true) } }.disabled(updates.checking)
                         Button("下载更新") { updates.download() }.buttonStyle(.borderedProminent).disabled(updates.checking)
@@ -518,9 +521,18 @@ struct WorkbenchUpdateSheet: View {
                     }
                 }
             }
+            Divider()
+            DesktopClientsView(busy: $clientBusy)
+                .disabled(updates.installing || updates.installed)
         }
         .padding(22)
-        .frame(width: 500)
-        .interactiveDismissDisabled(updates.installing)
+        .frame(width: 580)
+        .interactiveDismissDisabled(updates.installing || clientBusy)
+        .alert("安装工作台并重启？", isPresented: $confirmInstall) {
+            Button("稍后", role: .cancel) {}
+            Button("确认安装") { updates.install(manager: manager) }
+        } message: {
+            Text("即将安装 " + (updates.nextVersion ?? "") + "。请先保存草稿，等待运行中的任务结束。客户端版本不会随工作台自动切换。")
+        }
     }
 }

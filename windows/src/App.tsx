@@ -201,6 +201,7 @@ function App() {
   const closing = useRef(new Map<string, Promise<boolean>>());
   const [closingIds, setClosingIds] = useState<string[]>([]);
   const [copyingResume, setCopyingResume] = useState(false);
+  const [setupClients, setSetupClients] = useState(0);
   const [showProfileDialog, setShowProfileDialog] = useState(false);
   const [editingConnection, setEditingConnection] = useState<KeyProfile | null>(null);
   const [terminalFullscreen, setTerminalFullscreen] = useState(false);
@@ -864,7 +865,7 @@ function App() {
         <div className="topbar-status">
           <span className="status-dot" />本机工作区
           <AppearancePicker value={appearance.mode} change={appearance.changeMode} />
-          <WorkbenchUpdate running={sessions.filter((session) => session.exitCode === null).length} />
+          <WorkbenchUpdate setupClients={setupClients} running={sessions.filter((session) => session.exitCode === null).length} />
         </div>
       </header>
 
@@ -1164,6 +1165,7 @@ function App() {
                   <div className="empty-icon"><TerminalSquare size={22} /></div>
                   <strong>准备运行</strong>
                   <span>{official ? "登录 ChatGPT 后，选择项目目录启动 Codex。" : launchScope === "system" ? "选择项目目录，使用系统配置启动。" : "选择模型和项目目录，启动一个终端工作会话。"}</span>
+                  {launchScope !== "system" && !config.profiles.length && <button onClick={() => setSetupClients(value => value + 1)}>安装客户端</button>}
                   {launchScope === "workbench" && !selectedProfile && <button onClick={() => setShowProfileDialog(true)}><Plus size={14} />添加调用配置</button>}
                 </div>
               )}

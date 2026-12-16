@@ -18,11 +18,13 @@ Android 可通过 SSH 接续新版 Mac / Windows 工作台内的同一终端，�
 
 | 平台 | 下载 | 另外需要什么 |
 | --- | --- | --- |
-| Windows 10/11 x64 | Windows x64 安装程序（`*-setup.exe`） | WebView2（缺少时联网补装）以及所用的 Claude Code、Codex 或 Antigravity CLI。 |
-| macOS 14+（Apple Silicon / Intel） | macOS 通用 ZIP | Python 3 和所用的 CLI。 |
+| Windows 10/11 x64 | Windows x64 安装程序（`*-setup.exe`） | WebView2 缺少时联网补装。可在工作台内选装客户端。 |
+| macOS 14+（Apple Silicon / Intel） | macOS 通用 ZIP | 已含后端 Python。可在工作台内选装客户端。 |
 | Android 8+ | Android APK | Termux。用应用内的安装向导补齐 Debian 与 CLI。 |
 
-支持应用内更新的版本可以在 macOS 左侧栏、Windows 窗口右上角或 Android 顶栏打开常驻的「检查更新」入口，发现新版时显示版本号。macOS 应用菜单也保留同一入口。查看更新说明后可以下载，等任务完成再安装。原地升级保留工作台配置、Key 和对话历史。也可以从发布页手动下载。发布流程见[三端更新与发布](docs/updates.zh-CN.md)。
+**首次使用桌面版**　打开「安装客户端」或「更新与客户端」，勾选 Codex、Claude Code、Antigravity 中需要的项，确认下载。工作台从官方来源获取原生程序，无需自行安装 Node.js、npm 或三款桌面应用。安装后可登录 Codex 官方账号，或在「工作台配置」添加自己的网关和调用 Key。已安装的系统版可以继续用，只有「系统 CLI」模式需要先在系统终端装好对应命令。
+
+macOS 左侧栏和 Windows 右上角有「更新与客户端」，Android 顶栏有「检查更新」，发现工作台新版时显示版本号。macOS 应用菜单也保留同一入口。查看更新说明后可以下载，等任务完成再安装。原地升级保留工作台配置、Key 和对话历史。也可以从发布页手动下载。发布流程见[三端更新与发布](docs/updates.zh-CN.md)。
 
 **不用 CCHP 也能用。** 可以直连兼容的模型 API 或第三方网关，填写该服务的地址和它签发的调用 Key。支持自定义 API 前缀（例如 `/proxy/v1`、`/api/paas/v4`），不会重复拼接 `/v1`。裸域名仍默认使用 `/v1`；仅根路径 `/v1` 维持旧版的地址规范化，避免改变历史配置身份。模型列表可选：依次尝试 API 前缀下的 `/models`，未提供时再尝试 `/v1/models`；404/405/501 会提示手动填写 ID，401/403、网络和重定向错误仍显示。添加配置可取消读取列表，此时 Key 与模型尚未验证。启动不依赖模型目录或名单；实际鉴权、模型可用性和协议由 CLI 请求确认。Claude Code 需要 Anthropic Messages（`/v1/messages`），Codex 需要 OpenAI Responses（`/v1/responses`）。只提供 Chat Completions 的接口不能直接驱动这两个客户端。CCHP 专属的余额和账单功能需要网关提供对应接口；不影响普通模型调用。
 
@@ -102,7 +104,7 @@ Windows 也可在客户端栏选择 Antigravity，使用系统 CLI 或工作台�
 
 ## macOS
 
-macOS 测试版支持使用本机已安装的 Antigravity CLI（实测 agy 1.5.20）。在任务配置栏点彩色 Google G，选择「工作台配置」，再选调用 Key、模型和项目目录。「选择模型」里可按配置选择 OpenAI Chat Completions 或 Gemini GenerateContent；两种网关都需支持 Bearer Key。模型也可手动填写。侧栏「恢复最近对话」跨目录查找，默认显示所选客户端，也可切到「全部客户端」。右侧会话菜单按当前客户端和目录恢复最近或选定的对话，沿用该对话的原配置。要改用其他 Key 或模型，先选择目标配置，在右侧选「从历史创建分支」，选择同目录下已空闲的原对话，确认后启动。agy 分支复制会话记录并获得独立 ID，两条对话共用项目文件。「系统 CLI」沿用终端里的 agy 配置。Android 的两种用法见下文，Windows 适配进度见 [#47](https://github.com/Cass-ette/agent-workbench/issues/47)。
+macOS 测试版可在「更新与客户端」安装 Antigravity，也可使用已装的系统版。在任务配置栏点彩色 Google G，选择「工作台配置」，再选调用 Key、模型和项目目录。「选择模型」里可按配置选择 OpenAI Chat Completions 或 Gemini GenerateContent；两种网关都需支持 Bearer Key。模型也可手动填写。侧栏「恢复最近对话」跨目录查找，默认显示所选客户端，也可切到「全部客户端」。右侧会话菜单按当前客户端和目录恢复最近或选定的对话，沿用该对话的原配置。要改用其他 Key 或模型，先选择目标配置，在右侧选「从历史创建分支」，选择同目录下已空闲的原对话，确认后启动。agy 分支复制会话记录并获得独立 ID，两条对话共用项目文件。「系统 CLI」沿用终端里的 agy 配置。Android 的两种用法见下文，Windows 操作见[快速上手](windows/QUICKSTART.zh-CN.md)。
 
 **Android 本地运行**　在「运行环境」选择 Debian 或 Linux VM，勾选需要的客户端后点「安装 / 检查」。Antigravity 按需下载 Google 官方 Linux CLI，按设备架构和运行环境校验安装包。回到工作区，在同一个「客户端」菜单选 Antigravity，选择手机上的调用配置、模型、协议与项目目录。Debian 使用工作台的项目历史恢复和分支；VM 使用当前配置的最近对话或终端内选择。密钥保存在手机。
 
@@ -144,9 +146,9 @@ Claude requires an Anthropic Messages-compatible gateway. Codex requires an Open
 
 ## Build
 
-Requirements: macOS 14+, Swift 6.2+, Python 3, and whichever CLI you intend to use (`~/.local/bin/claude` and/or `~/.local/bin/codex`). The build script produces a universal arm64/x86_64 application. The included Docker Compose template is one optional gateway deployment path.
+Building the Mac app requires macOS 14+, Swift 6.2+, Python 3 and network access to download the pinned Python runtimes on the first build. The build script produces a universal arm64/x86_64 application. The included Docker Compose template is one optional gateway deployment path.
 
-For remote HTTPS metadata queries, the macOS app prefers Homebrew or Miniconda Python over the system Python, whose older LibreSSL may fail TLS negotiation even when a browser connects successfully. Set `WORKBENCH_PYTHON` in the app's launch environment to choose a specific Python executable. This affects only the app's metadata backend, not the configured gateway or the Agent CLI. Windows uses Rustls and Android uses the system HTTPS implementation; neither depends on macOS Python.
+The macOS bundle includes a private Python runtime for Apple Silicon and Intel. Set `WORKBENCH_PYTHON` to override the backend interpreter. Windows uses Rustls and Android uses the system HTTPS implementation.
 
 Run `./build-app.command`. The app bundle is written to `build/Agent Workbench.app`. Run `./package-friend.command` to create a client-only ZIP. This ad-hoc signed build is not notarized; broad distribution requires an Apple Developer ID signature and notarization.
 

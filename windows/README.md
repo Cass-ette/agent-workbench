@@ -7,7 +7,7 @@ Windows desktop client for running Claude Code, Codex and Antigravity CLI in ind
 For normal use, download the Windows x64 installer from [GitHub Releases](https://github.com/Cass-ette/agent-workbench/releases) and follow the [Chinese quick start](QUICKSTART.zh-CN.md). Docker, a local CCHP server, and local models are unnecessary when using an existing compatible gateway. The selected CLI may have its own runtime requirements.
 
 - Windows 10/11 with the WebView2 Evergreen Runtime.
-- The selected agent CLI (`claude`, `codex` or `agy`) installed and available on `PATH`.
+- Use **更新与客户端** to install native Claude Code, Codex or Antigravity for workbench sessions. **系统 CLI** uses a separate system installation on `PATH`.
 - A compatible local gateway or HTTPS gateway with a downstream API key.
 
 ## Development

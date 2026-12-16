@@ -1,0 +1,10 @@
+#!/bin/sh
+# Keep bytecode and environment-dependent Python search paths out of the signed app.
+set -eu
+case "$(/usr/bin/uname -m)" in
+    arm64) arch=aarch64 ;;
+    x86_64) arch=x86_64 ;;
+    *) exit 1 ;;
+esac
+export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/cert.pem}"
+exec "${0%/*}/$arch/bin/python3" -B -E -s "$@"

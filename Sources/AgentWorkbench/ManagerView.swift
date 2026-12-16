@@ -143,11 +143,11 @@ struct ManagerView: View {
             .padding(.top, 14)
             .padding(.bottom, 20)
             Button { updates.open() } label: {
-                Label(updates.nextVersion.map { "新版 \($0)" } ?? "检查更新",
+                Label(updates.nextVersion.map { "新版 \($0)" } ?? "更新与客户端",
                       systemImage: updates.nextVersion == nil ? "arrow.triangle.2.circlepath" : "arrow.down.circle")
             }
             .buttonStyle(.borderless)
-            .help("当前版本 \(updates.current) · 查看更新说明或检查新版本")
+            .help("当前版本 \(updates.current) · 查看更新说明、安装或更新客户端")
             .padding(.horizontal, 16)
             .padding(.bottom, 14)
 
@@ -222,8 +222,11 @@ struct ManagerView: View {
                 } description: {
                     Text("添加 API 网关或登录 Codex 官方账号")
                 } actions: {
-                    Button("添加配置") { isAddProfilePresented = true }
-                        .buttonStyle(.borderedProminent)
+                    VStack(spacing: 8) {
+                        Button("安装客户端") { updates.open() }
+                        Button("添加配置") { isAddProfilePresented = true }
+                            .buttonStyle(.borderedProminent)
+                    }
                 }
                 .padding(12)
                 #endif

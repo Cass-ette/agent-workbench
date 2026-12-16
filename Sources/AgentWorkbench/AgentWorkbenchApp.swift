@@ -48,7 +48,7 @@ struct AgentWorkbenchApp: App {
         .defaultSize(width: 1180, height: 780)
         .commands {
             CommandGroup(after: .appInfo) {
-                Button("检查更新…") { updates.open() }
+                Button("更新与客户端…") { updates.open() }
             }
             CommandMenu("外观") {
                 Picker("外观", selection: $appearance.mode) {

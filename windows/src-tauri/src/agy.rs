@@ -128,28 +128,9 @@ fn gateway_base(gateway: &str, protocol: &str) -> Result<String, String> {
 }
 
 fn installed_cli() -> Result<PathBuf, String> {
-    let mut dirs: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
-    if let Some(user) = env::var_os("USERPROFILE") {
-        dirs.push(PathBuf::from(user).join(".local/bin"));
-    }
-    find_cli(dirs)
+    crate::desktop_clients::resolve("agy")
 }
 
-fn find_cli(dirs: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf, String> {
-    let dirs: Vec<_> = dirs.into_iter().filter(|p| p.is_absolute()).collect();
-    for dir in &dirs {
-        for name in ["agy.exe", "agy.cmd", "agy.ps1"] {
-            let path = dir.join(name);
-            if path.is_file() {
-                return Ok(path);
-            }
-        }
-    }
-    Err(
-        "找不到 agy.exe、agy.cmd 或 agy.ps1，请先安装 Antigravity CLI 并将其添加到 PATH，然后重启工作台。"
-            .into(),
-    )
-}
 
 pub(super) fn prepare(
     root: &Path,
@@ -657,15 +638,15 @@ mod tests {
         fs::write(first.join("agy.cmd"), b"shim").unwrap();
         fs::write(second.join("agy.exe"), b"executable").unwrap();
         assert_eq!(
-            find_cli([first.clone(), second.clone()]).unwrap(),
+            crate::desktop_clients::find_in("agy", [first.clone(), second.clone()]).unwrap(),
             first.join("agy.cmd")
         );
         fs::write(first.join("agy.exe"), b"local executable").unwrap();
         assert_eq!(
-            find_cli([first.clone(), second]).unwrap(),
+            crate::desktop_clients::find_in("agy", [first.clone(), second]).unwrap(),
             first.join("agy.exe")
         );
-        assert!(find_cli([PathBuf::from("relative")]).is_err());
+        assert!(crate::desktop_clients::find_in("agy", [PathBuf::from("relative")]).is_err());
     }
 
     #[test]

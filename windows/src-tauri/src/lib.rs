@@ -19,6 +19,7 @@ mod reasoning;
 mod terminal_job;
 mod usage;
 mod updates;
+mod desktop_clients;
 pub mod tools;
 use keyring::Entry;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -956,13 +957,8 @@ fn start_terminal_inner(
             .map(|arg| quote_powershell(arg))
             .collect::<Vec<_>>()
             .join(" ");
-        if handoff.is_some() {
-            let context = official::Context::for_home(selected_home.clone())?;
-            let cli = quote_powershell(&context.cli.to_string_lossy());
-            format!("& {cli} {command_args}")
-        } else {
-            format!("& 'codex' {command_args}")
-        }
+        let cli = quote_powershell(&desktop_clients::resolve("codex")?.to_string_lossy());
+        format!("& {cli} {command_args}")
     } else if request.client == "claude" {
         let claude_home = selected_home.clone();
         fs::create_dir_all(&claude_home)
@@ -1021,7 +1017,9 @@ fn start_terminal_inner(
             .map(|arg| quote_powershell(arg))
             .collect::<Vec<_>>()
             .join(" ");
-        format!("& 'claude' {command_args}")
+        let cli = quote_powershell(&desktop_clients::resolve("claude")?.to_string_lossy());
+        shell.env("DISABLE_AUTOUPDATER", "1");
+        format!("& {cli} {command_args}")
     } else {
         return Err("暂不支持所选客户端".into());
     };
@@ -1443,6 +1441,8 @@ pub fn run() {
             tools::tools_get,
             tools::tools_save,
             tools::tools_import,
+            desktop_clients::desktop_clients,
+            desktop_clients::install_desktop_client,
             updates::check_workbench_update,
             updates::download_workbench_update,
             updates::cancel_workbench_update,

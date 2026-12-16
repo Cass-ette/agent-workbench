@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
 import agent_reasoning
 import codex_live
+import desktop_clients
 
 
 USER_ROOT = Path.home()
@@ -46,8 +47,8 @@ CODEX_HOME_ROOT = TEST_ROOT / "codex"
 OFFICIAL_CODEX = "official-codex"
 OFFICIAL_CODEX_LABEL = "Codex 官方账号"
 CLAUDE_BRANCH_ROOT = TEST_ROOT / "claude-branches"
-CLAUDE = USER_ROOT / ".local/bin/claude"
-CODEX = USER_ROOT / ".local/bin/codex"
+CLAUDE = desktop_clients.executable("claude") or USER_ROOT / ".local/bin/claude"
+CODEX = desktop_clients.executable("codex") or USER_ROOT / ".local/bin/codex"
 GATEWAY = "http://127.0.0.1:8081"
 DEFAULT_MODEL = "kimi-for-coding-highspeed"
 GATEWAY_CONFIG = TEST_ROOT / "gateway.json"
@@ -624,9 +625,9 @@ def run_agy(arguments):
     validate_model_id(arguments.model)
     path = os.pathsep.join([os.environ.get("PATH", os.defpath), str(USER_ROOT / ".local/bin"),
                             "/opt/homebrew/bin", "/usr/local/bin"])
-    executable = shutil.which("agy", path=path)
+    executable = str(desktop_clients.executable("agy") or "")
     if not executable:
-        raise RuntimeError("找不到 agy，请先安装 Antigravity CLI。")
+        raise RuntimeError("请到「更新与客户端」安装 Antigravity。")
     gateway = profile["gateway"]
     if arguments.gateway_url and normalize_gateway(arguments.gateway_url) != gateway:
         raise RuntimeError("调用配置地址已变更，请刷新配置后重试。")
@@ -795,7 +796,7 @@ def official_codex_context():
     executable = next((p for p in [CODEX, *(d / "codex" for d in search)]
                        if p.is_file() and os.access(p, os.X_OK)), None)
     if executable is None:
-        raise RuntimeError("找不到 Codex CLI，请先安装并检查 PATH。")
+        raise RuntimeError("请到「更新与客户端」安装 Codex。")
     allowed = ("USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "TERM", "COLORTERM",
                "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
                "SSL_CERT_FILE", "SSL_CERT_DIR", "SSH_AUTH_SOCK")
@@ -964,7 +965,7 @@ def terminal_history_files(pids, client, *, endpoints=None):
         children = {}
         programs = {}
         parents = {}
-        installed = (USER_ROOT / ".local/bin" / client).resolve()
+        installed = (desktop_clients.executable(client) or USER_ROOT / ".local/bin" / client).resolve()
         for line in table.splitlines():
             fields = line.split(None, 2)
             if len(fields) == 3:
@@ -1539,7 +1540,7 @@ def launch_codex_profile(profile_id, model, workspace_value, session_mode, gatew
     gateway = normalize_gateway(gateway_value) if gateway_value else profile["gateway"]
     validate_model_id(model)
     if not CODEX.is_file():
-        raise RuntimeError("未找到原有 Codex 可执行文件；没有修改原入口。")
+        raise RuntimeError("请到「更新与客户端」安装 Codex。")
     codex_home = codex_config(profile_id, model, gateway, workspace,
                               fingerprint=history_module().key_fingerprint(key), reasoning_effort=reasoning_effort)
     remember_workspace(workspace)
@@ -1846,7 +1847,7 @@ def build_launch(key, model, smoke=False, workspace=None, session_mode="new", ga
 def launch(model, smoke=False, selected_key=None, selected_name=None, workspace=None, session_mode="new", gateway=None,
            config_dir=None, permission_mode="restricted", reasoning_effort=None):
     if not CLAUDE.is_file():
-        raise RuntimeError("未找到原有 Claude 可执行文件；没有修改原入口。")
+        raise RuntimeError("请到「更新与客户端」安装 Claude Code。")
     key = selected_key if selected_key is not None else read_key()
     gateway = normalize_gateway(gateway) if gateway else gateway_url()
     validate_model_id(model)
@@ -2003,7 +2004,7 @@ def open_external_codex(ref, thread, pid=0, *, system=False):
 def main():
     parser = argparse.ArgumentParser(description="独立启动 Claude / Codex，不修改原客户端配置")
     parser.add_argument("action", nargs="?", default="menu", choices=[
-        "menu", "setup", "status", "models", "plan", "chat", "smoke", "usage",
+        "clients-list", "clients-install", "menu", "setup", "status", "models", "plan", "chat", "smoke", "usage",
         "profile-account", "profile-billing", "billing-settings", "save-billing-stdin", "remove-billing",
         "profile-pricing", "save-pricing-source-stdin",
         "gui-state", "terminal-history-refs", "history-list", "history-list-global", "history-archive-stdin", "history-rename-stdin", "history-projects", "history-project-archive-stdin", "history-project-create-stdin", "history-project-rename-stdin", "history-project-delete-stdin", "history-project-assign-stdin", "history-launch", "history-import-launch", "history-resume-original",
@@ -2043,6 +2044,11 @@ def main():
     if (arguments.check_resume or arguments.finished_turn) and (arguments.action not in ("history-resume-original", "codex-official-launch")
                                    or not arguments.history_ref or not arguments.session_id or arguments.chat):
         parser.error("请指定原会话以检查接续条件。")
+    if arguments.action in ("clients-list", "clients-install"):
+        if arguments.action == "clients-install":
+            desktop_clients.install(arguments.client)
+        print(json.dumps(desktop_clients.inventory()))
+        return 0
     if arguments.action == "codex-open":
         return open_external_codex(arguments.history_ref, arguments.session_id, arguments.terminal_pid,
                                    system=arguments.system_history)

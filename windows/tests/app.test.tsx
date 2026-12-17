@@ -216,6 +216,9 @@ describe("工作会话配置", () => {
       fireEvent.click(screen.getByRole("button", { name: "新建会话" }));
       await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(i));
     }
+    // Tab markup can appear before StrictMode finishes mounting the xterm effects.
+    await waitFor(() => expect(terminalInputs.size).toBe(3));
+    const inputs = [...terminalInputs];
     const disposed = terminalDispose.mock.calls.length;
     fireEvent.click(open);
     const dialog = within(screen.getByRole("dialog", { name: "运行列表" }));
@@ -229,6 +232,7 @@ describe("工作会话配置", () => {
     fireEvent.click(first);
     expect(screen.queryByRole("dialog", { name: "运行列表" })).toBeNull();
     expect(screen.getByRole("tab", { selected: true })).toBe(screen.getAllByRole("tab")[0]);
+    expect([...terminalInputs]).toEqual(inputs);
     expect(terminalDispose.mock.calls.length).toBe(disposed);
     expect(invoke.mock.calls.filter(([command]) => command === "start_terminal")).toHaveLength(3);
     expect(invoke.mock.calls.filter(([command]) => ["write_terminal", "stop_terminal", "start_global_terminal"].includes(command))).toHaveLength(0);

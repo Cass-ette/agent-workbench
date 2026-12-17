@@ -144,7 +144,7 @@ def gateway_url():
                 return normalize_gateway(data["url"])
         except (OSError, ValueError, RuntimeError):
             data = {}
-    configured = os.environ.get("CCHP_GATEWAY_URL", "").strip()
+    configured = os.environ.get("WORKBENCH_GATEWAY_URL", "").strip() or os.environ.get("CCHP_GATEWAY_URL", "").strip()
     if configured:
         return normalize_gateway(configured)
     return GATEWAY
@@ -288,7 +288,7 @@ def read_key():
 def load_profiles():
     profiles = []
     if KEY_FILE.is_file():
-        profiles.append({"id": "free", "name": "AutoBits 免费（默认）", "path": KEY_FILE,
+        profiles.append({"id": "free", "name": "默认调用配置", "path": KEY_FILE,
                          "gateway": gateway_url(), "model_catalog_url": default_model_catalog_url()})
     if PROFILE_INDEX.is_file():
         data = json.loads(PROFILE_INDEX.read_text())
@@ -361,8 +361,8 @@ def save_profile_key(label, key, gateway=None, read_models=True, model_catalog_u
 def add_profile_key():
     if not sys.stdin.isatty():
         raise RuntimeError("请在你自己的终端或桌面入口运行此操作；密钥输入会隐藏。")
-    label = input("给这把本机调用 Key 起个名字（例如 AutoBits 付费）：")
-    key = getpass.getpass("本机 CCHP 下游调用 Key（输入隐藏）：")
+    label = input("给这把本机调用 Key 起个名字（例如个人开发）：")
+    key = getpass.getpass("模型 API 或网关调用 Key（输入隐藏）：")
     profile = save_profile_key(label, key)
     print("已安全保存；只校验模型列表，没有发起推理。")
     print("名称：" + profile["name"] + "；此 Key 可用模型：" + str(profile["model_count"]))
@@ -394,22 +394,12 @@ def remove_profile_key(profile_id):
         raise RuntimeError("本机 Key 文件是符号链接，已停止删除。")
     if not key_path.is_file():
         raise RuntimeError("本机 Key 文件不存在或不是普通文件，已停止删除。")
-    billing_dir = TEST_ROOT / "billing"
-    if billing_dir.is_symlink():
-        raise RuntimeError("账单目录是符号链接，已停止删除。")
-    billing_paths = [billing_dir / (profile_id + ".json"),
-                     billing_dir / (profile_id + ".json.bak")]
-    for path in billing_paths:
-        if path.is_symlink() or (path.exists() and not path.is_file()):
-            raise RuntimeError("关联的账单凭据不是普通文件，已停止删除。")
 
     name = index.pop(profile_id)
     if isinstance(name, dict):
         name = name.get("name", "未知配置")
     if not isinstance(name, str):
         name = "未知配置"
-    for path in billing_paths:
-        path.unlink(missing_ok=True)
     key_path.unlink()
     private_write(PROFILE_INDEX, json.dumps(index, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps({"id": profile_id, "name": name, "removed": True}, ensure_ascii=False))
@@ -458,14 +448,14 @@ def pricing_service(online=False, force=False):
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from pricing_service import PricingService
-    return PricingService(load_profiles(), TEST_ROOT / "pricing", read_profile_key, private_write, online, force)
+    return PricingService(load_profiles(), TEST_ROOT / "pricing", private_write, online, force)
 
 
 def profile_pricing(profile_id, force=False):
-    profile = billing_profile(profile_id)
+    profile = pricing_profile(profile_id)
     service = pricing_service(online=True, force=force)
     # Prime routing for all historic profiles, so the selected Key cannot change
-    # how unrelated sessions are priced. Calls only public/account metadata APIs.
+    # how unrelated sessions are priced. Only public price sources are used here.
     for identity in service.profiles:
         service.context(identity)
     models_path = TEST_ROOT / "pricing" / (profile_id + "-models.json")
@@ -485,7 +475,7 @@ def profile_pricing(profile_id, force=False):
 
 
 def save_pricing_source(profile_id):
-    profile = billing_profile(profile_id)
+    profile = pricing_profile(profile_id)
     payload = json.load(sys.stdin)
     if not isinstance(payload, dict) or not isinstance(payload.get("url"), str):
         raise RuntimeError("价格来源格式不正确。")
@@ -498,83 +488,11 @@ def save_pricing_source(profile_id):
     profile_pricing(profile_id, force=True)
 
 
-def billing_module():
-    sys.dont_write_bytecode = True
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import gateway_billing
-    return gateway_billing
-
-
-def billing_profile(profile_id):
+def pricing_profile(profile_id):
     profile = next((p for p in load_profiles() if p["id"] == profile_id), None)
     if profile is None:
         raise RuntimeError("找不到所选调用配置。")
     return profile
-
-
-def billing_config(profile):
-    path = TEST_ROOT / "billing" / (profile["id"] + ".json")
-    if not path.exists():
-        return None
-    if path.is_symlink() or path.stat().st_mode & 0o077:
-        raise RuntimeError("账单凭据文件权限不符合要求，请重新连接。")
-    data = json.loads(path.read_text())
-    if not isinstance(data, dict):
-        raise RuntimeError("账单连接配置损坏，请重新连接。")
-    if data.get("gateway") != profile["gateway"]:
-        return None  # Changing the gateway never forwards a saved management token.
-    data["console"] = normalize_gateway(data["console"])
-    return data
-
-
-def profile_account(profile_id):
-    profile = billing_profile(profile_id)
-    data = billing_module().account_snapshot(profile["gateway"], read_profile_key(profile))
-    print(json.dumps({**data, "profile_id": profile_id, "gateway": profile["gateway"]}, ensure_ascii=False))
-
-
-def profile_billing(profile_id):
-    profile = billing_profile(profile_id)
-    config = billing_config(profile)
-    data = billing_module().billing_snapshot(config["console"], config["token"]) if config else {
-        "status": "unconfigured", "message": "逐次账单需要单独连接控制台的只读管理 Token。", "records": []}
-    print(json.dumps({**data, "profile_id": profile_id, "gateway": profile["gateway"]}, ensure_ascii=False))
-
-
-def billing_settings(profile_id):
-    config = billing_config(billing_profile(profile_id))
-    print(json.dumps({"console": config["console"] if config else "", "configured": config is not None}))
-
-
-def save_billing_from_stdin(profile_id):
-    profile = billing_profile(profile_id)
-    payload = json.load(sys.stdin)
-    if not isinstance(payload, dict) or not isinstance(payload.get("console"), str) or not isinstance(payload.get("token"), str):
-        raise RuntimeError("账单连接请求格式不正确。")
-    console = normalize_gateway(payload["console"])
-    token = payload["token"].strip()
-    existing = billing_config(profile)
-    if not token and existing and existing["console"] == console:
-        token = existing["token"]
-    if not token.startswith("cch_auth_live_") or len(token) < 20 or any(c.isspace() for c in token):
-        raise RuntimeError("请填写 CCHP 只读管理 Token（cch_auth_live_ 开头），不是模型调用 Key。")
-    snapshot = billing_module().billing_snapshot(console, token)
-    if snapshot["status"] not in {"ok", "partial"}:
-        raise RuntimeError(snapshot["message"] or "无法读取账单，未保存凭据。")
-    path = TEST_ROOT / "billing" / (profile_id + ".json")
-    if path.exists():
-        private_write(path.with_suffix(".json.bak"), path.read_text())
-    private_write(path, json.dumps({"gateway": profile["gateway"], "console": console, "token": token}) + "\n")
-    print(json.dumps({**snapshot, "profile_id": profile_id, "gateway": profile["gateway"]}, ensure_ascii=False))
-
-
-def remove_billing(profile_id):
-    profile = billing_profile(profile_id)
-    path = TEST_ROOT / "billing" / (profile["id"] + ".json")
-    for candidate in (path, path.with_suffix(".json.bak")):
-        candidate.unlink(missing_ok=True)
-    print(json.dumps({"removed": True}))
-
 
 def set_gateway_from_stdin():
     payload = json.load(sys.stdin)
@@ -1650,7 +1568,7 @@ def choose_session_mode():
         return "new"
     if choice not in {"2", "3"}:
         raise RuntimeError("会话选项无效；没有启动 Claude。")
-    print("恢复会话会把该会话的历史上下文发送给刚才选择的 CCHP Key 和上游模型。")
+    print("恢复会话会把该会话的历史上下文发送给所选配置对应的服务商。")
     if input("确认恢复？输入 Y 继续：").strip().lower() != "y":
         raise RuntimeError("已取消恢复；原会话未修改。")
     return "continue" if choice == "2" else "resume"
@@ -1776,8 +1694,8 @@ def fetch_models(key, gateway=None, model_catalog_url=""):
 def setup_key():
     if not sys.stdin.isatty():
         raise RuntimeError("请在你自己的终端或桌面测试入口中运行 setup；密钥输入会隐藏。")
-    print("只填本机 CCHP 创建的「本机自用 · AutoBits 免费」完整调用 Key。")
-    print("输入不显示，不要填上游 Key；本步骤仅查询模型列表，不调用模型。")
+    print("请填写当前默认 API 地址对应的调用 Key。")
+    print("输入不显示。本步骤仅查询模型列表，不调用模型。")
     key = getpass.getpass("本机免费调用 Key：").strip()
     if not key or len(key) > 4096 or any(c.isspace() for c in key) or key[:1] in {"'", '"'}:
         raise RuntimeError("格式不正确；请粘贴完整 Key，不带引号、空格或换行。")
@@ -1866,15 +1784,12 @@ def launch(model, smoke=False, selected_key=None, selected_name=None, workspace=
         try:
             result = subprocess.run(command, env=environment, cwd=cwd, capture_output=True, text=True, timeout=120)
         except subprocess.TimeoutExpired:
-            raise RuntimeError("请求超过 120 秒，已停止本次客户端测试；请查看 CCHP 使用记录。") from None
+            raise RuntimeError("请求超过 120 秒，已停止本次客户端测试；请查看服务商的用量记录。") from None
         stdout = result.stdout.replace(key, "[密钥已隐藏]")
         stderr = result.stderr.replace(key, "[密钥已隐藏]")
-        reservation_rejected = "billing/reserve: insufficient balance" in stdout or "billing/reserve: insufficient balance" in stderr
         private_write(TEST_ROOT / "latest-smoke.json", json.dumps({"model": model, "gateway": gateway_url(), "exit_code": result.returncode, "duration_seconds": round(time.monotonic()-started, 2), "stdout": stdout, "stderr": stderr}, ensure_ascii=False, indent=2) + "\n")
         if stdout.strip(): print(stdout.strip())
         if stderr.strip(): print(stderr.strip(), file=sys.stderr)
-        if reservation_rejected:
-            print("CCHP 本地预扣余额不足，请求在转发到上游前已被拒绝；没有调用 AutoBits。请勿重复重试。")
         return result.returncode
     os.chdir(cwd)
     os.execve(CLAUDE, command, environment)
@@ -2005,7 +1920,6 @@ def main():
     parser = argparse.ArgumentParser(description="独立启动 Claude / Codex，不修改原客户端配置")
     parser.add_argument("action", nargs="?", default="menu", choices=[
         "clients-list", "clients-install", "menu", "setup", "status", "models", "plan", "chat", "smoke", "usage",
-        "profile-account", "profile-billing", "billing-settings", "save-billing-stdin", "remove-billing",
         "profile-pricing", "save-pricing-source-stdin",
         "gui-state", "terminal-history-refs", "history-list", "history-list-global", "history-archive-stdin", "history-rename-stdin", "history-projects", "history-project-archive-stdin", "history-project-create-stdin", "history-project-rename-stdin", "history-project-delete-stdin", "history-project-assign-stdin", "history-launch", "history-import-launch", "history-resume-original",
         "profile-models", "add-profile-stdin", "remove-profile", "set-gateway-stdin",
@@ -2106,12 +2020,6 @@ def main():
         if arguments.action == "profile-pricing": profile_pricing(arguments.profile_id, arguments.force)
         else: save_pricing_source(arguments.profile_id)
         return 0
-    billing_actions = {"profile-account": profile_account, "profile-billing": profile_billing,
-                       "billing-settings": billing_settings, "save-billing-stdin": save_billing_from_stdin,
-                       "remove-billing": remove_billing}
-    if arguments.action in billing_actions:
-        if not arguments.profile_id: raise RuntimeError("缺少 profile-id。")
-        billing_actions[arguments.action](arguments.profile_id); return 0
     if arguments.action == "plan": plan(arguments.model); return 0
     if arguments.action == "gui-state": gui_state(); return 0
     if arguments.action == "terminal-history-refs":

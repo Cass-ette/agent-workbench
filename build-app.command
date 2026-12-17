@@ -4,7 +4,7 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_PATH="$PROJECT_DIR/build/Agent Workbench.app"
 ARM64_BINARY="$PROJECT_DIR/.build/release/AgentWorkbench"
-X86_SCRATCH="/tmp/cchp-manager-x86-build"
+X86_SCRATCH="/tmp/agent-workbench-x86-build"
 MACOS_DESIGNATED_REQUIREMENT='designated => identifier "com.cassette.agentworkbench"'
 
 cd "$PROJECT_DIR"
@@ -23,7 +23,6 @@ cp backend/desktop_clients.py shared/desktop-clients.json "$APP_PATH/Contents/Re
 cp backend/agy_client.py backend/agy_history.py backend/workbench_backend.py backend/session_history.py backend/agent_reasoning.py "$APP_PATH/Contents/Resources/backend/"
 cp backend/chat_runtime.py backend/codex_live.py backend/tool_bridge.py backend/screen_mcp.py "$APP_PATH/Contents/Resources/backend/"
 cp backend/usage_records.py "$APP_PATH/Contents/Resources/backend/usage_records.py"
-cp backend/gateway_billing.py "$APP_PATH/Contents/Resources/backend/gateway_billing.py"
 cp backend/model_pricing.py backend/pricing_service.py backend/pricing_reference.json backend/deepseek_reference.json "$APP_PATH/Contents/Resources/backend/"
 mkdir -p "$APP_PATH/Contents/Resources/Harness"
 cp Resources/Harness/*.pdf Resources/Harness/LICENSE "$APP_PATH/Contents/Resources/Harness"

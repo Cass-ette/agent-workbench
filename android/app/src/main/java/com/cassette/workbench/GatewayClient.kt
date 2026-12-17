@@ -15,7 +15,7 @@ object GatewayClient {
         connection.requestMethod = method
         connection.connectTimeout = timeout
         connection.readTimeout = timeout
-        // CCHP/AutoBits Anthropic-compatible gateways authenticate downstream
+        // Some Anthropic-compatible gateways authenticate downstream
         // keys with x-api-key. The local Termux bridge keeps its own Bearer
         // token; this header is only for the configured model gateway.
         connection.setRequestProperty("Authorization", "Bearer $key")

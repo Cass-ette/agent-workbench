@@ -313,11 +313,7 @@ async fn model_pricing(
         .map_err(|e| e.to_string())?
         .join("pricing");
     let mut selected = None;
-    let mut selected_key = None;
     for profile in &config.profiles {
-        let key = key_entry(&profile.id)
-            .and_then(|e| e.get_password().map_err(|_| "没有保存调用 Key".into()))
-            .ok();
         let source = config
             .pricing_sources
             .get(&profile.id)
@@ -328,19 +324,18 @@ async fn model_pricing(
             &root,
             &profile.id,
             &profile.gateway,
-            key.as_deref(),
             source,
             force.unwrap_or(false),
         )
         .await;
         if profile.id == profile_id {
             selected = Some(context);
-            selected_key = key;
         }
     }
     let context = selected.ok_or("找不到所选调用配置")?;
     let gateway = context["gateway"].as_str().ok_or("网关地址无效")?;
     let catalog_url = config.profiles.iter().find(|p| p.id == profile_id).map(|p| p.model_catalog_url.as_str()).unwrap_or("");
+    let selected_key = key_entry(&profile_id).ok().and_then(|entry| entry.get_password().ok());
     let models = if let Some(key) = selected_key {
         fetch_model_catalog_at(gateway, &key, catalog_url).await.ok().map(|c| c.models)
     } else {

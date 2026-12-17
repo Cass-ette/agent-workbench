@@ -943,7 +943,6 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     var bridgeReconnecting by mutableStateOf(false); private set
     var notice by mutableStateOf(""); private set
     var error by mutableStateOf(""); private set
-    var account by mutableStateOf(""); private set
     var usage by mutableStateOf(UsageSummary()); private set
     var usageLoading by mutableStateOf(false); private set
     var usageError by mutableStateOf(""); private set
@@ -1357,7 +1356,6 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     fun chooseProfile(id: String) {
         val next = profiles.firstOrNull { it.id == id } ?: return
         updateOptions(options.copy(profileId = id, model = next.models.firstOrNull { it == options.model } ?: next.models.firstOrNull().orEmpty()))
-        account = ""
     }
 
     fun saveProfile(name: String, address: String, key: String, validate: Boolean, allowInsecureLan: Boolean, modelCatalogUrl: String = "", done: () -> Unit) {
@@ -1405,7 +1403,6 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                         val updated = current.copy(gateway = gateway, modelCatalogUrl = catalogUrl, models = models, allowInsecureLan = allowInsecureLan)
                         val next = profiles.map { if(it.id == id) updated else it }
                         store.saveProfiles(next); profiles = next
-                        if(options.profileId == id) account = ""
                         notice = "连接设置已保存；已运行终端保留原配置。" + catalogNotice
                         done()
                     } catch(cause: Exception) { error = safeError(cause) }
@@ -1436,16 +1433,13 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
             try {
                 val key = store.secret(selected.id)
                 val models = GatewayClient.models(selected.gateway, key, selected.modelCatalogUrl, selected.allowInsecureLan)
-                val balance = runCatching {
-                    val response = GatewayClient.json(selected.gateway + "/v1/cchp/account", key)
-                    val value = response.optJSONObject("balance")?.opt("spendable")
-                    if (value == null || value == JSONObject.NULL) "账户接口未返回可消费额度" else "网关可消费额度：$value ${response.optString("currency", "USD") }"
-                }.getOrDefault("此网关未提供可读取的账户信息")
                 main.post {
                     val current = profiles.find { it.id == selected.id }
                     if(current == null || current.gateway != selected.gateway || current.modelCatalogUrl != selected.modelCatalogUrl) { loadingModels = false; return@post }
                     profiles = profiles.map { if (it.id == selected.id) it.copy(models = models) else it }; store.saveProfiles(profiles)
-                    if (options.profileId == selected.id) { account = balance; if (options.model.isBlank() && models.isNotEmpty()) updateOptions(options.copy(model = models[0])) }
+                    if (options.profileId == selected.id && options.model.isBlank() && models.isNotEmpty()) {
+                        updateOptions(options.copy(model = models[0]))
+                    }
                     notice = if (models.isEmpty()) "网关未返回模型；已保留手动填写的模型" else "已刷新 ${models.size} 个模型"
                     loadingModels = false
                 }

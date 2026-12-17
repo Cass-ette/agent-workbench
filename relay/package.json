@@ -1,0 +1,26 @@
+{
+  "name": "agent-workbench-relay",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "setup": "node setup.js",
+    "start": "node server.js",
+    "host": "node host.js",
+    "test": "node --test test/*.test.js",
+    "test:browser": "node test/browser.js"
+  },
+  "dependencies": {
+    "@simplewebauthn/browser": "14.2.0",
+    "@simplewebauthn/server": "14.2.1",
+    "@xterm/xterm": "6.0.0",
+    "openid-client": "6.9.1",
+    "ws": "8.23.3"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.0"
+  }
+}

@@ -101,7 +101,7 @@ class UsageTests(unittest.TestCase):
 
     def test_bundled_usage_scan_does_not_modify_signed_resources(self):
         backend = Path(__file__).resolve().parents[1] / "backend"
-        for name in ("workbench_backend.py", "usage_records.py", "gateway_billing.py", "model_pricing.py", "pricing_service.py",
+        for name in ("workbench_backend.py", "usage_records.py", "model_pricing.py", "pricing_service.py",
                      "pricing_reference.json", "deepseek_reference.json", "session_history.py", "agent_reasoning.py",
                      "codex_live.py", "desktop_clients.py"):
             shutil.copyfile(backend / name, self.root / name)

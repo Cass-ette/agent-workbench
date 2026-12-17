@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>远程接续 · Agent Workbench</title>
+  <link rel="stylesheet" href="/terminal.css">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/passkey.js"></script>
+  <script defer src="/terminal.js"></script>
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+<main>
+  <header><strong><b>❯</b> Agent Workbench</strong><button hidden id="logout">退出登录</button></header>
+  <section id="login" hidden>
+    <small>远程接续</small>
+    <h1>连接你的电脑</h1>
+    <p>首次使用此浏览器需要在电脑上确认。项目和任务继续留在电脑上运行。</p>
+    <label hidden id="codeLabel">一次性注册码<input id="code" type="password" autocomplete="off" placeholder="来自服务器上的 bootstrap.txt"></label>
+    <button class="primary" id="passkey">使用通行密钥登录</button>
+    <button hidden id="sso">使用单点登录</button>
+  </section>
+  <section id="pair" hidden>
+    <small>设备授权</small>
+    <h1>在电脑上确认</h1>
+    <p>核对电脑终端显示的两个指纹。相同后，在电脑上选择只读或允许接管。请求有效期为两分钟。</p>
+    <p>浏览器 <code id="deviceId"></code></p>
+    <p>电脑 <code id="hostId"></code></p>
+  </section>
+  <section hidden id="library">
+    <div class="row"><h1>运行中的会话</h1><button id="refresh">刷新</button></div>
+    <p id="access"></p><div id="sessions"></div>
+  </section>
+  <section hidden id="workspace">
+    <div class="row"><button id="back">‹ 会话</button><strong id="title"></strong><button id="lease">接管输入</button></div>
+    <p id="phase"></p>
+    <div id="messages" tabindex="0"></div>
+    <div id="terminal" hidden></div>
+    <aside hidden id="approval"><strong>等待审批</strong><pre id="command"></pre>
+      <button id="deny">拒绝</button><button id="allow">允许这一次</button>
+    </aside>
+    <div id="compose" hidden>
+      <textarea id="text" maxlength="16384" rows="3" aria-label="输入内容"></textarea>
+      <button class="primary" id="send">发送</button>
+    </div>
+  </section>
+  <p role="status" id="status">正在检查登录状态…</p>
+  <button hidden id="retry">重新连接</button>
+</main>
+</body>
+</html>

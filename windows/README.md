@@ -4,7 +4,7 @@ Windows desktop client for running Claude Code, Codex and Antigravity CLI in ind
 
 ## Requirements
 
-For normal use, download the Windows x64 installer from [GitHub Releases](https://github.com/Cass-ette/agent-workbench/releases) and follow the [Chinese quick start](QUICKSTART.zh-CN.md). Docker, a local CCHP server, and local models are unnecessary when using an existing compatible gateway. The selected CLI may have its own runtime requirements.
+For normal use, download the Windows x64 installer from [GitHub Releases](https://github.com/Cass-ette/agent-workbench/releases) and follow the [Chinese quick start](QUICKSTART.zh-CN.md). Docker and local models are unnecessary when using an existing compatible gateway. The selected CLI may have its own runtime requirements.
 
 - Windows 10/11 with the WebView2 Evergreen Runtime.
 - Use **更新与客户端** to install native Claude Code, Codex or Antigravity for workbench sessions. **系统 CLI** uses a separate system installation on `PATH`.
@@ -39,9 +39,8 @@ Tauri writes the installer under `src-tauri/target/release/bundle/`.
 - Open **工具与插件** to manage MCP servers, skills and optional primary-screen capture separately for Claude, Codex and Antigravity. Claude and Antigravity also accept their own local plugins. Imported components start disabled. Confirm and save each client's settings to apply them to subsequent workbench launches, resumes and forks. System CLI settings remain unchanged.
 - Codex conversation view reads recent public messages from the rollout held by the CLI in that tab’s Windows job. The desktop checks the process creation time, project and session identity. If the association is ambiguous, use the original terminal.
 - Adding a profile only requests `/v1/models`; it does not make an inference call.
-- The status bar scans isolated Claude/Codex logs every 10 seconds. Click the summary for per-session input (including cache), output, cache reads/writes, and reasoning tokens, or refresh manually. Totals include restored history; missing fields appear as `—`. Public CCHP catalog prices × the current Key's disclosed group ratio provide “网关单价估算” without a management token. Official/bundled references and uncertain historic routes are labelled “参考估算”; explicit `total_cost_usd` records remain client estimates, and mixed totals are labelled separately. Unknown prices show “待匹配单价”, never a fabricated zero; actual charges remain with the CCHP bill. The scanner makes no network requests and emits no conversation content or keys.
 
-You can use a compatible provider API directly, with that provider's base URL and key. If connecting through CCHP, enter its downstream address (for example `http://127.0.0.1:8081`) and its downstream key.
+You can use a compatible provider API directly, with that provider's base URL and key.
 
 ## 首次使用
 
@@ -60,7 +59,7 @@ You can use a compatible provider API directly, with that provider's base URL an
 
 ## 模型选择修复（0.1.2）
 
-修复切换模型或手动编辑项目目录时发生的界面崩溃。模型搜索不再截断前 160 项，改变搜索条件也会保留当前所选模型。状态栏会定时刷新本机隔离会话的 Token 历史累计，点击可看会话明细，缺失 Token 字段显示“—”。价格功能现已按下述 CCHP 下游口径展示估算。
+修复切换模型或手动编辑项目目录时发生的界面崩溃。模型搜索不再截断前 160 项，改变搜索条件也会保留当前所选模型。状态栏会定时刷新本机隔离会话的 Token 历史累计，点击可看会话明细，缺失 Token 字段显示“—”。
 
 ## 模型列表恢复（0.1.3）
 
@@ -68,8 +67,6 @@ You can use a compatible provider API directly, with that provider's base URL an
 
 ## 网关售价与费用估算
 
-“网关售价”显示当前调用 Key 所连接的 CCHP 公开目录基础价 × 公开分组倍率，倍率仅乘一次。经 CCHP 转发的 DeepSeek 也优先采用该网关售价。查看公开售价无需管理 Token。应用运行时每 5 分钟检查，公开目录缓存 6 小时，也可手动刷新或在高级设置指定该网关的公开目录地址。
+用量来自本机隔离日志。价格目录可单独指定公开 URL，默认使用参考价，直连 DeepSeek 时可读取其官方公开价格。专用账户查询已移除。
 
-本地 Token 按该售价计算的金额标为“网关单价估算”；官方或内置参考表、倍率未知、历史路由无法归属等结果标为“参考估算”。客户端日志自带金额保留为“客户端估算”，不同来源合计单独标注。真实零价格保留为零，缺价显示待匹配。当前价格重估历史不等于历史实扣，最终以 CCHP 账单为准。
-
-上游价格同步、进货成本与优惠配置由 CCHP 管理端负责，工作台只负责下游售价、用量和账单口径的统一。Windows 安装包由本仓库 GitHub Actions 的 Windows runner 构建，构建日志及对应源码提交公开可查。
+Windows 安装包由本仓库 GitHub Actions 的 Windows runner 构建，构建日志及对应源码提交公开可查。

@@ -811,16 +811,6 @@ final class ManagerModel: ObservableObject {
     @Published var usage = UsageSnapshot.empty
     @Published var isLoadingUsage = false
     @Published var usageError = ""
-    @Published var gatewayAccount: GatewayAccount?
-    @Published var gatewayBilling: GatewayBilling?
-    @Published var isLoadingGatewayUsage = false
-    @Published var gatewayUsageError = ""
-    @Published var isBillingSettingsPresented = false
-    @Published var billingConsoleDraft = ""
-    @Published var billingTokenDraft = ""
-    @Published var billingSettingsError = ""
-    @Published var hasBillingToken = false
-    @Published var isSavingBilling = false
     @Published var modelPricing: ModelPricingSnapshot?
     @Published var isLoadingPricing = false
     @Published var pricingError = ""
@@ -1093,11 +1083,8 @@ final class ManagerModel: ObservableObject {
     private let modelLoader: (@Sendable (String) async throws -> ModelResponse)?
     private var modelRequestID: UUID?
     private var pendingSessionMode: SessionMode = .new
-    private var gatewayUsageRequest: UUID?
-    private var lastGatewayUsage: Date?
     private var lastPricingRefresh: Date?
     private var pricingRequest: UUID?
-    private var billingSettingsProfileID = ""
 
     init(modelDefaults: UserDefaults = .standard,
          modelLoader: (@Sendable (String) async throws -> ModelResponse)? = nil,
@@ -1352,9 +1339,8 @@ final class ManagerModel: ObservableObject {
             isGatewaySettingsPresented = false
             statusMessage = "连接设置已保存；已运行终端保留原配置。"
             isStatusError = false
-            resetGatewayUsage()
+            resetPricing()
             if readModelsOnSave && !selectedProfileID.isEmpty { await loadModels(for: selectedProfileID) }
-            await refreshGatewayUsage()
         } catch {
             gatewaySettingsError = error.localizedDescription
             setError(error.localizedDescription)
@@ -1400,7 +1386,6 @@ final class ManagerModel: ObservableObject {
                 statusMessage = "添加 API 网关配置或登录 Codex 官方账号后开始使用。"
             }
             await refreshUsage()
-            await refreshGatewayUsage()
         } catch {
             isLoading = false
             setError(error.localizedDescription)
@@ -1463,96 +1448,12 @@ final class ManagerModel: ObservableObject {
         }
     }
 
-    private func resetGatewayUsage() {
+    private func resetPricing() {
         pricingRequest = nil
         modelPricing = nil
         pricingError = ""
         isLoadingPricing = false
         lastPricingRefresh = nil
-        gatewayUsageRequest = nil
-        gatewayAccount = nil
-        gatewayBilling = nil
-        gatewayUsageError = ""
-        isLoadingGatewayUsage = false
-        lastGatewayUsage = nil
-    }
-
-    func refreshGatewayUsage(force: Bool = false) async {
-        guard !usesOfficialCodex, let backend, let profile = selectedProfile, !isLoadingGatewayUsage else { return }
-        if !force, let lastGatewayUsage, Date().timeIntervalSince(lastGatewayUsage) < 60 { return }
-        let requestID = UUID()
-        let profileID = profile.id
-        let requestGateway = gateway
-        gatewayUsageRequest = requestID
-        isLoadingGatewayUsage = true
-        defer {
-            if gatewayUsageRequest == requestID { isLoadingGatewayUsage = false }
-        }
-        do {
-            async let accountData = backend.run(["profile-account", "--profile-id", profileID])
-            async let billData = backend.run(["profile-billing", "--profile-id", profileID])
-            let (account, bills) = try await (accountData, billData)
-            let decodedAccount = try JSONDecoder().decode(GatewayAccount.self, from: account)
-            let decodedBills = try JSONDecoder().decode(GatewayBilling.self, from: bills)
-            guard gatewayUsageRequest == requestID, selectedProfileID == profileID, gateway == requestGateway,
-                  decodedAccount.gateway == requestGateway, decodedBills.gateway == requestGateway else { return }
-            gatewayAccount = decodedAccount
-            gatewayBilling = decodedBills
-            gatewayUsageError = ""
-            lastGatewayUsage = Date()
-        } catch {
-            guard gatewayUsageRequest == requestID, selectedProfileID == profileID, gateway == requestGateway else { return }
-            gatewayUsageError = "网关查询失败；如有旧结果，请以其查询时间为准。"
-            lastGatewayUsage = Date()
-        }
-    }
-
-    func showBillingSettings() async {
-        guard let backend, let profile = selectedProfile else { return }
-        billingSettingsProfileID = profile.id
-        billingTokenDraft = ""
-        billingSettingsError = ""
-        do {
-            let data = try await backend.run(["billing-settings", "--profile-id", profile.id])
-            guard selectedProfileID == profile.id else { return }
-            let settings = try JSONDecoder().decode(BillingSettings.self, from: data)
-            billingConsoleDraft = settings.console
-            hasBillingToken = settings.configured
-            isBillingSettingsPresented = true
-        } catch { gatewayUsageError = error.localizedDescription }
-    }
-
-    func saveBillingSettings() async {
-        guard let backend, selectedProfileID == billingSettingsProfileID, !isSavingBilling else { return }
-        let profileID = billingSettingsProfileID
-        isSavingBilling = true
-        billingSettingsError = ""
-        defer { isSavingBilling = false }
-        do {
-            let payload = try JSONSerialization.data(withJSONObject: ["console": billingConsoleDraft, "token": billingTokenDraft])
-            let data = try await backend.run(["save-billing-stdin", "--profile-id", profileID], stdin: payload)
-            guard selectedProfileID == profileID else { return }
-            gatewayBilling = try JSONDecoder().decode(GatewayBilling.self, from: data)
-            billingTokenDraft = ""
-            hasBillingToken = true
-            isBillingSettingsPresented = false
-            lastGatewayUsage = nil
-        } catch { billingSettingsError = error.localizedDescription }
-    }
-
-    func disconnectBilling() async {
-        guard let backend, selectedProfileID == billingSettingsProfileID, !isSavingBilling else { return }
-        isSavingBilling = true
-        defer { isSavingBilling = false }
-        do {
-            _ = try await backend.run(["remove-billing", "--profile-id", billingSettingsProfileID])
-            gatewayBilling = nil
-            hasBillingToken = false
-            billingTokenDraft = ""
-            isBillingSettingsPresented = false
-            lastGatewayUsage = nil
-            await refreshGatewayUsage(force: true)
-        } catch { billingSettingsError = error.localizedDescription }
     }
 
     func selectProfile(_ profile: KeyProfile) async {
@@ -1567,10 +1468,8 @@ final class ManagerModel: ObservableObject {
         selectedModel = cached.selected
         modelLoadError = ""
         isUsingCachedModels = !models.isEmpty
-        resetGatewayUsage()
-        async let gatewayRefresh: () = refreshGatewayUsage()
+        resetPricing()
         await loadModels(for: profile.id)
-        await gatewayRefresh
     }
 
     func loadModels(for profileID: String) async {
@@ -1639,7 +1538,7 @@ final class ManagerModel: ObservableObject {
             modelLoadError = added.catalog_notice ?? ""
             isUsingCachedModels = false
             modelCatalog.remember(profile: added.id, gateway: gateway, catalogURL: selectedProfile?.model_catalog_url ?? "", selected: selectedModel, models: models)
-            resetGatewayUsage()
+            resetPricing()
             addProfileStatus = "已保存；" + (modelLoadError.isEmpty ? "找到 \(added.model_count) 个模型，未发起推理。" : modelLoadError)
             statusMessage = addProfileStatus
             isStatusError = false
@@ -1668,26 +1567,20 @@ final class ManagerModel: ObservableObject {
             let prefixes = ClientKind.allCases.map { "\($0.rawValue)|\(profile.id)|" }
             favoriteKeys = favoriteKeys.filter { key in !prefixes.contains(where: key.hasPrefix) }
             UserDefaults.standard.set(Array(favoriteKeys).sorted(), forKey: "models.favorite")
-            if billingSettingsProfileID == profile.id {
-                isBillingSettingsPresented = false
-                billingTokenDraft = ""
-                hasBillingToken = false
-            }
             if selectedProfileID == profile.id {
                 selectedProfileID = profiles.first?.id ?? ""
                 selectedModel = ""
                 gateway = selectedProfile?.gateway ?? defaultGateway
                 models = []
-                resetGatewayUsage()
+                resetPricing()
                 if !selectedProfileID.isEmpty {
                     await loadModels(for: selectedProfileID)
-                    await refreshGatewayUsage()
                 }
             }
             let runningNotice = activeSessions == 0
                 ? ""
                 : " 已启动的 \(activeSessions) 个终端仍可能持有该 Key，结束终端后凭据才会从进程中释放。"
-            statusMessage = "已删除调用配置「\(result.name)」及其本机 Key 和账单 Token；历史对话已保留。\(runningNotice)"
+            statusMessage = "已删除调用配置「\(result.name)」及其本机 Key；历史对话已保留。\(runningNotice)"
             isStatusError = false
         } catch {
             setError(error.localizedDescription)

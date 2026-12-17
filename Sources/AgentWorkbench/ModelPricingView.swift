@@ -47,7 +47,7 @@ struct ModelPricingPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("当前 Key 的网关售价").font(.headline)
+                Text("模型参考价格").font(.headline)
                 Spacer()
                 if model.isLoadingPricing { ProgressView().controlSize(.small) }
                 Button("刷新价格") { Task { await model.refreshPricing(force: true) } }
@@ -56,7 +56,7 @@ struct ModelPricingPanel: View {
             Text("\(model.selectedProfile?.name ?? "当前配置") · USD／百万 Token")
                 .font(.subheadline).foregroundStyle(.secondary)
             if let pricing = model.modelPricing {
-                Text("\(pricing.quotes.count) 个模型已匹配 · 倍率 \(pricing.ratio.map { "×" + $0 } ?? "未公开，仅供参考")")
+                Text("\(pricing.quotes.count) 个模型已匹配 · 价格仅供参考")
                     .font(.caption)
                 if let time = pricing.fetched_at {
                     Text("抓取：\(Date(timeIntervalSince1970: time).formatted())\(pricing.stale ? " · 缓存／参考快照" : "")")
@@ -69,9 +69,9 @@ struct ModelPricingPanel: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            DisclosureGroup("网关售价目录地址（高级，无需管理 Token）", isExpanded: $showSource) {
+            DisclosureGroup("自定义公开价格目录", isExpanded: $showSource) {
                 VStack(alignment: .leading, spacing: 8) {
-                    TextField("留空自动发现；或填此网关公开售价目录的 URL", text: $source).textFieldStyle(.roundedBorder)
+                    TextField("留空使用参考价；或填此网关公开售价目录的 URL", text: $source).textFieldStyle(.roundedBorder)
                     Text("远程需 HTTPS；本机可用 HTTP。此地址只接收公开 GET，不会附带 Key 或对话。")
                         .font(.caption).foregroundStyle(.secondary)
                     Button("保存来源") { Task { await model.savePricingSource(source) } }.disabled(model.isLoadingPricing)

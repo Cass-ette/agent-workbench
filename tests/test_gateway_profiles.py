@@ -187,7 +187,7 @@ class GatewayProfileTests(unittest.TestCase):
             fetch.assert_not_called()
             self.assertEqual(service.return_value.snapshot.call_args.args, (profile_id, ["separate-model"]))
 
-    def test_remove_profile_deletes_key_and_billing_secrets_but_preserves_history(self):
+    def test_remove_profile_deletes_key_but_preserves_legacy_files_and_history(self):
         with patch.object(BACKEND, "fetch_models", return_value=["model-a"]):
             removed = BACKEND.save_profile_key("Remove me", "test-key-remove-000000000000000001")
             kept = BACKEND.save_profile_key("Keep me", "test-key-keep-0000000000000000001")
@@ -213,8 +213,8 @@ class GatewayProfileTests(unittest.TestCase):
         self.assertNotIn(removed["id"], profiles)
         self.assertIn(kept["id"], profiles)
         self.assertFalse((BACKEND.KEY_DIR / (removed["id"] + ".key")).exists())
-        self.assertFalse(billing.exists())
-        self.assertFalse(backup.exists())
+        self.assertTrue(billing.exists())
+        self.assertTrue(backup.exists())
         self.assertTrue(history.is_file())
 
     def test_default_key_cannot_be_removed(self):

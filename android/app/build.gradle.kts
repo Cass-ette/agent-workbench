@@ -10,7 +10,7 @@ val historyAssets = tasks.register<Sync>("prepareHistoryAssets") {
     from(rootProject.file("../shared/CATPPUCCIN-LICENSE"))
     from(rootProject.file("../Resources/Harness/LICENSE")) { rename { "HARNESS-ICONS-LICENSE" } }
     from(rootProject.file("../backend/agent_reasoning.py"), rootProject.file("../backend/agy_client.py"), rootProject.file("../backend/agy_history.py"))
-    from(rootProject.file("../backend/session_history.py"), rootProject.file("../backend/tool_bridge.py"), rootProject.file("../backend/usage_records.py"), rootProject.file("../backend/model_pricing.py"), rootProject.file("../backend/gateway_billing.py"), rootProject.file("../backend/pricing_reference.json"))
+    from(rootProject.file("../backend/session_history.py"), rootProject.file("../backend/tool_bridge.py"), rootProject.file("../backend/usage_records.py"), rootProject.file("../backend/model_pricing.py"), rootProject.file("../backend/pricing_reference.json"))
     into(historyAssetsDirectory)
 }
 tasks.named("preBuild") { dependsOn(historyAssets) }

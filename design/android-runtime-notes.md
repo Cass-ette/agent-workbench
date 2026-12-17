@@ -20,7 +20,7 @@ Android 0.1.1 提供手机本地 Termux PTY 与 SSH 电脑入口：调用配置�
 
 Termux 桥接设置需用户在 Termux 界面执行：`pkg install python bash git openssh`，然后显式启用 `allow-external-apps=true` 并重新载入设置，再授权工作台的 Termux 执行权限。Claude/Codex CLI 不是由 APK 偷装或打包；用户需要先在 Termux 配置。Claude 登录/模型兼容性和 Codex Linux API-key 自托管模式都要真机验证后，才可声称完整兼容。
 
-用户确认 Windows 已连入当前网络。Android 0.1.1 已增加基于 Termux OpenSSH 的远程 shell 入口：可保存电脑地址、用户名、端口，在手机内嵌终端新开 SSH 登录。手机 Key 不发送给远端；目标电脑的 SSH 主机指纹由 Termux 确认。该入口不附着 Windows 工作台已存在的终端，也不自动转发 Windows 的网关或凭据。Mac/Windows 桌面工作台的有认证 PTY 会话服务仍未实现；CCHP 网关本身不是 PTY 服务。
+用户确认 Windows 已连入当前网络。Android 0.1.1 已增加基于 Termux OpenSSH 的远程 shell 入口：可保存电脑地址、用户名、端口，在手机内嵌终端新开 SSH 登录。手机 Key 不发送给远端；目标电脑的 SSH 主机指纹由 Termux 确认。该入口不附着 Windows 工作台已存在的终端，也不自动转发 Windows 的网关或凭据。Mac/Windows 桌面工作台的有认证 PTY 会话服务仍未实现。
 
 ## Linux 用户空间与虚拟机
 
@@ -28,7 +28,7 @@ Termux 提供 Android 上的 Linux 用户环境；PRoot 可运行 Linux 发行�
 
 Android 官方还提供 AVF 路线，在支持的设备上运行 Debian VM 终端。完整虚拟机更接近独立 Linux 系统，但依赖具体设备及系统能力，不能作为所有安卓设备的通用前提。
 
-建议先做一个经过真机验收的 Termux/Linux 用户空间适配，再评估 AVF 完整虚拟机适配；本地与远程复用任务配置和会话界面。暂不承诺在普通 Termux 中部署现有 CCHP Docker 栈。Agent 本地执行与模型本地推理是两个独立选项。
+建议先做一个经过真机验收的 Termux/Linux 用户空间适配，再评估 AVF 完整虚拟机适配；本地与远程复用任务配置和会话界面。Agent 本地执行与模型本地推理是两个独立选项。
 
 ## 首次安装与零命令启动（2026-11-17 用户确认，待实现）
 

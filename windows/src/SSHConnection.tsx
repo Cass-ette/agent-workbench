@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { readAgentPermissions } from "./AgentPermissions";
 
 interface ConnectionInfo {
@@ -64,7 +65,9 @@ export function SSHConnection({ close }: { close: () => void }) {
       <h2>手机连接这台电脑</h2>
       <p>在 Windows 可选功能中安装 OpenSSH 服务器，然后启动 sshd 服务。</p>
       <label><input type="checkbox" checked={enabled} onChange={e => void setRemote(e.target.checked)} />允许通过 SSH 接续电脑工作台</label>
-      <p>手机可查看和接续电脑会话，断开不结束任务。同一局域网换网后会自动寻找已配对电脑的新地址；本轮仅支持局域网。复制内容可能被跨设备剪贴板同步。</p>
+      <p>手机可查看和接续电脑会话，断开不结束任务。同一局域网换网后会自动寻找已配对电脑的新地址；Android 原生连接限局域网。复制内容可能被跨设备剪贴板同步。</p>
+      <button className="secondary-button" onClick={() => void openUrl("https://github.com/Cass-ette/agent-workbench/tree/main/relay")
+        .catch(() => setStatus("请打开项目仓库的 relay 目录查看设置说明。"))}>跨网接续实验版 · 浏览器与自建中继设置</button>
       {info && <>
         <label className="dialog-field">局域网地址
           <input list="ssh-addresses" value={host} onChange={(event) => setHost(event.target.value)} />

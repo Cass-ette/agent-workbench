@@ -410,7 +410,7 @@ def launch_spec(payload, home=None, bundle=None, conversation=None):
         if not (config / "settings.json").exists():
             private_write(config / "settings.json", "{}\n")
         # Claude Code sends ANTHROPIC_API_KEY as x-api-key. This also works
-        # with Anthropic Messages-compatible CCHP/AutoBits gateways.
+        # with Anthropic Messages-compatible gateways.
         env.update(CLAUDE_CONFIG_DIR=str(config), ANTHROPIC_BASE_URL=gateway[:-3] if gateway.endswith("/v1") else gateway, ANTHROPIC_API_KEY=key,
                    ANTHROPIC_MODEL=model, ANTHROPIC_DEFAULT_OPUS_MODEL=model,
                    ANTHROPIC_DEFAULT_SONNET_MODEL=model, ANTHROPIC_DEFAULT_HAIKU_MODEL=model,

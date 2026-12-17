@@ -39,8 +39,10 @@ struct SSHConnectionSheet: View {
             if !model.remoteDiscoveryMessage.isEmpty {
                 Text(model.remoteDiscoveryMessage).font(.caption).foregroundStyle(.secondary)
             }
-            Text("同一局域网会自动寻找已配对电脑的新地址；本轮仅支持局域网接续。")
+            Text("Android 原生连接限同一局域网，换网后会自动寻找已配对电脑。")
                 .font(.caption).foregroundStyle(.secondary)
+            Link("跨网接续实验版 · 浏览器与自建中继设置", destination: URL(string: "https://github.com/Cass-ette/agent-workbench/tree/main/relay")!)
+                .font(.caption)
             Text("保持电脑和工作台运行。手机可查看项目和会话、输入并处理终端审批；断开手机连接不结束任务。复制内容可能被跨设备剪贴板同步。")
                 .font(.caption).foregroundStyle(.secondary)
             if !status.isEmpty { Text(status).font(.caption) }

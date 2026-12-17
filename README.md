@@ -1,4 +1,4 @@
-# Claude & Codex Agent 工作台
+# Agent Workbench
 
 首次启动可设置 Codex、Claude 和 Antigravity 的权限。macOS 和 Windows 的危险模式统一应用于三个客户端。关闭时可分别设置三者的常规权限。推荐 Codex「项目内写入，允许联网」、Claude「标准审批」和 Antigravity「原生审批」。
 
@@ -10,11 +10,13 @@ Mac 模型列表读取失败时，会保留同一调用配置和网关上次的�
 
 Android 可通过 SSH 接续新版 Mac / Windows 工作台内的同一终端，使用电脑项目、配置和历史，或从手机传入文件/图片。电脑端在「手机连接」中启用；手机断开不结束电脑任务。工具与权限设置面板暂留在电脑端，实机验收边界见[手机接续电脑工作台](docs/remote-workbench.zh-CN.md)。
 
+**跨网接续（实验）**　可在独立 HTTPS 域名上[自建个人中继](relay/README.md)。电脑运行接续程序后，手机或另一台电脑可用浏览器登录，经电脑授权查看会话、接管输入和处理图形对话审批。支持通行密钥或指定 OIDC 账号。客户端默认关闭，安装包内不含中继和接续程序。
+
 ## 下载与上手
 
 三端支持 Catppuccin 浅色、深色和跟随系统；切换不重启终端。Mac 项目标签可拖动排序或右键移动，详见[外观与项目标签](docs/appearance.zh-CN.md)。
 
-从 [GitHub Releases](https://github.com/Cass-ette/agent-workbench/releases) 下载客户端。Windows、macOS 和 Android 的默认安装包都不带 CCHP 服务端、Docker 或本地模型。
+从 [GitHub Releases](https://github.com/Cass-ette/agent-workbench/releases) 下载客户端。Windows、macOS 和 Android 的默认安装包都不带 Docker 或本地模型。
 
 | 平台 | 下载 | 另外需要什么 |
 | --- | --- | --- |
@@ -26,7 +28,7 @@ Android 可通过 SSH 接续新版 Mac / Windows 工作台内的同一终端，�
 
 macOS 左侧栏和 Windows 右上角有「更新与客户端」，Android 顶栏有「检查更新」，发现工作台新版时显示版本号。macOS 应用菜单也保留同一入口。查看更新说明后可以下载，等任务完成再安装。原地升级保留工作台配置、Key 和对话历史。也可以从发布页手动下载。发布流程见[三端更新与发布](docs/updates.zh-CN.md)。
 
-**不用 CCHP 也能用。** 可以直连兼容的模型 API 或第三方网关，填写该服务的地址和它签发的调用 Key。支持自定义 API 前缀（例如 `/proxy/v1`、`/api/paas/v4`），不会重复拼接 `/v1`。裸域名仍默认使用 `/v1`；仅根路径 `/v1` 维持旧版的地址规范化，避免改变历史配置身份。模型列表可选：依次尝试 API 前缀下的 `/models`，未提供时再尝试 `/v1/models`；404/405/501 会提示手动填写 ID，401/403、网络和重定向错误仍显示。添加配置可取消读取列表，此时 Key 与模型尚未验证。启动不依赖模型目录或名单；实际鉴权、模型可用性和协议由 CLI 请求确认。Claude Code 需要 Anthropic Messages（`/v1/messages`），Codex 需要 OpenAI Responses（`/v1/responses`）。只提供 Chat Completions 的接口不能直接驱动这两个客户端。CCHP 专属的余额和账单功能需要网关提供对应接口；不影响普通模型调用。
+**连接模型服务**　 可以直连兼容的模型 API 或第三方网关，填写该服务的地址和它签发的调用 Key。支持自定义 API 前缀（例如 `/proxy/v1`、`/api/paas/v4`），不会重复拼接 `/v1`。裸域名仍默认使用 `/v1`；仅根路径 `/v1` 维持旧版的地址规范化，避免改变历史配置身份。模型列表可选：依次尝试 API 前缀下的 `/models`，未提供时再尝试 `/v1/models`；404/405/501 会提示手动填写 ID，401/403、网络和重定向错误仍显示。添加配置可取消读取列表，此时 Key 与模型尚未验证。启动不依赖模型目录或名单；实际鉴权、模型可用性和协议由 CLI 请求确认。Claude Code 需要 Anthropic Messages（`/v1/messages`），Codex 需要 OpenAI Responses（`/v1/responses`）。只提供 Chat Completions 的接口不能直接驱动这两个客户端。
 
 **模型目录与调用地址可分开设置（三端）。** 默认勾选「模型目录与调用共用地址」，旧配置继续使用上述发现规则。服务商把目录和推理放在不同入口时，取消勾选并填写「模型目录完整 URL」（包含 `/models`，也支持服务商自己的目录路径）。这个地址只用于 GET 列表，使用同一把调用 Key；请填写可信服务商地址，远程需 HTTPS，重定向不会转发 Key。目录为空或不可用仍可手填模型 ID；目录列出了模型，也不表示该 Key 已有调用权限。
 
@@ -54,8 +56,6 @@ macOS 左侧栏和 Windows 右上角有「更新与客户端」，Android 顶栏
 局部会话与全局会话都支持显式的双向交接设计：局部会话可以通过临时 branch、独立配置目录或 memory handoff fork 到全局入口；全局会话也可以由用户明确选择后 fork/import 到工作台自己的分支和配置目录。交接复制的是所需的会话上下文，源会话和源配置保持不变，不共享会造成 writer lock 冲突的目录。CLI 是否提供完整的历史 fork 能力仍以实际版本为准，无法 fork 时应降级为显式记忆交接，而不是直接写入另一侧的配置目录。
 
 Android 默认没有 root，因此不定义手机系统级“全局部署”或“全局命令”。工作台只能在自己的应用范围、Termux 用户空间、Debian/虚拟机或用户明确连接的远程主机中运行。连接新版 Mac / Windows 工作台后，手机可显示电脑的「系统 CLI」入口；它使用电脑上的 CLI、配置、项目和历史，不会把手机变成全局环境。其他主机继续通过普通 SSH 操作。
-
-局部跨模型中转当前依赖 CCHP，尚未轻量化。后续可以按类似 CCHP 的协议中转方式让局部 Claude/Codex 调用原本不适配的模型，但 Android 是否能稳定运行该中转层仍需按 ABI、后台策略、网络和资源占用逐项验证，当前不承诺 Android 支持，也不把这项能力作为安装前置条件。
 
 ## 查看运行中的会话
 
@@ -110,13 +110,11 @@ macOS 测试版可在「更新与客户端」安装 Antigravity，也可使用�
 
 **Android 接续电脑**　在「执行位置」选择已配对的 SSH 电脑，点「连接电脑工作台」。连接支持 Antigravity 的 macOS 或 Windows 工作台后，可在同一客户端菜单选择 Antigravity。使用电脑的「工作台配置」或「系统 CLI」，也可从运行列表接回已有终端。客户端、项目、调用密钥、工具配置及会话记录均在电脑。平板只需已有的 Termux/SSH 桥接，可跳过本地 Debian、VM 和 AGY 安装。已有配对可继续使用，旧桌面版本请先更新。
 
-macOS SwiftUI terminal-first Agent workbench for Claude Code, Codex CLI and Antigravity CLI. It keeps real coding sessions in independent embedded PTY tabs, while gateway and model settings stay in reusable task profiles. A private CCHP deployment is optional; each saved key profile can point at its own local or HTTPS gateway.
-
-CCHP is one of many compatible gateways; a [reference Compose template](docs/cchp/README.md) lives under `docs/` for people who want to self-host it. It is not part of any client download.
+macOS SwiftUI terminal-first Agent workbench for Claude Code, Codex CLI and Antigravity CLI. It keeps real coding sessions in independent embedded PTY tabs, while gateway and model settings stay in reusable task profiles. Each saved key profile can point at its own local or HTTPS gateway.
 
 ## Features
 
-- Save multiple gateway keys and their gateway URLs separately; remove custom key profiles from the sidebar when no longer needed. Removing a profile also deletes its local read-only billing token while preserving conversation history; the built-in free profile cannot be removed.
+- Save multiple gateway keys and their gateway URLs separately; remove custom key profiles from the sidebar when no longer needed. Removing a profile deletes its local key and preserves conversation history. The built-in default profile cannot be removed.
 - Remember the selected profile, model, workspace, and session mode.
 - After the first task starts, the setup area collapses into a compact task context bar so the running agents remain the focus; expand it only when creating the next task.
 - Choose a recent or new working directory and start a new, continued, or resumed Claude session.
@@ -128,25 +126,21 @@ CCHP is one of many compatible gateways; a [reference Compose template](docs/cch
 - **恢复最近对话（Mac / Windows）**：左侧可按最近时间或目录浏览本机的工作台和系统 CLI 历史。目录树只列出通往已有对话的目录。点击一条对话即在原项目用原配置打开。右侧同名入口只恢复当前项目、当前客户端的最新对话。原配置、Key 或项目目录无法使用时，应用会说明恢复失败。
 - **从历史创建分支**：右侧列出当前项目的历史。选中来源，再选工作台配置和模型，确认后会创建独立会话，即使使用同一配置也会新建。原对话可以继续恢复。选择系统历史作为来源，可将上下文复制到工作台分支。确认界面会显示目标网关，启动后模型可能收取费用。Codex 目标需支持 Responses，Claude 目标需支持 Messages。
 - **Android 历史**：Debian 可以浏览各项目的对话，也可以在当前项目恢复原对话或创建分支。Linux VM 使用虚拟机内当前配置的对话。SSH 使用远端 CLI 自己的历史。
-- **手机连接（Mac / Windows）**：在桌面工作台复制连接码，在 Android「运行环境 → 添加电脑」粘贴。首次通过电脑账号登录，可由应用自动保存此手机的专用凭据。配对与换 Wi-Fi 后的自动找回仅支持两端所在的同一局域网；应用按已配对的 SSH 主机密钥验证电脑并更新地址，不提供公网中继或 Tailscale 接入。具体步骤见 [Android 连接电脑](android/README.md#连接电脑)。
+- **手机连接（Mac / Windows）**：在桌面工作台复制连接码，在 Android「运行环境 → 添加电脑」粘贴。首次通过电脑账号登录，可由应用自动保存此手机的专用凭据。配对与换 Wi-Fi 后的自动找回仅支持两端所在的同一局域网；应用按已配对的 SSH 主机密钥验证电脑并更新地址，跨网时使用独立的浏览器入口。具体步骤见 [Android 连接电脑](android/README.md#连接电脑)。
 - Keep all manager keys and Claude settings in the existing private local config directory.
 - **用量小窗（三端）**：点击 macOS／Windows 状态栏用量摘要，或 Android 配置页的「查看用量与费用」。可组合筛选项目目录、配置档案、客户端、实际记录的模型、单个会话与 UTC 日期范围（全部、今天、近 7／30 天、自定义），查看输入／输出、缓存读写、推理 Token 和每日柱状图。项目按完整目录路径区分，默认只包含此目录；勾选「包含子目录」才合并后代目录。目录缺失显示「未关联项目」，配置身份不明确显示「未识别配置」，不按当前选中的 Key 猜测历史归属。
 - **费用只取上游提供的信息**：日志明确保留上游 USD 金额时展示；只有上游明确单价时，按该次调用用量计算并标注。都没有则显示「费用未提供」，不套应用内参考单价、不把 CLI 的客户端估价当成上游实扣、不依赖管理 Token。费用缺失不是零；部分费用仅合计已知部分，零费用保留为零。标准 OpenAI／Anthropic usage 只保证各自定义的 Token 字段，不保证提供费用／单价；CLI 可能不保存服务商扩展字段，因此历史费用不能保证追溯。
 - 扫描器按响应 ID 去重流式片段和会话副本；累计快照只计增量，恢复／分支继承记录不重复计费。同一会话的不同模型按各自记录分开筛选；没有记录模型时保持未知，无法归属到某次调用的累计差额不强归到末次模型或目录。缓存属于输入、推理属于输出，不重复叠加。缺时间戳记录只纳入「全部」，不强行归入某日。每台设备只读本机隔离日志，保存可重建的脱敏用量缓存，日志或配置变化后重新扫描；不输出对话正文、调用 Key 或 Key 指纹，不加入设备筛选。Android 本机统计不混入 SSH 电脑或未同步的 VM 日志。
-- Read CCHP account balances, spendable credit, published group ratio, and quota rules using the selected profile's existing LLM key. Gateway metadata refreshes at most once per minute, or on manual refresh. Other compatible inference gateways can still be used when they do not expose this optional CCHP account API.
-- Optionally connect a control-plane URL and a read-only management token for actual gateway billing. The panel shows today's UTC spend and the latest 20 requests in the last 24 hours, explicitly scoped to that management user's keys, not to one local session. Pending or absent prices remain unknown; exact decimal amounts and genuine zero charges are preserved. This is an advanced optional account-wide connection; it is not required to read current-Key public selling prices and is not a per-session receipt.
 
 Adding a key sends it to the local Python backend over stdin. The backend queries only `GET /v1/models` and stores the key and profile data in `~/.config/agent-workbench/` with restrictive permissions; a pre-rename `~/.config/cchp-client/claude-test/` is moved there once on first launch. It does not send an inference request. Keys, runtime configuration, and conversation data are not part of this repository.
 
-Launching Claude may incur local CCHP balance and upstream charges. Resuming a session requires confirmation because its history is sent to the selected key and upstream. The app does not edit the user's regular Claude or Codex configuration.
-
-To enable billing details, click the status-bar balance, expand “账户级账单连接（高级，可选）”, choose “连接只读账户账单…”, and enter the CCHP **control-plane** URL (for the default local deployment, port 8080) and a read-only `cch_auth_live_…` management token. Port 8081 is the inference gateway. This connection makes GET requests only, stores its credential in a private mode-600 file under the local client config, and refuses HTTP redirects. A connection is bound to its original profile and gateway; changing the gateway disables that saved connection. “断开并删除本机凭据” removes the saved credential and its previous-version backup. No management token or billing record is included in the application bundle.
+Launching Claude may incur provider charges. Resuming a session requires confirmation because its history is sent to the selected key and upstream. The app does not edit the user's regular Claude or Codex configuration.
 
 Claude requires an Anthropic Messages-compatible gateway. Codex requires an OpenAI Responses-compatible gateway. The manager accepts custom API base paths and optional model catalogs; a model ID can also be entered manually. Catalog availability does not prove protocol compatibility. Most gateways do not publish reliable tool-use or image capability metadata; model-list filters based on names are candidates only. Mark models you have verified as favorites for each key and client. Codex gets a `CODEX_HOME` isolated by profile, model, gateway, and workspace, and passes its key only to the child process. Its history is separate from the regular Codex desktop/TUI history.
 
 ## Build
 
-Building the Mac app requires macOS 14+, Swift 6.2+, Python 3 and network access to download the pinned Python runtimes on the first build. The build script produces a universal arm64/x86_64 application. The included Docker Compose template is one optional gateway deployment path.
+Building the Mac app requires macOS 14+, Swift 6.2+, Python 3 and network access to download the pinned Python runtimes on the first build. The build script produces a universal arm64/x86_64 application.
 
 The macOS bundle includes a private Python runtime for Apple Silicon and Intel. Set `WORKBENCH_PYTHON` to override the backend interpreter. Windows uses Rustls and Android uses the system HTTPS implementation.
 
@@ -154,15 +148,13 @@ Run `./build-app.command`. The app bundle is written to `build/Agent Workbench.a
 
 The app includes the macOS SwiftTerm source at commit `282c3c3a932b55c129628876b70f37d993af1615` (tag `1.99.3`) under its MIT license. The local target omits SwiftTerm's unrelated cross-platform package dependencies, which otherwise make SwiftPM fetch their complete Git histories on macOS. License and provenance are in `Vendor/SwiftTerm/UPSTREAM.md`.
 
-## Optional self-hosted gateway
+## 升级兼容
 
-Any gateway that speaks Anthropic Messages and OpenAI Responses works. To self-host CCHP, see [`docs/cchp/README.md`](docs/cchp/README.md); on a Mac with Docker Desktop running, `docs/cchp/setup.command` generates a fresh `.env`, avoids occupied host ports, starts the official CCHP containers, and opens the local control panel. The script generates a new `.env`, avoids occupied host ports, starts the official CCHP containers, and opens the local control panel. Add your own upstream provider keys in CCHP and create a downstream LLM key for the workbench. The workbench must receive a gateway-issued downstream key, never an upstream provider key. Existing compatible gateways can be configured directly without deploying CCHP.
-
-The related project [ding113/claude-code-hub](https://github.com/ding113/claude-code-hub) is a separate MIT-licensed CC Hub implementation. It is not the CCHP Plus image used by the reference template. Its documented public endpoint is primarily OpenAI Chat Completions and it does not promise the Anthropic Messages plus OpenAI Responses translation that this manager currently relies on, so it should not be substituted without a protocol compatibility test.
+专用余额、账单与分组倍率查询已移除。模型调用继续使用原配置，旧版的本机账单凭据和备份不会被读取或删除。若已停用旧服务，可在原服务商处撤销其只读管理凭据。升级不会停止已部署的外部服务。
 
 ## Android
 
-Native Jetpack Compose implementation is under `android/`. It targets local Termux execution, profiles, model selection, embedded PTY tabs, touch scrolling, and local Token/费用 summaries when CLI logs provide usage data. Debian Shell shares the Agents' development environment; an optional Alpine Linux VM provides a separate Docker-capable environment when the device ABI and resources allow it; Termux Shell remains available for host maintenance. Wide tablets can show two independent terminals side by side. Full-screen applications with mouse tracking receive wheel events to scroll their own history; ordinary Shells retain local scrollback. Android Studio is not required when Android SDK/JDK 17 and Gradle are installed. Build with `cd android && ./gradlew :app:assembleDebug :app:testDebugUnitTest`. Model/account metadata and local usage are read-only; a task starts an actual CLI and can incur model usage charges. Termux and its CLI tools are user-installed; first-run Termux setup is explicit, never automatic. The Termux-to-app bridge binds only to loopback and requires a random local token. SSH to a computer remains available when local ABI, battery, memory, or background limits make local Agent execution unsuitable. Device-specific VM boot, SSH, and real gateway/model end-to-end validation remain outstanding; installing the APK does not imply those modes work on every device.
+Native Jetpack Compose implementation is under `android/`. It targets local Termux execution, profiles, model selection, embedded PTY tabs, touch scrolling, and local Token/费用 summaries when CLI logs provide usage data. Debian Shell shares the Agents' development environment; an optional Alpine Linux VM provides a separate Docker-capable environment when the device ABI and resources allow it; Termux Shell remains available for host maintenance. Wide tablets can show two independent terminals side by side. Full-screen applications with mouse tracking receive wheel events to scroll their own history; ordinary Shells retain local scrollback. Android Studio is not required when Android SDK/JDK 17 and Gradle are installed. Build with `cd android && ./gradlew :app:assembleDebug :app:testDebugUnitTest`. Model metadata and local usage are read-only; a task starts an actual CLI and can incur model usage charges. Termux and its CLI tools are user-installed; first-run Termux setup is explicit, never automatic. The Termux-to-app bridge binds only to loopback and requires a random local token. SSH to a computer remains available when local ABI, battery, memory, or background limits make local Agent execution unsuitable. Device-specific VM boot, SSH, and real gateway/model end-to-end validation remain outstanding; installing the APK does not imply those modes work on every device.
 
 ## 测试版与更新
 

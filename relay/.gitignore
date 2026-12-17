@@ -1,0 +1,9 @@
+node_modules/
+data/
+.env*
+*.pem
+*.key
+host.json
+server.json
+trust-*.json
+bootstrap.txt

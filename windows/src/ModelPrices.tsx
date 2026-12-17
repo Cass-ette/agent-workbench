@@ -64,13 +64,13 @@ export function ModelPrices({ data, error, busy, refresh, save }: ReturnType<typ
   useEffect(() => { setSource(data?.source_override || ""); }, [data?.profile_id]);
   const quotes = data?.quotes.filter((q) => q.model.toLowerCase().includes(query.toLowerCase())) || [];
   return <div className="model-prices">
-    <div className="usage-dialog-heading"><h3>当前 Key 的网关售价 · USD／百万 Token</h3><button className="secondary-button" disabled={busy} onClick={() => void refresh(true)}>{busy ? "刷新中…" : "刷新价格"}</button></div>
-    {data && <><p className="usage-note">{data.quotes.length} 个模型已匹配 · 倍率 {data.ratio == null ? "未公开，仅供参考" : `×${data.ratio}`}</p>
+    <div className="usage-dialog-heading"><h3>模型参考价格 · USD／百万 Token</h3><button className="secondary-button" disabled={busy} onClick={() => void refresh(true)}>{busy ? "刷新中…" : "刷新价格"}</button></div>
+    {data && <><p className="usage-note">{data.quotes.length} 个模型已匹配 · 价格仅供参考</p>
       <p className="usage-note">抓取：{data.fetched_at ? new Date(data.fetched_at * 1000).toLocaleString() : "参考快照"}{data.stale ? " · 缓存／参考价格" : ""}</p>
       <p className="usage-note">{data.source_url}</p>
       {!!data.missing_models && <p className="usage-note">{data.missing_models} 个模型暂无文本单价；图像等计费不按 Token 冒算。</p>}</>}
-    <details><summary>网关售价目录地址（高级，无需管理 Token）</summary>
-      <input aria-label="公开价格 URL" placeholder="留空自动发现；或填此网关公开售价目录的 URL" value={source} onChange={(e) => setSource(e.target.value)} />
+    <details><summary>自定义公开价格目录</summary>
+      <input aria-label="公开价格 URL" placeholder="留空使用参考价；或填此网关公开售价目录的 URL" value={source} onChange={(e) => setSource(e.target.value)} />
       <button className="secondary-button" disabled={busy} onClick={() => void save(source)}>保存来源</button>
       <p className="usage-note">远程需 HTTPS，本机可用 HTTP；不会附带 Key 或对话。</p>
     </details>

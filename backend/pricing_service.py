@@ -1,19 +1,15 @@
-"""Join public prices and disclosed Key ratios. Reads metadata, never calls inference."""
-import hashlib
+"""Estimate costs from public price sources without account credentials."""
 import json
 from pathlib import Path
-import time
 from urllib.parse import urlparse
 
-from gateway_billing import account_snapshot
-from model_pricing import (load_catalog, official_catalog, quote_for, read_json,
-                           number, public_get, CATALOG_TTL)
+from model_pricing import load_catalog, official_catalog, quote_for, read_json
 
 
 class PricingService:
-    def __init__(self, profiles, root, read_key, write, online=False, force=False):
+    def __init__(self, profiles, root, write, online=False, force=False):
         self.profiles = {p["id"]: p for p in profiles}
-        self.root, self.read_key, self.write = Path(root), read_key, write
+        self.root, self.write = Path(root), write
         self.online, self.force, self.contexts, self.catalogs = online, force, {}, {}
         self.official = official_catalog(self.root, write, online=False)
 
@@ -30,25 +26,13 @@ class PricingService:
         cache_id = (gateway, override)
         if direct:
             catalog = official_catalog(self.root, self.write, self.force, self.online)
-            ratio, account = "1", {"status": "official", "ratio": "1"}
+            ratio = "1"
         else:
             if cache_id not in self.catalogs:
                 self.catalogs[cache_id] = load_catalog(gateway, self.root, self.write, self.force, override, self.online)
             catalog = self.catalogs[cache_id]
-            key = self.read_key(profile)
-            fingerprint = hashlib.sha256((gateway + "|" + key).encode()).hexdigest()[:20]
-            path = self.root / ("ratio-" + fingerprint + ".json")
-            account = read_json(path) or {}
-            if self.online and (self.force or time.time() - account.get("fetched_at", 0) >= 60):
-                fresh = account_snapshot(gateway, key)
-                if fresh.get("status") == "ok":
-                    account = {**fresh, "fetched_at": int(time.time())}
-                else:
-                    # Do not silently reuse a previously visible ratio after it is hidden/revoked.
-                    account = {**fresh, "fetched_at": int(time.time())}
-                self.write(path, json.dumps(account, ensure_ascii=False))
-            ratio = account.get("ratio")
-        context = {"catalog": catalog, "ratio": ratio, "account": account,
+            ratio = None
+        context = {"catalog": catalog, "ratio": ratio,
                    "gateway": gateway, "profile_id": profile_id, "direct": direct}
         self.contexts[profile_id] = context
         return context
@@ -59,9 +43,6 @@ class PricingService:
         if quote is None:
             quote = quote_for(self.official, model, context["ratio"])
         if quote:
-            age = time.time() - context["account"].get("fetched_at", 0)
-            if not context["direct"] and age > 120:
-                quote["basis"] += "（倍率为缓存值）" if context["ratio"] is not None else "（倍率未公开）"
             quote["profile_id"] = profile_id
         return quote
 
@@ -91,12 +72,8 @@ class PricingService:
         # all matching profiles publish the same charge; never apply the selected Key.
         quotes = []
         for profile_id in self.profiles:
-            context = self.context(profile_id)
             quote = self.quote(profile_id, model)
             if not quote:
-                continue
-            group = context["account"].get("group_id")
-            if group and quote.get("group_ids") and group not in quote["group_ids"]:
                 continue
             quotes.append(quote)
         signatures = {json.dumps({"charges": q["charges"], "upper": q.get("upper_charges"), "ratio": q["ratio"]}, sort_keys=True)
@@ -122,4 +99,4 @@ class PricingService:
                 "stale": catalog.get("stale", False), "ratio": context["ratio"],
                 "notice": catalog.get("notice", ""), "quotes": quotes,
                 "missing_models": len(set(models)) - len(quotes),
-                "disclaimer": "单位 USD／百万 Token。当前网关目录基础价 × 此 Key 公开倍率，只乘一次。按该售价估算 Token 费用，最终实扣以 CCHP 账单为准；参考值不代表网关承诺售价。"}
+                "disclaimer": "单位 USD／百万 Token。按参考单价估算，实际费用以服务商记录为准。"}

@@ -758,7 +758,6 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                     }
                 }
             }
-            if (model.account.isNotBlank()) item { Text(model.account, style = MaterialTheme.typography.bodySmall) }
             item { UsagePanel(model) }
             item { Spacer(Modifier.height(16.dp)) }
         }

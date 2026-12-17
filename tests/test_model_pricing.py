@@ -97,13 +97,15 @@ class PricingTests(unittest.TestCase):
                    for k, v in (("prompt", 2), ("completion", 10))}}
             write = lambda p, t: (p.parent.mkdir(parents=True, exist_ok=True), p.write_text(t))
             with patch.object(P, "public_get", return_value=json.dumps({"models": [row]}).encode()):
-                first = P.load_catalog("http://localhost:9234", tmp, write)
+                first = P.load_catalog("http://localhost:9234", tmp, write, override="https://b.test/prices")
             with patch.object(P, "public_get", side_effect=ValueError("invalid")):
-                old = P.load_catalog("http://localhost:9234", tmp, write, force=True)
+                old = P.load_catalog("http://localhost:9234", tmp, write, force=True, override="https://b.test/prices")
             self.assertEqual(old["models"], first["models"])
             self.assertTrue(old["stale"])
-            self.assertIn("9233", P.source_candidates("http://localhost:9234")[1])
-            self.assertEqual(P.source_candidates("https://a.test", "https://b.test/prices"), ["https://b.test/prices"])
+            with patch.object(P, "public_get") as get:
+                result = P.load_catalog("http://localhost:9234", tmp, write, force=True)
+                self.assertEqual(result["source_kind"], "reference")
+                get.assert_not_called()
 
     def test_public_source_rejects_credentials_remote_http_and_oversize(self):
         for url in ("http://example.com/prices", "https://user:secret@example.com/prices", "https://a.test/?key=abc"):
@@ -129,7 +131,7 @@ class PricingTests(unittest.TestCase):
     def test_profile_isolation_and_conflicting_historic_keys_show_reference(self):
         with tempfile.TemporaryDirectory() as tmp:
             profiles = [{"id": "one", "gateway": "https://a.test"}, {"id": "two", "gateway": "https://b.test"}]
-            service = PricingService(profiles, tmp, lambda p: "test", lambda p, t: None)
+            service = PricingService(profiles, tmp, lambda p, t: None)
             for profile, ratio in zip(profiles, ("1", "0")):
                 service.contexts[profile["id"]] = {"catalog": catalog(), "ratio": ratio, "account": {}, "direct": False}
             exact = service.resolve({"_pricing_contexts": [{"profile_id": "two", "gateway": "https://b.test"}]}, "test")
@@ -149,7 +151,7 @@ class PricingTests(unittest.TestCase):
     def test_direct_deepseek_does_not_require_cchp_account_or_admin_token(self):
         with tempfile.TemporaryDirectory() as tmp:
             service = PricingService([{"id": "ds", "gateway": "https://api.deepseek.com"}], tmp,
-                                     lambda p: self.fail("direct pricing must not read credentials"), lambda p, t: None)
+                                     lambda p, t: None)
             self.assertEqual(service.quote("ds", "deepseek-flash")["ratio"], "1")
 
 

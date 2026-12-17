@@ -29,7 +29,7 @@ stage_app() {
     cp Resources/Harness/*.pdf Resources/Harness/LICENSE "$app/Contents/Resources/Harness"
     cp Resources/AppIcon.icns "$app/Contents/Resources/"
     cp backend/desktop_clients.py shared/desktop-clients.json backend/agent_reasoning.py backend/codex_live.py "$app/Contents/Resources/backend/"
-    cp backend/{agy_history,session_history,usage_records,gateway_billing,model_pricing,pricing_service}.py "$app/Contents/Resources/backend/"
+    cp backend/{agy_history,session_history,usage_records,model_pricing,pricing_service}.py "$app/Contents/Resources/backend/"
     cp backend/{pricing_reference,deepseek_reference}.json "$app/Contents/Resources/backend/"
     # Each test copy has its own settings and history directory alongside the app.
     sed 's@^USER_ROOT = Path.home()$@USER_ROOT = Path(__file__).resolve().parents[4] / ".test-home"@' \

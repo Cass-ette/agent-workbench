@@ -1,4 +1,4 @@
-//! Public prices plus disclosed Key ratios. All amounts are labelled estimates.
+//! Public prices without account queries. All amounts are labelled estimates.
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
 use std::{
@@ -87,7 +87,7 @@ async fn public_get(url: &str) -> Result<Vec<u8>, String> {
 pub async fn verify_source(url: &str) -> Result<(), String> {
     let data: Value =
         serde_json::from_slice(&public_get(url).await?).map_err(|_| "价格源未返回 JSON")?;
-    normalize(&data).ok_or("未识别到 CCHP 公开文本价目表")?;
+    normalize(&data).ok_or("未识别到公开文本价目表")?;
     Ok(())
 }
 fn normalize(raw: &Value) -> Option<Value> {
@@ -212,6 +212,14 @@ pub fn cached(root: &Path, id: &str, gateway: &str) -> Value {
         .ok()
         .is_some_and(|u| u.host_str() == Some("api.deepseek.com"));
     let mut context = read(&root.join(format!("ctx-{id}.json"))).filter(|c| c["gateway"] == gateway).unwrap_or_else(|| json!({"profile_id":id,"gateway":gateway,"ratio":if direct {json!("1")} else {Value::Null},"catalog":serde_json::from_str::<Value>(if direct {DEEPSEEK} else {REFERENCE}).unwrap()}));
+    context["ratio"] = if direct { json!("1") } else { Value::Null };
+    if let Some(object) = context.as_object_mut() {
+        object.remove("group_id");
+        object.remove("ratio_fetched_at");
+    }
+    if !direct && context["catalog"]["source_kind"] == "gateway" && context["source_override"].as_str().unwrap_or("").is_empty() {
+        context["catalog"] = serde_json::from_str(REFERENCE).unwrap();
+    }
     if now().saturating_sub(context["catalog"]["fetched_at"].as_u64().unwrap_or(0)) >= 21600 {
         context["catalog"]["stale"] = json!(true);
     }
@@ -221,7 +229,6 @@ pub async fn refresh(
     root: &Path,
     id: &str,
     gateway: &str,
-    key: Option<&str>,
     source: &str,
     force: bool,
 ) -> Value {
@@ -229,39 +236,25 @@ pub async fn refresh(
     let direct = Url::parse(gateway)
         .ok()
         .is_some_and(|u| u.host_str() == Some("api.deepseek.com"));
+    if !direct && context["source_override"] != source {
+        context["catalog"] = serde_json::from_str(REFERENCE).unwrap();
+    }
     let expired = force
         || context["source_override"] != source
         || now().saturating_sub(context["catalog"]["fetched_at"].as_u64().unwrap_or(0))
             >= if direct { 86400 } else { 21600 }
         || context["catalog"]["source_kind"] == "reference";
     if expired {
-        let mut urls = if direct {
-            vec![DS_URL.into()]
-        } else if !source.is_empty() {
-            vec![source.into()]
+        let url = if direct {
+            Some(DS_URL)
+        } else if source.is_empty() {
+            None
         } else {
-            vec![format!("{gateway}/api/public/catalog/models")]
+            Some(source)
         };
-        if !direct && source.is_empty() {
-            if let Ok(mut u) = Url::parse(gateway) {
-                let local = u.host_str().is_some_and(|h| {
-                    h == "localhost"
-                        || h.trim_matches(['[', ']'])
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|a| a.is_loopback())
-                });
-                if local {
-                    if let Some(port) = u.port().filter(|p| *p > 1) {
-                        let _ = u.set_port(Some(port - 1));
-                        u.set_path("/api/public/catalog/models");
-                        urls.push(u.to_string());
-                    }
-                }
-            }
-        }
         let mut fresh = false;
-        for url in urls {
-            if let Ok(bytes) = public_get(&url).await {
+        if let Some(url) = url {
+            if let Ok(bytes) = public_get(url).await {
                 let models = if direct {
                     official(&String::from_utf8_lossy(&bytes))
                 } else {
@@ -272,7 +265,6 @@ pub async fn refresh(
                 if let Some(models) = models {
                     context["catalog"] = json!({"models":models,"source_url":url,"source_kind":if direct {"official"} else {"gateway"},"fetched_at":now(),"stale":false});
                     fresh = true;
-                    break;
                 }
             }
         }
@@ -281,32 +273,6 @@ pub async fn refresh(
         }
     }
     context["source_override"] = json!(source);
-    if direct {
-        context["ratio"] = json!("1");
-    } else if let Some(key) = key {
-        if let Ok(c) = client() {
-            if let Ok(response) = c
-                .get(format!("{gateway}/v1/cchp/account"))
-                .bearer_auth(key)
-                .send()
-                .await
-            {
-                if response.status().is_success() {
-                    if let Ok(raw) = response.json::<Value>().await {
-                        context["ratio"] = if raw["ratio"]["disclosed"] == true {
-                            raw["ratio"]["value"].clone()
-                        } else {
-                            Value::Null
-                        };
-                        context["group_id"] = raw["ratio"]["groupId"].clone();
-                        context["ratio_fetched_at"] = json!(now());
-                    }
-                } else {
-                    context["ratio"] = Value::Null;
-                }
-            }
-        }
-    }
     let _ = save(&root.join(format!("ctx-{id}.json")), &context);
     context
 }
@@ -359,7 +325,7 @@ pub fn quote(context: &Value, model: &str) -> Option<Value> {
     } else if factor.is_some() && catalog["source_kind"] == "gateway" {
         "网关目录 × 分组倍率"
     } else {
-        "参考估算（倍率未公开）"
+        "参考估算"
     });
     q["source_kind"] = catalog["source_kind"].clone();
     q["is_gateway_price"] = json!(catalog["source_kind"] == "gateway" && factor.is_some());
@@ -369,7 +335,7 @@ pub fn quote(context: &Value, model: &str) -> Option<Value> {
 }
 pub fn snapshot(context: &Value, models: &[String]) -> Value {
     let quotes: Vec<_> = models.iter().filter_map(|m| quote(context, m)).collect();
-    json!({"profile_id":context["profile_id"],"gateway":context["gateway"],"source_url":context["catalog"]["source_url"],"source_override":context["source_override"],"fetched_at":context["catalog"]["fetched_at"],"stale":context["catalog"]["stale"],"ratio":context["ratio"],"quotes":quotes,"missing_models":models.len().saturating_sub(quotes.len()),"disclaimer":"单位 USD／百万 Token。当前网关目录基础价 × 此 Key 公开倍率，只乘一次。按该售价估算 Token 费用，最终实扣以 CCHP 账单为准；参考值不代表网关承诺售价。"})
+    json!({"profile_id":context["profile_id"],"gateway":context["gateway"],"source_url":context["catalog"]["source_url"],"source_override":context["source_override"],"fetched_at":context["catalog"]["fetched_at"],"stale":context["catalog"]["stale"],"ratio":context["ratio"],"quotes":quotes,"missing_models":models.len().saturating_sub(quotes.len()),"disclaimer":"单位 USD／百万 Token。按参考单价估算，实际费用以服务商记录为准。"})
 }
 fn estimate(counts: &Value, q: &Value, upper: bool) -> Option<f64> {
     let incoming = num(&counts["input_tokens"])?;

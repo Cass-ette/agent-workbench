@@ -53,7 +53,6 @@ struct ManagerView: View {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
                 await model.refreshUsage()
-                await model.refreshGatewayUsage()
             }
         }
         .sheet(isPresented: $isAddProfilePresented) {
@@ -77,9 +76,6 @@ struct ManagerView: View {
         }
         .sheet(isPresented: $model.isTerminalAppearancePresented) {
             TerminalAppearanceSheet(model: model)
-        }
-        .sheet(isPresented: $model.isBillingSettingsPresented) {
-            BillingSettingsSheet(model: model)
         }
         .sheet(isPresented: $showSSHConnection) { SSHConnectionSheet(model: model) }
         .sheet(isPresented: $model.isHistoryPresented) {
@@ -110,7 +106,7 @@ struct ManagerView: View {
         } message: {
             if let profile = profilePendingDeletion {
                 let active = model.terminalSessions.filter { $0.isRunning && $0.profileID == profile.id }.count
-                Text("将删除这把 Key 和该配置的只读账单 Token，不会删除历史对话。\(active > 0 ? "已有 \(active) 个运行中的终端仍可能持有 Key。" : "")")
+                Text("将删除这把 Key ，不会删除历史对话。\(active > 0 ? "已有 \(active) 个运行中的终端仍可能持有 Key。" : "")")
             }
         }
     }
@@ -555,14 +551,6 @@ struct ManagerView: View {
                 .foregroundStyle(model.isStatusError ? Color.orange : Color.secondary)
                 .lineLimit(1)
             Spacer()
-            if !model.usesOfficialCodex {
-                Button { isUsagePresented.toggle() } label: {
-                    Text(model.gatewayAccount?.balanceLabel ?? "网关余额 · 未获取")
-                        .font(.system(size: 10)).monospacedDigit().lineLimit(1)
-                }
-                .buttonStyle(.borderless)
-                .help("查看当前配置的账户余额和网关账单")
-            }
             Button { isUsagePresented.toggle() } label: {
                 Text(!model.usageError.isEmpty ? model.usageError : model.usage.sessions.isEmpty ? "Token · 尚无本地记录" :
                         "历史累计 · 输入 \(usageCount(model.usage.inputTokens)) · 输出 \(usageCount(model.usage.outputTokens)) · \(model.usage.costLabel)")
@@ -889,18 +877,9 @@ private struct HistoryPickerSheet: View {
 
 private struct UsageDetailsView: View {
     @ObservedObject var model: ManagerModel
-    @State private var page = 0
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            if !model.usesOfficialCodex {
-                Picker("统计内容", selection: $page) {
-                    Text("用量与费用").tag(0)
-                    Text("账户账单（可选）").tag(1)
-                }.pickerStyle(.segmented)
-            }
-            if page == 0 || model.usesOfficialCodex { ScrollView { UsageAnalyticsView(model: model) }.frame(maxHeight: 640) }
-            else { GatewayBillingPanel(model: model) }
-        }.padding(18).frame(width: 620)
+        ScrollView { UsageAnalyticsView(model: model) }
+            .frame(maxHeight: 640).padding(18).frame(width: 620)
     }
 }
 
@@ -1145,13 +1124,13 @@ private struct GatewaySettingsSheet: View {
                     .help("关闭")
             }
             Text(model.selectedProfile == nil || model.selectedProfile?.id == "free"
-                 ? "设置新 Key 使用的默认 API 基础地址（支持自定义路径）。无需使用 CCHP；Claude 需要 Anthropic Messages 兼容接口，Codex 需要 OpenAI Responses，Antigravity 可选 OpenAI Chat Completions 或 Gemini GenerateContent。远程地址必须使用 HTTPS。"
+                 ? "设置新 Key 使用的默认 API 基础地址（支持自定义路径）。Claude 需要 Anthropic Messages 兼容接口，Codex 需要 OpenAI Responses，Antigravity 可选 OpenAI Chat Completions 或 Gemini GenerateContent。远程地址必须使用 HTTPS。"
                  : "修改当前 Key 对应的网关 API 基础地址（支持自定义路径）。远程地址必须使用 HTTPS。其他 Key 配置和已运行的终端不会改变。")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Text("调用 API 基础地址（可含路径）").font(.caption).foregroundStyle(.secondary)
-            TextField("http://127.0.0.1:8081", text: $model.gatewayDraft)
+            TextField("https://api.example.com", text: $model.gatewayDraft)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 12, design: .monospaced))
             ModelCatalogAddressFields(shared: $model.sharedModelCatalogDraft, url: $model.modelCatalogURLDraft)
@@ -1336,7 +1315,7 @@ private struct AddProfileSheet: View {
                 Text("名称")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
-                TextField("例如：AutoBits 付费", text: $name)
+                TextField("例如：个人开发", text: $name)
                     .textFieldStyle(.roundedBorder)
             }
 
@@ -1352,7 +1331,7 @@ private struct AddProfileSheet: View {
                 Text("调用 API 基础地址（可含路径）")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
-                TextField("http://127.0.0.1:8081", text: $gateway)
+                TextField("https://api.example.com", text: $gateway)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12, design: .monospaced))
             }

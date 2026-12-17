@@ -8,15 +8,18 @@ import json
 from pathlib import Path
 import re
 import time
-from urllib.parse import urlparse, urlunparse
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.parse import urlparse
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from gateway_billing import NoRedirect
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
 
 PRICE_KEYS = ("prompt", "completion", "cache_read", "cache_write")
 OFFICIAL_DS = "https://api-docs.deepseek.com/quick_start/pricing"
 CATALOG_TTL = 6 * 3600
-RATIO_TTL = 60
 
 
 def number(value):
@@ -38,7 +41,7 @@ def model_key(name):
 
 
 def catalog_models(data):
-    """CCHP public control-plane catalog: prices are base prices, not group-adjusted."""
+    """Public price catalog: prices are base prices, not group-adjusted."""
     rows = data.get("models") if isinstance(data, dict) else None
     if not isinstance(rows, list):
         raise ValueError("未返回模型价格目录")
@@ -145,39 +148,26 @@ def public_get(url):
     return value
 
 
-def source_candidates(gateway, override=""):
-    if override: return [override]
-    parsed = urlparse(gateway)
-    candidates = [gateway.rstrip("/").removesuffix("/v1") + "/api/public/catalog/models"]
-    # The normal local CCHP deployment publishes control and gateway on adjacent ports.
-    # It is only a discovery candidate; any saved custom URL takes precedence.
-    if parsed.hostname in ("localhost", "127.0.0.1", "::1") and parsed.port and parsed.port > 1:
-        host = "[::1]" if parsed.hostname == "::1" else parsed.hostname
-        candidates.append(urlunparse((parsed.scheme, host + ":" + str(parsed.port - 1), "/api/public/catalog/models", "", "", "")))
-    return candidates
-
-
 def load_catalog(gateway, cache_dir, write, force=False, override="", online=True):
     cache_key = hashlib.sha256((gateway + "|" + override).encode()).hexdigest()[:20]
     path = Path(cache_dir) / ("catalog-" + cache_key + ".json")
-    cached = read_json(path)
+    cached = read_json(path) if override else None
     if cached and (not online or not force and time.time() - cached.get("fetched_at", 0) < CATALOG_TTL):
         return {**cached, "stale": time.time() - cached.get("fetched_at", 0) >= CATALOG_TTL}
-    if online:
-        for url in source_candidates(gateway, override):
-            try:
-                models = catalog_models(json.loads(public_get(url), parse_float=Decimal))
-                result = {"models": models, "source_url": url, "source_kind": "gateway",
-                          "fetched_at": int(time.time()), "stale": False}
-                write(path, json.dumps(result, ensure_ascii=False))
-                return result
-            except (OSError, ValueError, TypeError):
-                continue
+    if online and override:
+        try:
+            models = catalog_models(json.loads(public_get(override), parse_float=Decimal))
+            result = {"models": models, "source_url": override, "source_kind": "gateway",
+                      "fetched_at": int(time.time()), "stale": False}
+            write(path, json.dumps(result, ensure_ascii=False))
+            return result
+        except (OSError, ValueError, TypeError):
+            pass
     if cached:
         return {**cached, "stale": True, "notice": "价格源暂不可达，使用上次缓存"}
     seed = read_json(Path(__file__).with_name("pricing_reference.json")) or {"models": {}}
     return {**seed, "stale": True, "source_kind": "reference",
-            "notice": "未连接网关公开价目表，使用随应用保存的参考价；可设置价格来源"}
+            "notice": "使用内置参考价，可自行指定公开价格来源"}
 
 
 def official_catalog(cache_dir, write, force=False, online=True):

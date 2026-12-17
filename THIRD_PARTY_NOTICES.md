@@ -22,10 +22,10 @@ retain their own licenses and copyright notices.
 - Antigravity CLI, Claude Code and Codex CLI are installed separately and retain their own
   licenses and service terms. This repository does not grant rights to those
   tools or to any model service.
-- CCHP Plus is an optional, separately distributed gateway. The deployment
-  template references upstream container images; those images are not covered
-  by this repository's MIT license. This repository does not redistribute the
-  CCHP Plus source or grant rights to its service, images, or API credentials.
+
+- The optional relay uses SimpleWebAuthn, openid-client, ws and xterm.js.
+  Versions and license identifiers are recorded in `relay/package-lock.json`.
+  The browser bundles are served directly from the installed packages.
 
 The reference pricing JSON files are non-binding snapshots with source URLs.
 They are not a promise of model availability or a billing receipt.

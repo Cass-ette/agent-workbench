@@ -6,7 +6,7 @@
 
 Agent 工作台把 Claude Code、Codex 和 Antigravity 放在同一窗口的独立终端标签页中。可以使用 API 网关、Codex 官方账号或系统 CLI，模型与可用额度取决于所选服务。
 
-有可用的网关地址和调用 Key，就不需要在 Windows 上安装 Docker、CCHP 或本地模型。安装包约 2.5 MB；WebView2 和所选 CLI 的磁盘占用另计。
+有可用的网关地址和调用 Key，就不需要在 Windows 上安装 Docker 或本地模型。安装包约 2.5 MB；WebView2 和所选 CLI 的磁盘占用另计。
 
 工作台主程序约 7 MB。以 Windows x64 的 npm 发行包为例，Claude Code 2.1.328 的平台包解包约 380 MB，Codex 0.170.0 约 519 MB。只装要用的一个即可；这些数值不含 Node.js、下载缓存、临时文件和会话记录，其他安装方式也可能不同。Windows 11 通常已有 WebView2；缺少时需要另留安装空间。
 
@@ -57,11 +57,9 @@ Claude 需要支持 Anthropic Messages 的网关，Codex 需要支持 OpenAI Res
 
 ## 网关是自己的
 
-工作台可以直连兼容的模型 API 或 HTTPS 网关，不依赖 CCHP，也不依赖作者的电脑。填写该服务的地址和它签发的调用 Key。使用 CCHP 时才填 CCHP 地址和它签发的下游 Key。仅提供 Chat Completions 的服务不能直接驱动 Claude Code 或 Codex；请确认它支持上述对应协议及模型列表。
+工作台可以直连兼容的模型 API 或 HTTPS 网关，不依赖作者的电脑。填写该服务的地址和它签发的调用 Key。仅提供 Chat Completions 的服务不能直接驱动 Claude Code 或 Codex；请确认它支持上述对应协议及模型列表。
 
 `http://127.0.0.1:8081` 只是本机网关地址的示例，不是公共服务。若网关在另一台电脑，请填写可访问的 HTTPS 地址，或先建立 SSH 隧道再填 Windows 本机转发地址。停止隧道后连接也会停止。
-
-仓库中的 `docs/cchp/setup.command` 是 macOS 部署脚本，不能直接在 Windows 双击使用。Windows 用户可以连接已有网关；自行部署网关需按网关自身的 Windows/Docker 文档操作。
 
 ## 配置与会话
 

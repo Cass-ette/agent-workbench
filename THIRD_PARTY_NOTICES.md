@@ -26,6 +26,9 @@ retain their own licenses and copyright notices.
 - The optional relay uses SimpleWebAuthn, openid-client, ws and xterm.js.
   Versions and license identifiers are recorded in `relay/package-lock.json`.
   The browser bundles are served directly from the installed packages.
+- The desktop Remote Control helper bundles Node.js 24.24.0 and the `ws` and
+  `qrcode-generator` runtime packages. Their upstream notices accompany the
+  private helper resources; Node's runtime notice is in `relay/LICENSE`.
 
 The reference pricing JSON files are non-binding snapshots with source URLs.
 They are not a promise of model availability or a billing receipt.

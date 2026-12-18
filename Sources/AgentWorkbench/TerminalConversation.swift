@@ -10,6 +10,7 @@ final class TerminalConversation: ObservableObject {
         let input_id: String
         let text: String
         let interrupted_turn_id: String?
+        var steer_turn_id: String?
         var require_live: Bool?
         var attachments: [ChatAttachment]?
         var queue_fingerprint: String?
@@ -28,6 +29,7 @@ final class TerminalConversation: ObservableObject {
 
         let thread_id: String
         let input_id: String
+        var steered: Bool?
         var queue_notice: String?
         var paused_head: Head?
         var queue_fingerprint: String?
@@ -95,7 +97,7 @@ final class TerminalConversation: ObservableObject {
         }
     }
 
-    func submit(to terminal: TranscriptRequest, thread: String, resume: PausedInput? = nil,
+    func submit(to terminal: TranscriptRequest, thread: String, resume: PausedInput? = nil, steer: String? = nil,
                 using send: (Submission) async throws -> Receipt) async {
         guard !pending, thread == threadID else { return }
         let request: Submission
@@ -110,7 +112,7 @@ final class TerminalConversation: ObservableObject {
             guard canSend else { return }
             request = Submission(terminal: terminal, thread_id: thread, input_id: UUID().uuidString.lowercased(),
                                  text: draft, interrupted_turn_id: interruptedTurnID,
-                                 attachments: attachments.isEmpty ? nil : attachments)
+                                 steer_turn_id: steer, attachments: attachments.isEmpty ? nil : attachments)
         }
         error = ""
         do {
@@ -167,6 +169,10 @@ final class TerminalConversation: ObservableObject {
         }
         // After reopening a tab the server can know about an older item
         // before this view does. The current draft was never enqueued.
+        if request.steer_turn_id != nil {
+            guard reply.steered == true else { throw RemoteWorkbenchError.invalid("原会话未确认补充指令，请核对后再试。") }
+            return reply
+        }
         if let head = reply.paused_head {
             if !received.contains(head.input_id) {
                 queued.removeAll { $0.input_id == head.input_id }
@@ -265,6 +271,7 @@ struct TerminalConversationPane: View {
 
     private func composer(thread: String) -> some View {
         let busy = activity.phase == .working
+        let turn = busy && activity.watch?.target.live == true ? activity.transcript?.snapshot.activeTurnID : nil
         let remote = session.control.replay.hasRemoteControl
         let reclaim: (() -> Void)? = remote ? {
             session.control.replay.release()
@@ -302,11 +309,13 @@ struct TerminalConversationPane: View {
             ChatComposer(draft: $conversation.draft, attachments: $conversation.attachments, client: .codex, model: session.model,
                          status: remote ? "移动端控制中" : conversation.pending ? "正在提交" :
                              conversation.starting != nil ? "正在启动" : conversation.pausedInput != nil ? "队列已暂停" :
-                             busy ? "本轮结束后发送" : "⌘ ↩ 发送",
+                             busy ? "回车排队" : "⌘ ↩ 发送",
                          placeholder: busy ? "添加下一条消息…" : "继续对话…",
                          closed: false, canSend: !remote && conversation.canSend,
                          send: { Task { await model.replyInTerminal(session, thread: thread) } },
-                         reclaim: reclaim)
+                         reclaim: reclaim, steer: turn.map { id in
+                             { Task { await model.replyInTerminal(session, thread: thread, steer: id) } }
+                         }, queueLabel: busy)
                 .id(thread)
         }
         .frame(maxWidth: 780)

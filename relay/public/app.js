@@ -1,11 +1,16 @@
 import { createIdentity, handshake, fingerprint } from './channel.js'
+let invite = /^#pair=([a-f0-9]{20})(?:\.([\w-]{43}))?$/.exec(location.hash)
+if (invite) history.replaceState(null, '', '/')
+const expectedHost = invite?.[1]
+let key
+const authorization = () => key ? { Authorization: 'Bearer ' + key } : {}
 const $ = id => document.getElementById(id)
 const status = message => { $('status').textContent = message }
 const show = id => {
   for (const section of document.querySelectorAll('section')) section.hidden = section.id !== id
 }
 async function post(path, data = {}) {
-  const result = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) })
+  const result = await fetch(path, { method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json', ...authorization() }, body: JSON.stringify(data) })
   if (!result.ok) throw Error()
   return result.json()
 }
@@ -16,9 +21,9 @@ function stored(key, value) {
     open.onupgradeneeded = () => open.result.createObjectStore('devices')
     open.onerror = () => reject(open.error)
     open.onsuccess = () => {
-      const tx = open.result.transaction('devices', value ? 'readwrite' : 'readonly')
+      const tx = open.result.transaction('devices', value !== undefined ? 'readwrite' : 'readonly')
       const store = tx.objectStore('devices')
-      const request = value ? store.put(value, key) : store.get(key)
+      const request = value === null ? store.delete(key) : value ? store.put(value, key) : store.get(key)
       tx.oncomplete = () => { open.result.close(); resolve(request.result) }
       tx.onabort = () => reject(tx.error)
     }
@@ -40,8 +45,11 @@ let after = 0
 let approval
 let writing = false
 let snapshot = ''
+const queued = new Map()
+const pausedQueues = new Set()
 const drafts = new Map()
 function resetSelection() {
+  if (selected && queued.has(selected.id)) pausedQueues.add(selected.id)
   if (selected) drafts.set(selected.id, $('text').value)
   selected = null
   terminal?.dispose()
@@ -80,6 +88,7 @@ function list(rows) {
 }
 function render(value) {
   show('workspace')
+  selected.value = value
   $('title').textContent = selected.title
   writing = value.can_write === true && current.mode === 'control'
   $('lease').hidden = current.mode !== 'control'
@@ -89,7 +98,16 @@ function render(value) {
   $('messages').hidden = !selected.chat
   $('terminal').hidden = selected.chat
   $('text').placeholder = selected.chat ? '输入消息' : '单行终端输入，发送时会按下回车'
-  $('send').disabled = selected.chat && (value.phase === 'working' || !!value.approval)
+  if (selected.chat) {
+    const waiting = queued.get(selected.id)
+    if (waiting?.length && waiting[0].input_id === value.last_input_id) {
+      waiting.shift()
+      if (!waiting.length) { queued.delete(selected.id); pausedQueues.delete(selected.id) }
+    }
+    if (waiting?.length && (!writing || value.phase === 'failed' || value.error ||
+        value.rejected_input_id === waiting[0].input_id)) pausedQueues.add(selected.id)
+  }
+  updateComposer()
   if (selected.chat) {
     const content = JSON.stringify([value.messages, value.error])
     if (snapshot !== content) {
@@ -125,13 +143,63 @@ function render(value) {
   }
 }
 
+function updateComposer() {
+  if (!selected?.value) return
+  const { id, chat, value } = selected
+  const busy = !!current?.busy
+  const waiting = queued.get(id) || []
+  const paused = pausedQueues.has(id)
+  const active = chat && value.phase === 'working'
+  const canStop = writing && active && !!value.turn_id
+  $('stop').hidden = !canStop
+  $('interruptSend').hidden = !canStop || paused || !$('text').value.trim()
+  $('interruptSend').disabled = busy || waiting.length >= 10
+  $('send').disabled = busy || !writing || paused || (chat && (value.closed || value.approval ||
+    !['idle', 'interrupted', 'failed', 'working'].includes(value.phase) || waiting.length >= 10))
+  $('send').textContent = active ? '排队发送' : '发送'
+  const container = $('queueStatus')
+  container.hidden = !chat || !waiting.length
+  container.replaceChildren()
+  if (!waiting.length) return
+  container.append(`${paused ? '队列暂停' : '排队中'} · ${waiting.length}/10`)
+  if (paused) {
+    const resume = document.createElement('button')
+    resume.textContent = '核对后继续'
+    resume.disabled = busy || !writing
+    resume.onclick = () => {
+      if (current?.busy || !writing || selected?.id !== id) return
+      pausedQueues.delete(id)
+      updateComposer()
+      drainQueue()
+    }
+    container.append(resume)
+  }
+  for (const item of waiting) {
+    const row = document.createElement('div')
+    const text = document.createElement('span')
+    text.textContent = item.text
+    const remove = document.createElement('button')
+    remove.textContent = '移除'
+    remove.disabled = busy
+    remove.onclick = () => {
+      if (current?.busy || !writing || selected?.id !== id) return
+      const rest = waiting.filter(entry => entry !== item)
+      if (rest.length) queued.set(id, rest)
+      else { queued.delete(id); pausedQueues.delete(id) }
+      updateComposer()
+    }
+    row.append(text, remove)
+    container.append(row)
+  }
+}
+
 function send(op, fields = {}) {
   const c = current
   if (!c?.mode || c.busy) return
   c.busy = op
   clearTimeout(c.poll)
   c.timeout = setTimeout(() => c.ws.close(), 16000)
-  for (const id of ['send', 'lease', 'back', 'refresh', 'allow', 'deny']) $(id).disabled = true
+  for (const id of ['send', 'stop', 'interruptSend', 'lease', 'back', 'refresh', 'allow', 'deny']) $(id).disabled = true
   const req = { op, id: selected?.id, after, ...fields }
   c.pending = req
   c.channel.seal(req).then(packet => c.ws.send(JSON.stringify(packet))).catch(() => c.ws.close())
@@ -142,7 +210,7 @@ async function receive(c, data) {
   if (!c.channel) {
     c.channel = await c.exchange.complete(packet, packet.proof)
     c.host = packet.id
-    if (c.pinned && c.pinned !== c.host) {
+    if ((c.pinned && c.pinned !== c.host) || (expectedHost && expectedHost !== await fingerprint(c.host))) {
       c.error = '电脑身份已改变，已停止连接。请在电脑核实后重新配对。'
       throw Error()
     }
@@ -163,32 +231,66 @@ async function receive(c, data) {
     return
   }
   clearTimeout(c.timeout)
-  for (const id of ['send', 'lease', 'back', 'refresh', 'allow', 'deny']) $(id).disabled = false
+  for (const id of ['send', 'stop', 'interruptSend', 'lease', 'back', 'refresh', 'allow', 'deny']) $(id).disabled = false
   const op = c.busy
-  c.busy = null
+  const sent = c.pending
+  c.busy = c.pending = null
   if (message.error) {
     status(message.error)
     if (op === 'open') { resetSelection(); send('list'); return }
-    if (op === 'poll') c.ws.close()
+    if (op === 'poll') { c.ws.close(); return }
     if (op === 'list') $('retry').hidden = false
+    if (queued.has(selected?.id)) pausedQueues.add(selected.id)
+    updateComposer()
   } else {
     if (op !== 'poll') status('已加密连接')
     if (op === 'list') list(message.value.sessions)
     else {
-      if (op === 'send' && $('text').value === c.pending.text) $('text').value = ''
+      if (op === 'send') {
+        const fromQueue = queued.get(selected.id)?.[0]?.input_id === sent.input_id
+        if (selected.chat && message.value.last_input_id !== sent.input_id) {
+          if (fromQueue) pausedQueues.add(selected.id)
+          status('未收到匹配的发送回执，请先核对对话。')
+        } else if (!fromQueue && $('text').value === sent.text) $('text').value = ''
+      }
       render(message.value)
+      drainQueue()
     }
   }
-  c.pending = null
-  if (selected) c.poll = setTimeout(() => { if (current === c && !document.hidden) send('poll') }, 1500)
+  if (selected && !c.busy) c.poll = setTimeout(() => { if (current === c && !document.hidden) send('poll') }, 1500)
 }
+
+function queueCurrent(interrupt = false) {
+  if (!selected?.chat || !writing || current?.busy || pausedQueues.has(selected.id) ||
+      selected.value.phase !== 'working' || selected.value.approval || (interrupt && !selected.value.turn_id)) return
+  const text = $('text').value
+  if (!text.trim() || text.includes('\0') || new TextEncoder().encode(text).length > 16384) return status('请输入有效内容，最多 16 KiB。')
+  const waiting = queued.get(selected.id) || []
+  if (waiting.length >= 10) return status('最多排队 10 条消息。')
+  const item = { text, input_id: crypto.randomUUID() }
+  if (interrupt) waiting.unshift(item)
+  else waiting.push(item)
+  queued.set(selected.id, waiting)
+  $('text').value = ''
+  updateComposer()
+  if (interrupt) send('stop', { turn_id: selected.value.turn_id })
+}
+
+function drainQueue() {
+  if (!selected?.chat || !writing || current?.busy || document.hidden || pausedQueues.has(selected.id)) return
+  const value = selected.value
+  if (value.closed || value.turn_id || value.approval || !['idle', 'interrupted', 'failed'].includes(value.phase)) return
+  const item = queued.get(selected.id)?.[0]
+  if (item) send('send', item)
+}
+$('text').oninput = updateComposer
 
 async function connect() {
   $('retry').hidden = true
   status('正在连接电脑…')
   const exchange = await handshake(await device(), 'device', location.origin)
   const pinned = await stored('host')
-  const ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/device')
+  const ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/device', key ? ['awb', 'auth.' + key] : [])
   const c = current = { ws, exchange, pinned }
   c.handshakeTimer = setTimeout(() => ws.close(), 125000)
   ws.onopen = () => ws.send(JSON.stringify(exchange.hello))
@@ -212,11 +314,25 @@ async function connect() {
 
 async function start() {
   try {
-    const state = await (await fetch('/status')).json()
+    key = await stored('access')
+    const state = await (await fetch('/status', { headers: authorization(), redirect: 'error' })).json()
+    if (!state.qrOnly) key = undefined
+    if (state.qrOnly && invite?.[2]) {
+      const code = invite[2]
+      invite = null
+      try {
+        key = (await post('/pair', { code })).key
+        await stored('access', key)
+        state.signedIn = true
+      } catch {
+        if (!state.signedIn) return status('二维码无效或已过期，请在电脑上刷新并重新扫码。')
+      }
+    }
     $('logout').hidden = !state.signedIn
     $('retry').hidden = true
     if (state.signedIn) return await connect()
     show('login')
+    $('qrHint').hidden = !state.qrOnly
     $('passkey').hidden = !state.passkey
     $('passkey').textContent = state.registration ? '创建通行密钥' : '使用通行密钥登录'
     $('codeLabel').hidden = !state.registration
@@ -245,7 +361,7 @@ $('sso').onclick = async () => {
 }
 $('logout').onclick = async () => {
   current?.ws.close()
-  try { await post('/logout'); location.replace('/') } catch { status('退出未确认，请重试。') }
+  try { await post('/logout'); await stored('access', null); location.replace('/') } catch { status('退出未确认，请重试。') }
 }
 $('retry').onclick = () => { current?.ws.close(); start() }
 $('refresh').onclick = $('back').onclick = () => send('list')
@@ -255,13 +371,22 @@ $('send').onclick = () => {
   if (!writing || !text.trim()) return
   if (!selected.chat && /[\x00-\x1f\x7f]/.test(text)) return status('终端仅支持单行文字。')
   if (new TextEncoder().encode(text).length > 16384) return status('消息超过 16 KiB，请分段发送。')
+  if (selected.chat && selected.value?.phase === 'working') return queueCurrent()
+  if (queued.has(selected.id)) return
   send('send', { text, input_id: crypto.randomUUID() })
 }
 for (const id of ['allow', 'deny']) $(id).onclick = () => {
   if (writing && approval) send('decision', { request_id: approval.id, allow: id === 'allow' })
 }
+$('stop').onclick = () => {
+  if (!writing || current?.busy || !selected?.value?.turn_id) return
+  if (queued.has(selected.id)) pausedQueues.add(selected.id)
+  send('stop', { turn_id: selected.value.turn_id })
+}
+$('interruptSend').onclick = () => queueCurrent(true)
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) current?.ws.close()
+  else if (!current && !$('logout').hidden) start()
 })
 window.addEventListener('pagehide', () => current?.ws.close())
 start()

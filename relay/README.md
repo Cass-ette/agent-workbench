@@ -6,7 +6,7 @@
 
 ## 先在本机试用
 
-在已安装 Node.js 22.13+ 的电脑下载本仓库源码，进入 relay 目录。建议使用 Node.js 24 LTS。仅此独立实验功能需要 Node.js。工作台正常安装和本地使用不依赖它。
+本机试用需要 Node.js 22.13+（建议 Node.js 24）。工作台正常安装和本地使用不依赖 Node.js。
 
 ```sh
 npm ci --omit=dev --ignore-scripts
@@ -27,38 +27,41 @@ node host.js data/host.json
 
 ## 跨网自建
 
-准备独立域名和一台能提供 HTTPS 的服务器。单进程运行，无外部数据库，单核 512 MiB 是测试目标，尚未实测内存下限。建议先限制在自己的设备使用。
+准备一台有公网地址、能提供受信任 HTTPS 的服务器。可以使用域名，也可以直接使用公网 IP；IP 方式必须有浏览器信任、且证书 SAN 与该 IP 完全匹配的 TLS 证书。访问地址中的端口必须与 HTTPS 监听端口一致。单进程运行，无外部数据库；单核 512 MiB 是测试目标，尚未实测内存下限。建议先限制在自己的设备使用。
 
-**服务器**　使用非管理员账号，在服务器源码的 relay 目录执行下方命令。将域名替换为自己的实际域名，不带结尾斜杠或子路径。本机试用和正式自建使用不同的数据目录。
+**服务器**　使用非管理员账号，在服务器源码的 relay 目录执行下方命令。将示例 IP 和端口替换为自己的 HTTPS 地址，不带结尾斜杠或子路径。本机试用和正式自建使用不同的数据目录。
 
 ```sh
 npm ci --omit=dev --ignore-scripts
-npm run setup -- https://workbench.example.com
+npm run setup -- https://203.0.113.10:9443
 npm start
 ```
 
-中继默认只监听 `127.0.0.1:8787`。在同一服务器上通过 Caddy 提供 HTTPS 和 WebSocket，保留原始 Host。示例 Caddyfile 如下。
+中继默认只监听 `127.0.0.1:8787`。在同一服务器上通过 Caddy 提供 HTTPS 和 WebSocket，保留原始 Host。使用 IP 时配置与该 IP 匹配的可信证书和私钥：
 
 ```text
-workbench.example.com {
+https://203.0.113.10:9443 {
+    tls /etc/ssl/workbench/fullchain.pem /etc/ssl/workbench/private.key
     reverse_proxy 127.0.0.1:8787
 }
 ```
 
 只公开 HTTPS 入口。不要公开电脑的 SSH 或工作台 RPC 端口。关闭请求正文、Cookie、认证头与回调查询参数的日志。服务器上保留 `data/server.json`，请通过安全渠道将 `data/host.json` 转移到电脑的私有目录。这个文件含主机连接凭据，转移后无需在服务器保留副本。只把注册码输入你自己的站点。
 
-**电脑**　下载同一版本的源码，在 relay 目录执行下面的命令。先将主机配置存放在下列默认位置，macOS 为 `~/.agent-workbench/host.json`，Windows 为 `%USERPROFILE%\.agent-workbench\host.json`。也可以用 `node host.js 配置文件路径` 指定其他私有路径。
+**电脑（推荐使用已安装的工作台）**　将服务器生成的 `host.json` 安全转移到当前用户的私有目录：macOS 为 `~/.agent-workbench/host.json`，Windows 为 `%USERPROFILE%\.agent-workbench\host.json`。不要把此文件发给中继以外的人，也不要提交到 Git。打开工作台「手机连接 → Remote Control」，开启后在电脑上核对手机和电脑的指纹，再选择只读或允许接管。内置 helper 会自动运行，不需要在电脑另装 Node.js 或打开 SSH 服务。
+
+也可以使用源码手动运行 helper。下载同一版本的源码，在 relay 目录执行：
 
 ```sh
 npm ci --omit=dev --ignore-scripts
 npm run host
 ```
 
-**手机**　打开自己的 HTTPS 域名，按本机试用的第 3 至 5 步完成注册与授权。之后使用同一个浏览器登录，已信任的浏览器可跨网络重连。更换浏览器、清理站点存储或使用隐私窗口会需要重新配对。可在出门前关闭手机 Wi-Fi，用移动网络核对实际接续效果。
+**手机**　打开上面配置的 HTTPS 域名或 IP，按本机试用的第 3 至 5 步完成注册与授权。之后使用同一个浏览器登录，已信任的浏览器可跨网络重连。更换浏览器、清理站点存储或使用隐私窗口会需要重新配对。可在出门前关闭手机 Wi-Fi，用移动网络核对实际接续效果。
 
 ## 单点登录
 
-支持标准 OIDC 授权码流程，使用 PKCE、state、nonce 和签名校验。身份提供商应支持 HTTPS Discovery 和签名 ID Token。将回调地址登记为 `https://workbench.example.com/oidc/callback`，并在中继进程的私有环境中同时设置四项。
+支持标准 OIDC 授权码流程，使用 PKCE、state、nonce 和签名校验。身份提供商应支持 HTTPS Discovery 和签名 ID Token。将回调地址登记为 `https://你的域名或IP:端口/oidc/callback`，并在中继进程的私有环境中同时设置四项。
 
 | 变量 | 含义 |
 | --- | --- |

@@ -97,17 +97,31 @@ internal data class ChatTab(
     val error: String = "",
     val synced: Boolean = false,
     val sequence: Long = 0,
+    val queued: List<ChatAction.Send> = emptyList(),
+    val queuePaused: Boolean = false,
 ) {
     val busy get() = running != null && running != ChatAction.State
     val writable get() = synced && !busy && snapshot?.canWrite == true && !snapshot.closed
     val switching get() = running is ChatAction.Terminal
     fun terminalAction() = snapshot?.takeIf {
-        writable && it.ready && pending == null && draft.isEmpty() && it.lastInputId.isNotBlank() &&
+        writable && it.ready && pending == null && queued.isEmpty() && !queuePaused &&
+            draft.isEmpty() && it.lastInputId.isNotBlank() &&
             it.terminalProfile.isNotBlank() && it.revision.isNotBlank()
     }?.let { ChatAction.Terminal(it.threadId, it.revision, it.terminalProfile) }
     val canSend get() = canSendWith(emptyList())
     fun canSendWith(files: List<ChatAttachment>) = writable && snapshot?.ready == true &&
-        pending == null && files.size <= MAX_CHAT_FILES && validChatText(draft, files.isNotEmpty())
+        pending == null && queued.isEmpty() && !queuePaused &&
+        files.size <= MAX_CHAT_FILES && validChatText(draft, files.isNotEmpty())
+
+    fun canQueue(files: List<ChatAttachment>) = writable && pending == null && !queuePaused &&
+        queued.size < 10 && snapshot?.phase == "working" && snapshot.active && snapshot.approval == null &&
+        files.size <= MAX_CHAT_FILES && validChatText(draft, files.isNotEmpty())
+
+    fun enqueue(files: List<ChatAttachment>, interrupt: Boolean): ChatTab {
+        require(canQueue(files))
+        val item = ChatAction.Send(draft, files = files)
+        return copy(draft = "", queued = if (interrupt) listOf(item) + queued else queued + item, error = "")
+    }
 
     fun accepts(action: ChatAction, remote: Boolean): Boolean = when (action) {
         ChatAction.State -> running == null && snapshot?.closed != true
@@ -126,11 +140,18 @@ internal data class ChatTab(
         require(snapshot == null || snapshot.sessionId == next.sessionId)
         require(snapshot == null || snapshot.threadId.isBlank() || snapshot.threadId == next.threadId)
         val acknowledged = pending != null && next.lastInputId == pending.id
+        val rejected = pending != null && next.rejectedInputId == pending.id
+        val fromQueue = pending != null && pending.id == queued.firstOrNull()?.id
+        val queue = if (acknowledged && fromQueue) queued.drop(1) else queued
+        val pause = (queuePaused && !(acknowledged && fromQueue)) ||
+            !next.canWrite || next.phase == "failed" || (fromQueue && rejected) ||
+            (running is ChatAction.Stop && next.error.isNotEmpty())
         return copy(snapshot = next, running = null, synced = true, error = "",
-            pending = if (acknowledged || pending?.id == next.rejectedInputId) null else pending,
-            draft = if (acknowledged && draft == pending?.text) "" else draft)
+            pending = if (acknowledged || rejected) null else pending,
+            draft = if (acknowledged && !fromQueue && draft == pending?.text) "" else draft,
+            queued = queue, queuePaused = queue.isNotEmpty() && pause)
     }
 
     fun disconnected(reason: String) = copy(synced = false, running = null, error = reason,
-        sequence = sequence + 1)
+        sequence = sequence + 1, queuePaused = queued.isNotEmpty())
 }

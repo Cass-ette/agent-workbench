@@ -184,6 +184,23 @@ final class ChatSessionTests: XCTestCase {
         XCTAssertNotEqual(next.id, tab.id)
         XCTAssertEqual(next.sourceHistoryRef, entry.history_ref)
         XCTAssertEqual(next.launchSpec.arguments.suffix(4), ["--session-id", "test-thread", "--finished-turn", "turn"])
+        chat.perform(.send(id: UUID().uuidString, text: "第一轮"))
+        try await wait { chat.snapshot.canStop }
+        chat.draft = "晚点处理"
+        chat.enqueueDraft()
+        chat.draft = "立即改方向"
+        chat.enqueueDraft(interrupt: true)
+        chat.draft = "立即改方向"
+        try await wait { chat.snapshot.canStop && chat.snapshot.messages.last?.text == "立即改方向" }
+        XCTAssertEqual(chat.queued.map(\.text), ["晚点处理"])
+        XCTAssertEqual(chat.draft, "立即改方向")
+        chat.perform(.stop(turn: chat.snapshot.turn_id))
+        try await wait { chat.snapshot.phase == .interrupted }
+        XCTAssertTrue(chat.queuePaused)
+        XCTAssertNotNil(chat.terminalBlocker)
+        chat.removeQueued(chat.queued[0].id)
+        XCTAssertFalse(chat.queuePaused)
+        chat.draft = ""
         chat.attachments = [.init(path: "/draft", kind: .file)]
         XCTAssertNotNil(chat.terminalBlocker)
         XCTAssertThrowsError(try tab.resumedTerminal(history: entry, turn: "turn", mode: .restricted))

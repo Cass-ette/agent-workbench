@@ -1,0 +1,5 @@
+{
+  "bundle": {
+    "resources": ["../../shared/CATPPUCCIN-LICENSE", "relay/"]
+  }
+}

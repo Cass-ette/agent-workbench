@@ -104,6 +104,9 @@ export function desktop(call, mode) {
       if (selected.chat && req.op === 'decision' && typeof req.request_id === 'string' && typeof req.allow === 'boolean') {
         return chat('decision', { request_id: req.request_id, allow: req.allow })
       }
+      if (selected.chat && req.op === 'stop' && typeof req.turn_id === 'string') {
+        return chat('stop', { turn_id: req.turn_id })
+      }
       throw Error()
     },
   }

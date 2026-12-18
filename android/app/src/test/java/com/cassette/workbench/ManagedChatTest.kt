@@ -107,6 +107,34 @@ class ManagedChatTest {
         assertEquals("new", reconnected.copy(draft = "new").receive(idle.copy(lastInputId = prompt.id)).draft)
     }
 
+    @Test fun queuedFollowupsAdvanceOnlyAfterAcknowledgmentAndPauseOnUncertainty() {
+        val working = idle.copy(phase = "working", turnId = "turn")
+        val second = ChatAction.Send("下一步")
+        val queued = ready.copy(snapshot = working, queued = listOf(second))
+        assertEquals(listOf(second), queued.queued)
+        val priority = queued.enqueue(emptyList(), interrupt = true)
+        assertEquals(listOf(prompt.text, second.text), priority.queued.map { it.text })
+        assertFalse(priority.canQueue(emptyList()))
+        assertTrue(priority.receive(working.copy(canWrite = false)).queuePaused)
+        assertFalse(ready.disconnected("offline").receive(idle).queuePaused)
+        assertEquals(prompt.text, priority.copy(draft = prompt.text).begin(priority.queued.first())
+            .receive(working.copy(lastInputId = priority.queued.first().id)).draft)
+        val inFlight = queued.copy(snapshot = idle, queued = listOf(second)).begin(second)
+        val acknowledged = inFlight.receive(working.copy(lastInputId = second.id))
+        assertTrue(acknowledged.queued.isEmpty())
+        assertFalse(acknowledged.queuePaused)
+        assertEquals(second.id, acknowledged.snapshot?.lastInputId)
+
+        val rejected = inFlight.receive(idle.copy(rejectedInputId = second.id))
+        assertNull(rejected.pending)
+        assertEquals(listOf(second), rejected.queued)
+        assertTrue(rejected.queuePaused)
+
+        val uncertain = inFlight.disconnected("断线")
+        assertEquals(second.id, uncertain.pending?.id)
+        assertTrue(uncertain.queuePaused)
+    }
+
     @Test fun approvalsAndStopsMustTargetTheCurrentRoundAndController() {
         val pending = idle.copy(phase = "approval", turnId = "now", approval = ChatApproval("token", "date", ""))
         val approval = ready.receive(pending)

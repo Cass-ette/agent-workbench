@@ -11,6 +11,11 @@ docs/cchp/.env
 /windows/node_modules/
 /windows/dist/
 /windows/src-tauri/target/
+/windows/src-tauri/relay/
+host.json
+server.json
+trust-*.json
+bootstrap.txt
 /windows/release-assets/
 /android/.gradle/
 /android/.kotlin/

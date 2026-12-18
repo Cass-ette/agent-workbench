@@ -817,6 +817,7 @@ final class ManagerModel: ObservableObject {
     @Published private var favoriteKeys = Set(UserDefaults.standard.stringArray(forKey: "models.favorite") ?? [])
     let terminalStyle: SharedTerminalStyle
     @Published private(set) var remoteEnabled = false
+    let remoteControl = RemoteControl()
     private var remoteServer: RemoteHTTPServer?
     private let remoteDiscovery = RemoteDiscoveryPublisher()
     @Published private(set) var remoteDiscoveryMessage = ""
@@ -879,21 +880,21 @@ final class ManagerModel: ObservableObject {
         return row
     }
 
-    private func handleRemoteRequest(_ data: Data) async -> Data {
+    func handleRemoteRequest(_ data: Data, relay: Bool = false) async -> Data {
         let response: [String: Any]
         do {
-            guard remoteEnabled, let request = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            guard (relay ? remoteControl.running : remoteEnabled), let request = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let op = request["op"] as? String else { throw RemoteWorkbenchError.invalid("请求无效") }
             if op != "ping" {
                 guard let clientID = request["client_id"] as? String, UUID(uuidString: clientID) != nil else { throw RemoteWorkbenchError.invalid("控制端标识无效") }
             }
-            let value = try await remoteOperation(request, op: op)
+            let value = try await remoteOperation(request, op: op, relay: relay)
             response = ["ok": true, "value": value]
         } catch { response = ["ok": false, "error": error.localizedDescription] }
         return (try? JSONSerialization.data(withJSONObject: response)) ?? Data("{\"ok\":false,\"error\":\"响应无法编码\"}".utf8)
     }
 
-    private func remoteOperation(_ request: [String: Any], op: String) async throws -> Any {
+    private func remoteOperation(_ request: [String: Any], op: String, relay: Bool) async throws -> Any {
         func text(_ key: String) -> String { request[key] as? String ?? "" }
         if op == "ping" { return ["schema": 1] }
         guard let backend else { throw RemoteWorkbenchError.invalid("电脑工作台正在读取配置") }
@@ -974,7 +975,7 @@ final class ManagerModel: ObservableObject {
                     throw RemoteWorkbenchError.invalid("官方账号仅支持新建或恢复原 Codex 对话。")
                 }
                 await manageOfficialCodex(.status)
-                guard officialStatus == .signedIn, officialAction == nil, remoteEnabled else {
+                guard officialStatus == .signedIn, officialAction == nil, relay || remoteEnabled else {
                     throw RemoteWorkbenchError.invalid("请先在电脑工作台的「官方账号」完成 ChatGPT 登录")
                 }
             }
@@ -1027,7 +1028,7 @@ final class ManagerModel: ObservableObject {
             let document = try await Task.detached(priority: .userInitiated) {
                 try ConversationFile.remotePreview(workspace: workspace, path: path)
             }.value
-            guard remoteEnabled, session.isRunning, terminalSessions.contains(where: { $0 === session })
+            guard (relay || remoteEnabled), session.isRunning, terminalSessions.contains(where: { $0 === session })
             else { throw RemoteWorkbenchError.invalid("电脑会话已断开。") }
             return document
         }
@@ -1137,12 +1138,17 @@ final class ManagerModel: ObservableObject {
     }
 
     func replyInTerminal(_ session: TerminalSession, thread: String,
-                         resume: TerminalConversation.PausedInput? = nil) async {
+                         resume: TerminalConversation.PausedInput? = nil, steer: String? = nil) async {
         guard selectedTerminal === session, conversationTabs.contains(session.id),
               activity(session).transcript?.id == thread,
               !session.control.replay.hasRemoteControl,
               let terminal = TranscriptRequest(session) else { return }
-        await session.conversation.submit(to: terminal, thread: thread, resume: resume) { [backend] request in
+        if let steer {
+            let current = activity(session)
+            guard current.phase == .working, current.watch?.target.live == true,
+                  current.transcript?.snapshot.activeTurnID == steer else { return }
+        }
+        await session.conversation.submit(to: terminal, thread: thread, resume: resume, steer: steer) { [backend] request in
             guard let backend else { throw BackendError(message: "后端尚未就绪。") }
             let action = resume == nil ? "codex-queue-stdin" : "codex-queue-start-stdin"
             let data = try await backend.run([action], stdin: JSONEncoder().encode(request))

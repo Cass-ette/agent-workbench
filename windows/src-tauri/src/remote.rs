@@ -460,7 +460,7 @@ fn official_launch(request: &Value) -> Result<bool, String> {
     Ok(true)
 }
 
-fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
+pub(super) fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value, String> {
     let text = |key: &str| request.get(key).and_then(Value::as_str).unwrap_or("");
     let op = text("op");
     if op == "ping" {

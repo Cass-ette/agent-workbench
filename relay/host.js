@@ -3,13 +3,16 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import WebSocket from 'ws'
+import qrcode from 'qrcode-generator'
 import { directory, digest, origin, read, save } from './config.js'
 import { desktop, rpc } from './desktop.js'
 import { handshake, createIdentity, fingerprint } from './public/channel.js'
 
+const managed = process.argv[2] === '--managed'
 const root = directory(process.env.WORKBENCH_HOME || join(homedir(), '.agent-workbench'))
 const endpoint = join(root, 'remote.json')
-const config = read(process.argv[2] || join(root, 'host.json'))
+const config = read((!managed && process.argv[2]) || join(root, 'host.json'))
+if (!/^[\w-]{43}$/.test(config.token)) throw Error('主机配置无效')
 const site = origin(config.origin)
 const path = join(root, 'trust-' + digest(site.origin).toString('hex').slice(0, 24) + '.json')
 if (!existsSync(path)) {
@@ -24,6 +27,47 @@ const identity = {
   publicKey: await crypto.subtle.importKey('jwk', { ...publicKey, key_ops: ['verify'] }, algorithm, true, ['verify']),
 }
 const peers = new Map()
+const hostId = await fingerprint(btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.exportKey('raw', identity.publicKey)))))
+const log = message => { if (!managed) console.log(message) }
+const emit = data => process.stdout.write(JSON.stringify(data) + '\n')
+const requests = new Map()
+let serial = 0
+function call(payload) {
+  if (!managed) return rpc(endpoint, payload)
+  return new Promise((resolve, reject) => {
+    const rpc = ++serial
+    const timeout = setTimeout(() => { requests.delete(rpc); reject(Error()) }, 12000)
+    requests.set(rpc, response => { clearTimeout(timeout); requests.delete(rpc); resolve(response) })
+    emit({ rpc, payload })
+  })
+}
+let qr = ''
+let expiry
+function report() {
+  if (!managed || stopping) return
+  emit({ state: {
+    origin: site.origin, hostId, online: socket?.readyState === 1, qr, temporary: !!config.qrOnly,
+    pending: [...peers.values()].filter(p => p.id && !p.desktop).map(p => p.id),
+    devices: Object.entries(trust.devices).map(([id, item]) => ({ id, mode: item.mode })),
+  } })
+}
+function hideCode() { clearTimeout(expiry); qr = ''; report() }
+function showCode(code) {
+  if (config.qrOnly && !/^[\w-]{43}$/.test(code)) throw Error()
+  const image = qrcode(0, 'M')
+  const pairUrl = site.origin + '/#pair=' + hostId + (code ? '.' + code : '')
+  image.addData(pairUrl)
+  image.make()
+  qr = image.createDataURL(5).split(',')[1]
+  clearTimeout(expiry)
+  if (code) expiry = setTimeout(hideCode, 120000)
+  report()
+}
+function invite() {
+  if (!managed || socket?.readyState !== 1) return
+  if (config.qrOnly) socket.send(JSON.stringify({ invite: true }))
+  else showCode()
+}
 let backoff = 1000
 let stopping = false
 let socket
@@ -31,20 +75,22 @@ let retry
 function disconnect(peer, notify = true) {
   if (peers.get(peer.route) !== peer) return
   peers.delete(peer.route)
+  report()
   clearTimeout(peer.timer)
   peer.desktop?.close().catch(() => {})
   if (notify && peer.ws.readyState === 1) peer.ws.send(JSON.stringify({ route: peer.route, close: true }))
 }
-function send(peer, packet) {
+function send(peer, packet, approved) {
   if (peers.get(peer.route) !== peer || peer.ws.readyState !== 1) return
-  const frame = JSON.stringify({ route: peer.route, packet })
+  const frame = JSON.stringify({ route: peer.route, packet, approved })
   if (frame.length > 2000000 || peer.ws.bufferedAmount > 2000000) return disconnect(peer)
   peer.ws.send(frame)
 }
 async function approve(peer, mode) {
   clearTimeout(peer.timer)
-  peer.desktop = desktop(value => rpc(endpoint, value), mode)
-  send(peer, await peer.channel.seal({ ready: true, mode }))
+  peer.desktop = desktop(call, mode)
+  report()
+  send(peer, await peer.channel.seal({ ready: true, mode }), config.qrOnly ? peer.id : undefined)
 }
 async function receive(peer, packet) {
   if (!peer.exchange) {
@@ -60,9 +106,10 @@ async function receive(peer, packet) {
     peer.id = await fingerprint(peer.hello.id)
     const saved = trust.devices[peer.id]
     if (saved?.key === peer.hello.id) return approve(peer, saved.mode)
-    console.log('新设备 ' + peer.id + ' · 电脑 ' + await fingerprint(peer.exchange.hello.id))
-    console.log('请在浏览器核对两个指纹。只读输入 view ' + peer.id + '，允许接管输入 control ' + peer.id)
+    log('新设备 ' + peer.id + ' · 电脑 ' + hostId)
+    log('请在浏览器核对两个指纹。只读输入 view ' + peer.id + '，允许接管输入 control ' + peer.id)
     send(peer, await peer.channel.seal({ pending: true }))
+    report()
     return
   }
   if (!peer.desktop) throw Error()
@@ -86,8 +133,9 @@ function connect() {
   }, 10000)
   ws.on('ping', () => { lastPing = Date.now() })
   ws.on('open', () => {
-    console.log('已连接 ' + site.origin + '，输入 list 查看设备，revoke 加指纹可撤销，quit 断开。')
+    log('已连接 ' + site.origin + '，输入 list 查看设备，revoke 加指纹可撤销，quit 断开。')
     backoff = 1000
+    if (managed) { report(); invite(); return }
     Promise.resolve().then(() => rpc(endpoint, { op: 'ping' })).then(result => {
       if (!result.ok) throw Error()
       console.log('工作台已就绪')
@@ -95,7 +143,9 @@ function connect() {
   })
   ws.on('message', raw => {
     try {
-      const { route, packet, close } = JSON.parse(raw)
+      const { route, packet, close, code, consumed } = JSON.parse(raw)
+      if (managed && config.qrOnly && code) return showCode(code)
+      if (managed && config.qrOnly && consumed) return hideCode()
       if (typeof route !== 'string' || !/^[a-f0-9-]{36}$/.test(route)) throw Error()
       let peer = peers.get(route)
       if (close) { if (peer) disconnect(peer, false); return }
@@ -113,9 +163,10 @@ function connect() {
   ws.on('error', () => ws.terminate())
   ws.on('close', () => {
     clearInterval(interval)
+    hideCode()
     for (const peer of peers.values()) disconnect(peer, false)
     if (stopping) return
-    console.log('中继已断开，请检查主机配置或网络。稍后自动重连。')
+    log('中继已断开，请检查主机配置或网络。稍后自动重连。')
     retry = setTimeout(connect, backoff)
     backoff = Math.min(30000, backoff * 2)
   })
@@ -123,30 +174,45 @@ function connect() {
 
 const input = createInterface({ input: process.stdin })
 input.on('line', line => {
-  const [action, id] = line.trim().split(/\s+/)
-  if (action === 'quit') return stop()
-  if (action === 'list') {
-    for (const [key, value] of Object.entries(trust.devices)) console.log(key, value.mode)
+  if (managed && line.startsWith('{')) {
+    const { rpc, response } = JSON.parse(line)
+    requests.get(rpc)?.(response)
     return
   }
-  if (!/^[a-f0-9]{20}$/.test(id)) return console.log('请输入有效设备指纹。')
+  const [action, id] = line.trim().split(/\s+/)
+  if (action === 'quit') return stop()
+  if (action === 'invite') return invite()
+  if (action === 'list') {
+    for (const [key, value] of Object.entries(trust.devices)) log(key + ' ' + value.mode)
+    return
+  }
+  if (!/^[a-f0-9]{20}$/.test(id)) return log('请输入有效设备指纹。')
   if (action === 'revoke') {
     delete trust.devices[id]
+    if (config.qrOnly && socket?.readyState === 1) socket.send(JSON.stringify({ forget: id }))
     for (const peer of peers.values()) if (peer.id === id) disconnect(peer)
     save(path, trust)
-    return console.log('已撤销 ' + id)
+    report()
+    return log('已撤销 ' + id)
   }
   const peer = [...peers.values()].find(item => item.id === id && !item.desktop)
-  if (!peer || !['control', 'view'].includes(action)) return console.log('没有对应的待确认设备。')
+  if (!peer || !['control', 'view'].includes(action)) return log('没有对应的待确认设备。')
   trust.devices[id] = { key: peer.hello.id, mode: action }
   save(path, trust)
   approve(peer, action).catch(() => disconnect(peer))
 })
 function stop() {
+  if (stopping) return
   stopping = true
+  clearTimeout(expiry)
   clearTimeout(retry)
   input.close()
   socket?.terminate()
+}
+if (managed) {
+  process.stdout.on('error', () => process.exit(1))
+  input.on('close', stop)
+  report()
 }
 process.on('SIGINT', stop)
 process.on('SIGTERM', stop)

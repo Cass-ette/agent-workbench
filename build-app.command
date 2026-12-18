@@ -18,6 +18,7 @@ mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources/backend"
 lipo -create "$ARM64_BINARY" "$X86_64_BINARY" -output "$APP_PATH/Contents/MacOS/AgentWorkbench"
 cp Resources/Info.plist "$APP_PATH/Contents/Info.plist"
 python3 scripts/bundle-mac-python.py "$APP_PATH/Contents/Resources/Python"
+python3 scripts/bundle-relay.py macos
 cp scripts/run-python "$APP_PATH/Contents/Resources/Python/"
 cp backend/desktop_clients.py shared/desktop-clients.json "$APP_PATH/Contents/Resources/backend/"
 cp backend/agy_client.py backend/agy_history.py backend/workbench_backend.py backend/session_history.py backend/agent_reasoning.py "$APP_PATH/Contents/Resources/backend/"

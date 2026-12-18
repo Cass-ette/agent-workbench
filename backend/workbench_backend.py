@@ -1144,6 +1144,10 @@ def codex_queue_message(request, *, start_only=False):
     row, thread = request.get("terminal"), request.get("thread_id")
     text, token = request.get("text"), request.get("input_id")
     interrupted = request.get("interrupted_turn_id")
+    steer = request.get("steer_turn_id")
+    if steer is not None and (start_only or interrupted is not None or not isinstance(steer, str)
+                              or not steer.strip() or len(steer) > 128):
+        raise RuntimeError("无法确认当前轮次，请刷新对话。")
     if (start_only or interrupted is not None) and (
             not isinstance(interrupted, str) or not interrupted or len(interrupted) > 128):
         raise RuntimeError("无法确认中断的轮次，请刷新对话。")
@@ -1159,7 +1163,7 @@ def codex_queue_message(request, *, start_only=False):
         raise RuntimeError("未确认原会话，消息未发送。请返回终端检查。")
     home = next(p.parent for p in Path(target["path"]).parents if p.name == "sessions")
     endpoint = target.get("endpoint")
-    if request.get("require_live") and not endpoint:
+    if (request.get("require_live") or steer is not None) and not endpoint:
         raise RuntimeError("未找到原终端的实时连接，消息未发送。")
     if interrupted and not endpoint:
         raise RuntimeError("原终端已中断，当前连接不支持启动队列。消息未发送，请在原终端操作。")
@@ -1200,6 +1204,12 @@ def codex_queue_message(request, *, start_only=False):
             if thread not in loaded["data"]:
                 raise RuntimeError("当前终端已切换会话，消息未发送。")
         receipt = dict(thread_id=thread, input_id=token)
+        if steer is not None:
+            # Bind the input to the actual TUI turn. Never fall back to queue/add on an ambiguous response.
+            result = rpc("turn/steer", dict(threadId=thread, expectedTurnId=steer, input=inputs), 2)
+            if result.get("turnId") != steer:
+                raise RuntimeError("未收到当前轮次的回执，请先在终端核对。")
+            return dict(receipt, steered=True)
         if interrupted:
             if not _same_interruption(target["path"], interrupted):
                 raise RuntimeError("对话状态已经变化，请刷新后核对原会话。")

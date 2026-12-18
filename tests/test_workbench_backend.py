@@ -98,9 +98,9 @@ class TerminalHistoryTests(unittest.TestCase):
     def test_real_process_uses_its_own_writable_rollout(self):
         # Two fixture processes hold different rollouts in the same directory. No API requests.
         cli = self.root / "codex"
-        binary = self.root / "bin/codex"
-        binary.parent.mkdir()
-        BACKEND.shutil.copy("/bin/sleep", binary)
+        # Run the signed system binary in place. macOS can kill a relocated
+        # system executable before it appears in the process table.
+        binary = Path("/bin/sleep")
         paths = [self.rollout(cli / "p1") for _ in range(2)]
         processes = []
         try:
@@ -108,7 +108,8 @@ class TerminalHistoryTests(unittest.TestCase):
                 with path.open("ab") as writer:
                     processes.append(BACKEND.subprocess.Popen([str(binary), "15"], stdout=writer))
             rows = [dict(self.row, pid=proc.pid, instance=str(i)) for i, proc in enumerate(processes)]
-            targets = BACKEND.codex_transcript_targets(rows)
+            with patch.object(BACKEND.desktop_clients, "executable", return_value=binary):
+                targets = BACKEND.codex_transcript_targets(rows)
             self.assertEqual([targets[str(i)]["path"] for i in range(2)], [str(p) for p in paths])
         finally:
             for proc in processes:
@@ -310,6 +311,28 @@ class CodexQueueTests(unittest.TestCase):
             self.assertEqual([p["method"] for p in packets], ["initialize", "initialized", "thread/loaded/list"]
                              + (["thread/queue/add"] if loaded else []))
             self.popen.assert_not_called()
+
+    def test_steer_only_reaches_the_live_turn_and_never_falls_back_to_queue(self):
+        request = dict(self.request, steer_turn_id="now")
+        with self.assertRaises(RuntimeError):
+            BACKEND.codex_queue_message(request)
+        self.target["endpoint"] = ("test", 10)
+        for turn in ("now", "stale"):
+            packets = iter([self.init_reply, dict(id=3, result=dict(data=[self.thread])),
+                            dict(id=2, result=dict(turnId=turn))])
+            sent = []
+            def submit(_, send):
+                return send(lambda data: sent.append(json.loads(data)), lambda: next(packets))
+            with patch.object(BACKEND.codex_live, "submit", side_effect=submit):
+                if turn == "now":
+                    self.assertTrue(BACKEND.codex_queue_message(request)["steered"])
+                else:
+                    with self.assertRaises(RuntimeError):
+                        BACKEND.codex_queue_message(request)
+            self.assertEqual(sent[-1]["method"], "turn/steer")
+            self.assertEqual(sent[-1]["params"]["expectedTurnId"], "now")
+            self.assertNotIn("thread/queue/add", [row["method"] for row in sent])
+        self.popen.assert_not_called()
 
     def interrupted(self, *replies, resume=False):
         path = Path(self.target["path"])

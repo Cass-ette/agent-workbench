@@ -9,6 +9,7 @@ mod conpty;
 mod agy;
 mod official;
 mod remote;
+mod relay;
 mod discovery;
 mod attachments;
 mod chat_attachments;
@@ -1386,6 +1387,7 @@ pub fn run() {
         .setup(|app| {
             let config_path = app.path().app_config_dir()?.join("settings.json");
             app.manage(AppState::new(config_path));
+            app.manage(relay::Relay::default());
             app.manage(updates::UpdateState::default());
             if app.state::<AppState>().config.lock().map(|c| c.remote_enabled).unwrap_or(false) {
                 let _ = app.state::<AppState>().remote.set(app.handle().clone(), true);
@@ -1411,6 +1413,7 @@ pub fn run() {
             start_global_terminal,
             ssh_connection_info,
             remote::set_remote_enabled,
+            relay::remote_control,
             remote::set_remote_discovery_port,
             remote::sync_remote_permissions,
             remote::terminal_activity,

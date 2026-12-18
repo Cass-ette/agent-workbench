@@ -17,9 +17,11 @@ struct ConversationSnapshot: Equatable, Sendable {
     var messages: [ConversationMessage] = []
     var phase: ConversationPhase = .unknown {
         didSet {
+            if phase != .working { activeTurnID = nil }
             if phase != .interrupted { interruptedTurnID = nil }
         }
     }
+    var activeTurnID: String?
     var interruptedTurnID: String?
     var lastActivity: Date?
     // Acknowledgements are local-only. Capture them even if the matching
@@ -142,6 +144,7 @@ struct CodexTranscriptReader: Sendable {
                 activeTurn = turn
                 lastSource = nil
                 snapshot.phase = .working
+                snapshot.activeTurnID = turn
             } else {
                 if let turn, let activeTurn, turn != activeTurn { return }
                 switch type {

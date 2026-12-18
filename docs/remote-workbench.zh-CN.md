@@ -2,7 +2,7 @@
 
 Android 通过已配对的局域网 SSH 连接，接续 Mac 或 Windows 工作台内的图形对话和终端。电脑继续持有项目、Key、模型配置和 CLI 历史。手机本地的 Debian、Linux VM 和普通 SSH 仍可单独使用。
 
-跨网时可用独立的[浏览器接续与自建中继](../relay/README.md)。安装桌面版不会自动开启公网访问。下文介绍 Android 原生局域网连接。
+跨网时可用独立的[浏览器 Remote Control 与自建中继](../relay/README.md)。Mac / Windows 安装包带接续 helper；公网中继必须自行部署并配置可信 HTTPS 域名或 IP 证书，且需私下传入 `host.json`。安装桌面版不会自动开启公网访问。下文介绍 Android 原生局域网 SSH 连接。
 
 ## 直接发消息的图形对话（实验）
 

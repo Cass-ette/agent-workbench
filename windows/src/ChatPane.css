@@ -68,6 +68,11 @@
 .chat-approval pre, .chat-approval p { margin: 8px 0 0; max-height: 12vh; overflow-y: auto; white-space: pre-wrap; }
 .chat-approval pre { font: 12px/1.6 var(--mono); }
 .chat-approval > div { justify-content: flex-end; }
+.chat-queue { max-height: 16vh; overflow-y: auto; display: grid; gap: 5px; margin: 0 0 9px; padding: 9px 12px; border-radius: 10px; background: var(--ctp-mantle); font-size: 12px; }
+.chat-queue > div { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.chat-queue span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-queue small { color: var(--ctp-muted); }
+.chat-queue button, .chat-interrupt-send { color: var(--ctp-accent); background: transparent; border: 0; padding: 4px 6px; cursor: pointer; white-space: nowrap; }
 .chat-markdown { min-width: 0; white-space: normal; line-height: 1.7; }
 .chat-markdown strong { font-weight: 650; color: var(--chat-bold); }
 .chat-markdown :is(h1, h2, h3, h4, h5, h6) { color: var(--chat-title); font-weight: 650; font-size: 1em; line-height: 1.45; margin: 1.2em 0 .45em; }

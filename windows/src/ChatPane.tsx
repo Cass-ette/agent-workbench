@@ -7,7 +7,7 @@ import { ChatMarkdown, UserMessage } from "./ChatMarkdown";
 import "./ChatPane.css";
 
 type Action =
-  | { action: "send"; input_id: string; text: string; attachments?: string[] }
+  | { action: "send"; input_id: string; text: string; attachments?: string[]; queued?: boolean }
   | { action: "stop"; turn_id: string }
   | { action: "decision"; request_id: string; allow: boolean }
   | { action: "release" };
@@ -17,6 +17,7 @@ interface Snapshot {
   revision: string;
   turn_id: string;
   last_input_id: string;
+  rejected_input_id?: string;
   phase: "starting" | "idle" | "working" | "approval" | "failed" | "interrupted";
   messages: { role: "assistant" | "user"; text: string }[];
   activities: string[];
@@ -29,7 +30,7 @@ interface Snapshot {
 }
 
 const phaseLabel = {
-  starting: "正在连接…", idle: "Enter 发送 · Shift + Enter 换行", working: "处理中…",
+  starting: "正在连接…", idle: "Enter 发送 · Shift + Enter 换行", working: "处理中 · Enter 排队",
   approval: "等待审批", failed: "本轮失败", interrupted: "已停止",
 };
 
@@ -87,9 +88,13 @@ export function ChatPane({ sessionId, active, running, project, model, onResume,
   const [offline, setOffline] = useState(false);
   const [error, setError] = useState("");
   const [stopping, setStopping] = useState("");
+  const [queue, setQueue] = useState<{ id: string; text: string; attachments?: string[] }[]>([]);
+  const [queuePaused, setQueuePaused] = useState(false);
   const sequence = useRef(0);
   const [refreshAfter, setRefreshAfter] = useState(0);
   const writing = useRef(false);
+  const dispatchingQueue = useRef(false);
+  const confirmedFailure = useRef<string | undefined>(undefined);
   const scroll = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const [following, setFollowing] = useState(true);
@@ -98,11 +103,14 @@ export function ChatPane({ sessionId, active, running, project, model, onResume,
   const tooLong = draft.length > 16384 || new TextEncoder().encode(draft).length > 16384;
   const enabled = active && !closed && !offline && !pending;
   const files = useChatAttachments(sessionId, active && !closed && !pending);
-  const canSend = enabled && !files.loading && state?.thread_id && !busy && state.phase !== "starting" &&
-    !state.approval && !state.turn_id && (draft.trim() || files.labels.length > 0) && !tooLong;
+  const validDraft = enabled && !files.loading && !!state?.thread_id && !state.approval && !queuePaused &&
+    (!!draft.trim() || files.labels.length > 0) && !tooLong && !draft.includes("\0");
+  const canSend = validDraft && queue.length === 0 && !busy && state.phase !== "starting" && !state.turn_id;
+  const canQueue = validDraft && state.phase === "working" && !state.remote_control && queue.length < 10 &&
+    (!stopping || stopping !== state.turn_id);
 
   useEffect(() => {
-    if (!active || pending || state?.closed) return;
+    if ((!active && !queue.length) || pending || state?.closed) return;
     let cancelled = false;
     let timer: number | undefined;
     async function refresh() {
@@ -119,15 +127,16 @@ export function ChatPane({ sessionId, active, running, project, model, onResume,
       } catch {
         if (cancelled || version !== sequence.current) return;
         setOffline(true);
+        if (queue.length) setQueuePaused(true);
       }
       if (running) timer = window.setTimeout(refresh, delay);
     }
     void refresh();
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [sessionId, active, running, pending, state?.closed, refreshAfter]);
+  }, [sessionId, active, running, pending, state?.closed, refreshAfter, queue.length]);
 
-  async function act(request: Action) {
-    if (!enabled || writing.current || !state) return;
+  async function act(request: Action, preserveDraft = false): Promise<boolean> {
+    if ((!enabled && !(preserveDraft && !closed && !offline && !pending)) || writing.current || !state) return false;
     writing.current = true;
     ++sequence.current;
     setPending(true);
@@ -138,13 +147,17 @@ export function ChatPane({ sessionId, active, running, project, model, onResume,
       setState(result);
       if (request.action === "send") {
         if (result.last_input_id !== request.input_id) throw new Error();
-        files.clear();
-        setDraft(value => value === request.text ? "" : value);
+        if (!preserveDraft) {
+          files.clear();
+          setDraft(value => value === request.text ? "" : value);
+        }
         setFollowing(true);
       }
       if (request.action === "stop") setStopping(request.turn_id);
+      return true;
     } catch (reason) {
       setError(typeof reason === "string" && request.action === "send" && request.attachments ? reason : "未能确认操作结果，请先核对当前对话。");
+      return false;
     } finally {
       writing.current = false;
       setRefreshAfter(sequence.current);
@@ -153,10 +166,46 @@ export function ChatPane({ sessionId, active, running, project, model, onResume,
   }
 
   function send() {
-    if (!canSend || !files.canSubmit()) return;
+    if (!canSend) {
+      if (canQueue) enqueue();
+      return;
+    }
+    if (!files.canSubmit()) return;
     void act({ action: "send", input_id: crypto.randomUUID(), text: draft, ...files.payload });
     input.current?.focus();
   }
+  function enqueue(interrupt = false) {
+    if (!canQueue || writing.current || !files.canSubmit() || (interrupt && !state.turn_id)) return;
+    const item = { id: crypto.randomUUID(), text: draft, ...files.payload };
+    setQueue(current => interrupt ? [item, ...current] : [...current, item]);
+    setDraft("");
+    files.clear();
+    if (interrupt) void act({ action: "stop", turn_id: state.turn_id }).then(ok => {
+      if (!ok) setQueuePaused(true);
+    });
+    input.current?.focus();
+  }
+  useEffect(() => {
+    const item = queue[0];
+    if (!item || !state || pending || offline || closed || writing.current || dispatchingQueue.current) return;
+    if (state.last_input_id === item.id) {
+      setQueue(current => current.filter(value => value.id !== item.id));
+      if (queue.length === 1) setQueuePaused(false);
+      return;
+    }
+    if (state.remote_control || state.phase === "failed" && confirmedFailure.current !== state.revision || state.rejected_input_id === item.id ||
+        state.turn_id && state.turn_id === stopping && state.error) {
+      setQueuePaused(true);
+      return;
+    }
+    if (queuePaused || state.turn_id || state.approval || !["idle", "interrupted", "failed"].includes(state.phase)) return;
+    dispatchingQueue.current = true;
+    void act({ action: "send", input_id: item.id, text: item.text, attachments: item.attachments, queued: true }, true).then(ok => {
+      dispatchingQueue.current = false;
+      if (ok) setQueue(current => current.filter(value => value.id !== item.id));
+      else setQueuePaused(true);
+    });
+  }, [pending, offline, closed, queue, queuePaused, state, stopping]);
   useLayoutEffect(() => {
     const field = input.current;
     if (!active || !field) return;
@@ -172,6 +221,7 @@ export function ChatPane({ sessionId, active, running, project, model, onResume,
   const resumeIssue = !enabled || starting || !state?.thread_id ? "等待会话就绪" :
     state.remote_control ? "请先收回移动端控制" :
     busy || approval || state.turn_id || state.phase === "starting" ? "请先处理审批并等本轮结束" :
+    queue.length ? "请先处理排队消息" :
     draft || files.loading || files.labels.length ? "请先处理草稿和附件" :
     !state.messages.length ? "请先完成一轮对话" : "";
   const issue = error || state?.error || (offline && !closed ? "暂时无法同步对话，正在重试。" : "");
@@ -204,6 +254,16 @@ export function ChatPane({ sessionId, active, running, project, model, onResume,
         </div>
       </section>}
       {issue && <p role="alert">{issue}</p>}
+      {queue.length > 0 && <aside className="chat-queue" aria-label="排队消息">
+        <div><strong>{queuePaused ? "队列暂停" : "排队中"} · {queue.length}/10</strong>
+          {queuePaused && <button disabled={!enabled || state?.remote_control} onClick={() => { confirmedFailure.current = state?.revision; setQueuePaused(false); }}>核对后继续</button>}</div>
+        {queue.map(item => <div key={item.id}><span>{item.text || "附件"}</span>
+          {item.attachments?.length ? <small>{item.attachments.length} 个附件</small> : null}
+          <button disabled={pending && queue[0]?.id === item.id} onClick={() => {
+            setQueue(current => current.filter(value => value.id !== item.id));
+            if (queue.length === 1) setQueuePaused(false);
+          }}>移除</button></div>)}
+      </aside>}
       <div className="chat-composer">
         {files.strip}
         <textarea ref={input} onPaste={files.paste} value={draft} rows={1} aria-label="对话输入框" placeholder={closed ? "对话已结束" : state?.messages.length ? "继续对话…" : "想完成什么？"}
@@ -222,10 +282,14 @@ export function ChatPane({ sessionId, active, running, project, model, onResume,
           {state?.remote_control && !closed && <button className="chat-reclaim" disabled={!enabled}
             title="移动端正在控制此会话。在电脑上操作也会收回控制。" onClick={() => void act({ action: "release" })}>收回控制</button>}
           <small role="status">{status}</small>
-          {busy && !closed ? <button className="chat-submit" aria-label="停止本轮" title="停止本轮并保留会话"
-            disabled={!enabled || !state.turn_id || interrupted}
-            onClick={() => void act({ action: "stop", turn_id: state.turn_id })}><Square size={13} fill="currentColor" /></button>
-            : <button className="chat-submit" aria-label="发送消息" title="发送消息" onClick={send} disabled={!canSend}><ArrowUp size={19} /></button>}
+          {busy && !closed && state?.turn_id && canQueue &&
+            <button className="chat-interrupt-send" onClick={() => enqueue(true)}>停止并发送</button>}
+          {busy && !closed ? <>
+            <button className="chat-submit" aria-label="停止本轮" title="停止本轮并保留会话"
+              disabled={!enabled || !state.turn_id || interrupted}
+              onClick={() => { if (queue.length) setQueuePaused(true); void act({ action: "stop", turn_id: state.turn_id }); }}><Square size={13} fill="currentColor" /></button>
+            <button className="chat-submit" aria-label="排队发送" title="本轮结束后自动发送" onClick={send} disabled={!canQueue}><ArrowUp size={19} /></button>
+          </> : <button className="chat-submit" aria-label="发送消息" title="发送消息" onClick={send} disabled={!canSend}><ArrowUp size={19} /></button>}
         </div>
       </div>
     </div>

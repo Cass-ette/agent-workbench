@@ -235,6 +235,10 @@ impl Chat {
                 }
                 match action {
                     "send" => {
+                        // A queued desktop message may race a mobile claim between two polls.
+                        if client.is_none() && request["queued"] == true && self.lease.has_remote_control() {
+                            return Err("移动端已接管，队列暂停。".into());
+                        }
                         let id = text(request, "input_id");
                         let key = Uuid::parse_str(id).map_err(|_| "消息标识无效")?;
                         if self.accepted.contains(&key) {
@@ -567,6 +571,9 @@ impl Session {
         Ok(())
     }
 
+    pub fn detach(&self, id: &str) {
+        if let Ok(mut chat) = self.inner.lock() { chat.lease.detach(id); }
+    }
     pub fn release(&self) {
         if let Ok(mut chat) = self.inner.lock() {
             chat.lease.release();
@@ -1096,6 +1103,17 @@ mod tests {
         chat.action(&send(), None).unwrap();
         assert_eq!(chat.diff, "");
         assert_eq!(rx.recv().unwrap()["params"]["threadId"], "thread");
+    }
+
+    #[test]
+    fn queued_desktop_send_cannot_take_back_a_new_mobile_lease() {
+        let (mut chat, rx) = opened();
+        chat.action(&json!({"action":"claim"}), Some("phone")).unwrap();
+        let mut item = send();
+        item["queued"] = json!(true);
+        assert!(chat.action(&item, None).is_err());
+        assert!(chat.lease.controls_input("phone"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

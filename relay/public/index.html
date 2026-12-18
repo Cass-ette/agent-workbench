@@ -14,9 +14,10 @@
 <main>
   <header><strong><b>❯</b> Agent Workbench</strong><button hidden id="logout">退出登录</button></header>
   <section id="login" hidden>
-    <small>远程接续</small>
+    <small>Remote Control</small>
     <h1>连接你的电脑</h1>
     <p>首次使用此浏览器需要在电脑上确认。项目和任务继续留在电脑上运行。</p>
+    <p hidden id="qrHint">在电脑工作台的「手机连接 → Remote Control」开启连接，用手机相机扫描二维码，在系统浏览器中打开。</p>
     <label hidden id="codeLabel">一次性注册码<input id="code" type="password" autocomplete="off" placeholder="来自服务器上的 bootstrap.txt"></label>
     <button class="primary" id="passkey">使用通行密钥登录</button>
     <button hidden id="sso">使用单点登录</button>
@@ -24,7 +25,7 @@
   <section id="pair" hidden>
     <small>设备授权</small>
     <h1>在电脑上确认</h1>
-    <p>核对电脑终端显示的两个指纹。相同后，在电脑上选择只读或允许接管。请求有效期为两分钟。</p>
+    <p>核对电脑「Remote Control」显示的两个指纹。相同后，在电脑上选择只读或允许接管。请求有效期为两分钟。</p>
     <p>浏览器 <code id="deviceId"></code></p>
     <p>电脑 <code id="hostId"></code></p>
   </section>
@@ -42,7 +43,12 @@
     </aside>
     <div id="compose" hidden>
       <textarea id="text" maxlength="16384" rows="3" aria-label="输入内容"></textarea>
-      <button class="primary" id="send">发送</button>
+      <div class="compose-actions">
+        <button class="primary" id="send">发送</button>
+        <button hidden id="stop">停止本轮</button>
+        <button hidden id="interruptSend">停止并发送</button>
+      </div>
+      <div hidden id="queueStatus" aria-live="polite"></div>
     </div>
   </section>
   <p role="status" id="status">正在检查登录状态…</p>

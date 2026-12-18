@@ -280,6 +280,26 @@ private fun ChatTab.title(session: TerminalSession): String =
     val border = MaterialTheme.colorScheme.outline.copy(alpha = .56f)
     Column(Modifier.fillMaxWidth().border(1.dp, border, RoundedCornerShape(20.dp))
         .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 4.dp)) {
+        if (tab.queued.isNotEmpty()) {
+            Column(Modifier.fillMaxWidth().heightIn(max = 144.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (tab.queuePaused) "队列暂停 · ${tab.queued.size}/10" else "排队中 · ${tab.queued.size}/10",
+                        Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (tab.queuePaused) TextButton(onClick = { model.retryQueuedChat(session.id) },
+                        enabled = online && tab.writable && tab.pending == null) { Text("核对后继续") }
+                }
+                tab.queued.forEach { queued ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(queued.text.ifBlank { "附件 · ${queued.files.size}" }, Modifier.weight(1f),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = { model.removeQueuedChat(session.id, queued.id) },
+                            enabled = !tab.busy && tab.pending?.id != queued.id) { Text("移除") }
+                    }
+                }
+            }
+        }
         ChatAttachmentStrip(model, session, tab.pending == null)
         if (!supported && files.items.isNotEmpty())
             Text("当前会话无法发送附件，草稿已保留", style = MaterialTheme.typography.bodySmall)
@@ -301,6 +321,13 @@ private fun ChatTab.title(session: TerminalSession): String =
         if (tab.draft.isNotBlank() && !validChatText(tab.draft))
             Text("消息不能含空字符，最多 16 KiB", color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.labelSmall)
+        if (online && tab.canQueue(files.items) && files.available && (supported || files.items.isEmpty())) {
+            Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+                TextButton(onClick = { model.enqueueChatDraft(session.id) }) { Text("排队发送") }
+                Button(onClick = { model.enqueueChatDraft(session.id, interrupt = true) },
+                    shape = RoundedCornerShape(8.dp)) { Text("停止并发送") }
+            }
+        }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (supported) ChatAttachmentPicker(model, session, online && tab.writable && !files.loading && tab.pending == null)
             ClientIcon(client, Modifier.size(20.dp))

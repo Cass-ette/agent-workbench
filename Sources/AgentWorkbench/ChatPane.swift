@@ -34,6 +34,35 @@ struct ChatPane: View {
                     .frame(maxHeight: 65)
                     .foregroundStyle(palette.color("red"))
                 }
+                if !chat.queued.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("\(chat.queuePaused ? "队列暂停" : "排队中") · \(chat.queued.count)/10").font(.caption.weight(.semibold))
+                            Spacer()
+                            if chat.queuePaused {
+                                Button("核对后继续") { chat.retryQueue() }
+                                    .disabled(chat.pending != nil || chat.lease.hasRemoteControl || state.closed)
+                            }
+                        }
+                        ScrollView {
+                            VStack {
+                                ForEach(chat.queued) { item in
+                                    HStack(spacing: 8) {
+                                        Text(item.text.isEmpty ? "附件" : item.text).lineLimit(1)
+                                        if !item.attachments.isEmpty {
+                                            Text("· \(item.attachments.count) 个附件").foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Button("移除") { chat.removeQueued(item.id) }.disabled(chat.pending != nil)
+                                    }
+                                    .font(.caption)
+                                }
+                            }
+                        }.frame(height: min(104, CGFloat(chat.queued.count) * 30))
+                    }
+                    .padding(10)
+                    .background(palette.color("surface0").opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+                }
                 composer
             }
             .frame(maxWidth: 780)
@@ -79,7 +108,7 @@ struct ChatPane: View {
         switch state.phase {
         case .starting: return "正在连接"
         case .approval: return "待审批"
-        case .working: return "处理中"
+        case .working: return "处理中 · 回车排队"
         case .failed: return "本轮失败"
         case .interrupted: return "已停止"
         case .idle: return "⌘ ↩ 发送"
@@ -87,6 +116,7 @@ struct ChatPane: View {
     }
 
     private func send() {
+        if chat.canQueueDraft { chat.enqueueDraft(); return }
         guard chat.canSendDraft else { return }
         chat.perform(.send(id: UUID().uuidString, text: chat.draft, attachments: chat.attachments))
     }
@@ -95,11 +125,14 @@ struct ChatPane: View {
         let turn = state.turn_id
         let interrupt: (() -> Void)? = state.busy ? { chat.perform(.stop(turn: turn)) } : nil
         let reclaim: (() -> Void)? = chat.lease.hasRemoteControl ? { chat.reclaim() } : nil
+        let canSubmit = chat.canSendDraft || chat.canQueueDraft
         return ChatComposer(draft: $chat.draft, attachments: $chat.attachments, client: client, model: state.model.isEmpty ? model : state.model,
                             status: status, placeholder: state.messages.isEmpty ? "想完成什么？" : "继续对话…",
-                            closed: state.closed, canSend: chat.canSendDraft, send: send,
+                            closed: state.closed, canSend: canSubmit, send: send,
                             reclaim: reclaim, stop: interrupt,
-                            canStop: state.canStop && chat.pending == nil)
+                            interruptAndSend: state.canStop ? { chat.enqueueDraft(interrupt: true) } : nil,
+                            canStop: state.canStop && chat.pending == nil,
+                            canQueue: chat.canQueueDraft)
     }
 }
 
@@ -275,7 +308,11 @@ struct ChatComposer: View {
     let send: () -> Void
     var reclaim: (() -> Void)?
     var stop: (() -> Void)?
+    var interruptAndSend: (() -> Void)?
     var canStop = false
+    var canQueue = false
+    var steer: (() -> Void)?
+    var queueLabel = false
     @Environment(\.workbenchPalette) private var palette
     @State private var focused = false
     @State private var dragging = false
@@ -335,7 +372,19 @@ struct ChatComposer: View {
                         .help("移动端正在控制此会话。在电脑操作也会收回控制。")
                 }
                 Text(status).lineLimit(1)
+                if let steer {
+                    Button("本轮补充", action: steer).disabled(!canSend)
+                        .help("立即补充当前任务，不停止本轮")
+                }
                 if let stop {
+                    if canQueue {
+                        Button("排队发送") { send() }
+                            .disabled(!canQueue)
+                    }
+                    if let interruptAndSend {
+                        Button("停止并发送") { interruptAndSend() }
+                            .disabled(!canQueue)
+                    }
                     Button { stop() } label: {
                         Image(systemName: "stop.fill").frame(width: 34, height: 34)
                             .background(palette.color("surface0"), in: Circle())
@@ -353,7 +402,7 @@ struct ChatComposer: View {
                     .buttonStyle(.plain)
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!canSend)
-                    .help("发送消息").accessibilityLabel("发送消息")
+                    .help(queueLabel ? "排队发送" : "发送消息").accessibilityLabel(queueLabel ? "排队发送" : "发送消息")
                 }
             }
             .font(.system(size: 12)).foregroundStyle(palette.color("muted"))

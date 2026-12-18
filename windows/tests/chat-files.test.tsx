@@ -106,3 +106,28 @@ it("粘贴截图显示图片预览，按原线程入队，原文粘贴不拦截"
   expect(invoke).toHaveBeenCalledWith("codex_queue_message", { sessionId:"tab", threadId:"thread",
     inputId:expect.any(String), text:"", attachments:[path] });
 });
+
+it("图形对话处理中可排队，或停止当前轮后发送", async () => {
+  const busy = { ...snapshot, phase: "working", turn_id: "turn-one", messages: [{ role: "assistant", text: "处理中" }] };
+  let current = busy;
+  invoke.mockImplementation(async (_command, args) => {
+    const request = args.request;
+    if (request.action === "state") return current;
+    if (request.action === "stop") return current = { ...busy, phase: "interrupted", revision: "2", turn_id: "" };
+    if (request.action === "send") return current = { ...busy, turn_id: "turn-two", revision: "3", ...{ last_input_id: request.input_id } };
+    throw new Error("不支持的操作");
+  });
+  render(<ChatPane {...props} />);
+  await screen.findByText("处理中");
+  fireEvent.change(screen.getByLabelText("对话输入框"), { target: { value: "补充要求" } });
+  fireEvent.click(screen.getByLabelText("排队发送"));
+  expect(screen.getByText("排队中 · 1/10")).toBeTruthy();
+  expect(invoke.mock.calls.some(([, args]) => args?.request?.action === "send")).toBe(false);
+  fireEvent.change(screen.getByLabelText("对话输入框"), { target: { value: "立即改方向" } });
+  fireEvent.click(screen.getByText("停止并发送"));
+  await screen.findByText("排队中 · 1/10");
+  expect(invoke.mock.calls.filter(([,args]) => args.request.action === "send").map(([,args]) => args.request.text)).toEqual(["立即改方向"]);
+  expect(screen.getByText("补充要求")).toBeTruthy();
+  expect(screen.queryByText("停止并发送")).toBeNull();
+  expect(invoke).toHaveBeenCalledWith("chat_action", { sessionId: "tab", request: { action: "stop", turn_id: "turn-one" } });
+});

@@ -112,6 +112,12 @@ enum ChatAction: Equatable, Sendable {
     }
 }
 
+struct QueuedChatMessage: Identifiable, Equatable {
+    let id: String
+    let text: String
+    let attachments: [ChatAttachment]
+}
+
 extension TerminalLaunchSpec {
     /// Run the same profile launcher directly. A login shell or a PTY could corrupt the JSON stream.
     func chatProcess() -> Process {
@@ -135,6 +141,7 @@ extension TerminalLaunchSpec {
 @MainActor final class ChatSession: ObservableObject {
     @Published private(set) var snapshot = ChatSnapshot()
     @Published private(set) var pending: ChatAction?
+    @Published private(set) var queued: [QueuedChatMessage] = []
     @Published private(set) var localError = ""
     @Published var draft = ""
     @Published var attachments: [ChatAttachment] = []
@@ -143,6 +150,8 @@ extension TerminalLaunchSpec {
     private var writer: FileHandle?
     private let writes = DispatchQueue(label: "workbench.chat.input")
     private var pendingLocal = false
+    private var queuedInputID: String?
+    @Published private(set) var queuePaused = false
     let lease: RemoteTerminalBuffer
 
     init(lease: RemoteTerminalBuffer) { self.lease = lease }
@@ -215,32 +224,92 @@ extension TerminalLaunchSpec {
 
     private func receive(_ next: ChatSnapshot) {
         guard !snapshot.closed else { return }
-        if let pending, pending.acknowledged(by: next) || (!next.error.isEmpty && next.error != snapshot.error) {
-            if pendingLocal, case let .send(id, text, files) = pending, next.last_input_id == id {
-                if draft == text { draft = "" }
-                attachments.removeAll { files.contains($0) }
+        let newError = !next.error.isEmpty && next.error != snapshot.error
+        if let pending, pending.acknowledged(by: next) || newError {
+            if case let .send(id, text, files) = pending {
+                if queuedInputID == id {
+                    queuedInputID = nil
+                    if next.last_input_id == id { queued.removeAll { $0.id == id } }
+                    else { queuePaused = true }
+                } else if pendingLocal && next.last_input_id == id {
+                    if draft == text { draft = "" }
+                    attachments.removeAll { files.contains($0) }
+                }
             }
             self.pending = nil
         }
+        if !queued.isEmpty && (next.phase == .failed || newError || lease.hasRemoteControl) { queuePaused = true }
         lastUpdate = Date()
         snapshot = next
+        drainQueue()
     }
 
     var canSendDraft: Bool {
-        snapshot.canSend && pending == nil && draft.utf8.count <= ChatAction.textLimit && !draft.contains("\0") &&
+        snapshot.canSend && pending == nil && queued.isEmpty && !queuePaused &&
+            draft.utf8.count <= ChatAction.textLimit && !draft.contains("\0") &&
             (!attachments.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    var canQueueDraft: Bool {
+        !snapshot.closed && !queuePaused && !lease.hasRemoteControl && pending == nil && queued.count < 10 &&
+            draft.utf8.count <= ChatAction.textLimit && !draft.contains("\0") &&
+            (!attachments.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) &&
+            snapshot.phase == .working && snapshot.approval == nil
+    }
+
+    func enqueueDraft(interrupt: Bool = false) {
+        guard canQueueDraft, !interrupt || snapshot.canStop else { return }
+        let item = QueuedChatMessage(id: UUID().uuidString, text: draft, attachments: attachments)
+        do { try ChatAttachment.validate(item.attachments) }
+        catch { localError = error.localizedDescription; return }
+        if interrupt {
+            do { try submit(.stop(turn: snapshot.turn_id), client: nil) }
+            catch { localError = error.localizedDescription; return }
+            queued.insert(item, at: 0)
+        } else { queued.append(item) }
+        draft = ""
+        attachments = []
+        localError = ""
+    }
+
+    func removeQueued(_ id: String) {
+        guard queuedInputID != id else { return }
+        queued.removeAll { $0.id == id }
+        if queued.isEmpty { queuePaused = false }
+        drainQueue()
+    }
+
+    func retryQueue() {
+        guard pending == nil, !lease.hasRemoteControl else { return }
+        queuePaused = false
+        drainQueue()
+    }
+
+    private func drainQueue() {
+        guard !queuePaused, !lease.hasRemoteControl, queuedInputID == nil, pending == nil, snapshot.canSend,
+              let item = queued.first else { return }
+        let action = ChatAction.send(id: item.id, text: item.text, attachments: item.attachments)
+        queuedInputID = item.id
+        do { try submit(action, client: nil) }
+        catch {
+            queuedInputID = nil
+            queuePaused = true
+            localError = error.localizedDescription
+        }
     }
 
     var terminalBlocker: String? {
         if snapshot.closed { return "图形对话已结束，可从历史记录恢复。" }
         if lease.hasRemoteControl { return "请先收回移动端的输入控制。" }
         if pending != nil || !snapshot.canSend { return "请先完成当前操作或停止本轮。" }
+        if !queued.isEmpty { return "请先处理排队消息。" }
         if !draft.isEmpty || !attachments.isEmpty { return "请先发送或清空草稿和附件。" }
         if snapshot.finished_turn_id?.isEmpty != false { return "请先完成一轮对话，保存会话记录。" }
         return nil
     }
 
     func perform(_ action: ChatAction) {
+        if case .stop = action, !queued.isEmpty { queuePaused = true }
         do { try submit(action, client: nil) }
         catch { localError = error.localizedDescription }
     }
@@ -264,7 +333,8 @@ extension TerminalLaunchSpec {
         } else {
             lease.release()
         }
-        pendingLocal = client == nil
+        pendingLocal = client == nil && queuedInputID == nil
+        if case .stop = action, !queued.isEmpty, client != nil { queuePaused = true }
         pending = action
         localError = ""
         writes.async { [weak self] in
@@ -288,6 +358,7 @@ extension TerminalLaunchSpec {
         case "claim":
             guard !snapshot.closed else { throw RemoteWorkbenchError.invalid("对话已结束。") }
             objectWillChange.send()
+            if !queued.isEmpty { queuePaused = true }
             lease.claim(client)
         default:
             guard lease.controlsInput(client) else {

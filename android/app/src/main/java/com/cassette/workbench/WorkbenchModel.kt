@@ -126,6 +126,46 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         attachments.remove(tab.draftOwner)?.clear()
     }
 
+    internal fun enqueueChatDraft(id: String, interrupt: Boolean = false) {
+        val tab = sessions.firstOrNull { it.id == id && it.isChat } ?: return
+        val current = chat(id)
+        val state = current.snapshot ?: return
+        val draftFiles = files(tab)
+        if (!foreground || selectedSession != id || !chatOnline(tab) || !draftFiles.available ||
+            !current.canQueue(draftFiles.items) || draftFiles.items.isNotEmpty() && !supportsFiles(tab)) return
+        chats[id] = current.enqueue(draftFiles.items, interrupt)
+        attachments.remove(tab.draftOwner) // The queue now owns these temporary files.
+        if (interrupt) actOnChat(id, ChatAction.Stop(state.turnId), queued = true)
+    }
+
+    internal fun removeQueuedChat(id: String, inputId: String) {
+        val current = chat(id)
+        if (current.pending?.id == inputId || current.busy) return
+        val removed = current.queued.filter { it.id == inputId }
+        removed.flatMap { it.files }.forEach { it.source.delete() }
+        val queued = current.queued.filterNot { it.id == inputId }
+        chats[id] = current.copy(queued = queued,
+            queuePaused = queued.isNotEmpty() && current.queuePaused)
+        drainQueuedChat(id)
+    }
+
+    internal fun retryQueuedChat(id: String) {
+        val current = chat(id)
+        if (!current.writable || current.queued.isEmpty() ||
+            current.pending != null && current.pending.id != current.queued.first().id) return
+        chats[id] = current.copy(queuePaused = false,
+            pending = current.pending?.takeUnless { it.id == current.queued.first().id })
+        drainQueuedChat(id)
+    }
+
+    private fun drainQueuedChat(id: String) {
+        val current = chat(id)
+        val first = current.queued.firstOrNull() ?: return
+        if (current.queuePaused || current.running != null || current.pending != null ||
+            !current.synced || current.snapshot?.ready != true) return
+        actOnChat(id, first, queued = true)
+    }
+
     private fun editableFiles(tab: TerminalSession): Boolean {
         val current = sessions.firstOrNull { it.id == tab.id && it.draftOwner == tab.draftOwner } ?: return false
         return selectedSession == tab.id && if (current.isChat) chat(tab.id).pending == null && !chat(tab.id).switching
@@ -414,16 +454,21 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
             else termux.request("/sessions/${tab.id}/chat", "POST", body, 8000, tab.bridgePort)
     }
 
-    internal fun actOnChat(id: String, action: ChatAction) {
+    internal fun actOnChat(id: String, action: ChatAction, queued: Boolean = false) {
         val tab = sessions.firstOrNull { it.id == id && it.isChat } ?: return
         val remote = tab.remoteTarget.isNotEmpty()
         val previous = chat(id)
-        if (selectedSession != id || !foreground || !chatOnline(tab) || !previous.accepts(action, remote)) return
+        val acceptedQueued = queued && action is ChatAction.Send && !previous.queuePaused && previous.queued.firstOrNull() == action &&
+            previous.synced && !previous.busy && previous.pending == null && previous.snapshot?.ready == true
+        if (selectedSession != id || !foreground || !chatOnline(tab) ||
+            !(acceptedQueued || previous.accepts(action, remote))) return
         if (action is ChatAction.Terminal && (!files(tab).available || files(tab).items.isNotEmpty())) return
         val epoch = remoteConnectionEpoch
-        if (action is ChatAction.Send && (!files(tab).available || action.files != files(tab).items ||
+        if (action is ChatAction.Send && (!files(tab).available ||
+            (!acceptedQueued && action.files != files(tab).items) ||
             action.files.isNotEmpty() && !supportsFiles(tab))) return
-        val next = previous.begin(action)
+        val pause = previous.queued.isNotEmpty() && (action == ChatAction.Release || action is ChatAction.Stop && !queued)
+        val next = previous.begin(action).copy(queuePaused = previous.queuePaused || pause)
         chats[id] = next
         // A user action may supersede a poll. Neither an earlier poll nor a
         // reply from an earlier connection can overwrite the newer state.
@@ -454,13 +499,17 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                         return@post
                     }
                     received.also {
-                        if (current.pending != null && received.snapshot?.lastInputId == current.pending.id &&
-                            current.pending.files == files(tab).items) clearFiles(tab)
+                        val sent = current.pending
+                        if (sent != null && received.snapshot?.lastInputId == sent.id) {
+                            if (current.queued.firstOrNull()?.id == sent.id) sent.files.forEach { it.source.delete() }
+                            else if (sent.files == files(tab).items) clearFiles(tab)
+                        }
                     }
                 } catch (e: Exception) {
                     if (e is java.net.ConnectException && tab.bridgePort == termux.currentPort) needsProbe = true
                     current.disconnected(safeError(e))
                 }
+                if (chats[id]?.queued?.isNotEmpty() == true) drainQueuedChat(id)
             }
         }
     }
@@ -1773,7 +1822,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
             }.exceptionOrNull()
             main.post {
                 clearFiles(closingSession)
-                chats.remove(id)
+                chats.remove(id)?.queued?.forEach { item -> item.files.forEach { it.source.delete() } }
                 sessions = sessions.filterNot { it.id == id }
                 if (selectedSession == id) selectedSession = sessions.lastOrNull()?.id.orEmpty()
                 if (closingSession.client == "ssh-login" && remoteLoginId == id) {

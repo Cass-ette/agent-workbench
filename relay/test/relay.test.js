@@ -12,6 +12,7 @@ test('origin must be HTTPS or loopback development', () => {
     assert.throws(() => origin(invalid))
   }
   assert.equal(origin(site).origin, site)
+  assert.equal(origin('https://203.0.113.10:9443').origin, 'https://203.0.113.10:9443')
   assert.equal(origin('http://localhost:8787').hostname, 'localhost')
 })
 test('registration requires a valid, unexpired single owner code and user verification', async () => {
@@ -125,4 +126,28 @@ test('terminal input is explicit, scoped and never retried after loss of confirm
   assert.equal(calls.filter(c => c.op === 'input').length, 1)
   assert.equal(calls.at(-1).op, 'detach')
   assert.ok(calls.every(c => c.client_id === calls[0].client_id && c.client_id !== 'foreign'))
+})
+
+test('active graphical conversations can queue follow-ups or stop the current turn', async () => {
+  const calls = []
+  const client = desktop(async body => {
+    calls.push(body)
+    if (body.op === 'state') return { ok: true, value: { sessions: [
+      { id: 'chat', running: true, chat: true, title: 'Codex' },
+    ] } }
+    if (body.action === 'state') return { ok: true, value: {
+      can_write: true, phase: 'working', turn_id: 'turn-one', messages: [],
+    } }
+    return { ok: true, value: { can_write: true, phase: 'interrupted', turn_id: '' } }
+  }, 'control')
+  await client.handle({ op: 'open', id: 'chat' })
+  await client.handle({ op: 'claim', id: 'chat' })
+  await client.handle({ op: 'stop', id: 'chat', turn_id: 'turn-one' })
+  assert.deepEqual(calls.filter(call => call.op === 'chat').map(({ action, turn_id }) => ({ action, turn_id })), [
+    { action: 'state', turn_id: undefined },
+    { action: 'claim', turn_id: undefined },
+    { action: 'stop', turn_id: 'turn-one' },
+  ])
+  assert.ok(calls.every(call => call.client_id === calls[0].client_id))
+  await client.close()
 })

@@ -17,6 +17,9 @@ const children = []
 const key = randomUUID() + randomUUID()
 const calls = []
 let owner = ''
+let last_input_id = ''
+let turn_id = ''
+let phase = 'idle'
 let approval = { id: 'request-one', command: '示例操作', reason: '需要确认' }
 let messages = [{ role: 'assistant', text: '已完成第一步，请核对结果。' }]
 const desktop = createServer(async (req, res) => {
@@ -42,9 +45,18 @@ const desktop = createServer(async (req, res) => {
     }
     if (action === 'send') {
       assert.equal(client_id, owner)
+      assert.equal(turn_id, '')
+      last_input_id = body.input_id
       messages.push({ role: 'user', text: body.text })
+      turn_id = randomUUID()
+      phase = 'working'
     }
-    value = { messages, approval, phase: approval ? 'approval' : 'idle', can_write: owner === client_id }
+    if (action === 'stop') {
+      assert.equal(body.turn_id, turn_id)
+      turn_id = ''
+      phase = 'interrupted'
+    }
+    value = { messages, approval, last_input_id, turn_id, phase: approval ? 'approval' : phase, can_write: owner === client_id }
   }
   if (op === 'output') value = { after: 4, data: body.after ? '' : Buffer.from('test').toString('base64'), can_write: false }
   res.end(JSON.stringify({ ok: true, value }))
@@ -122,6 +134,18 @@ try {
   await page.fill('#text', '接着处理')
   await click('#send')
   await visible('article.mine')
+  await page.fill('#text', '留在队列')
+  await click('#send')
+  await visible('#queueStatus span')
+  await page.fill('#text', '优先执行')
+  await click('#interruptSend')
+  await visible('article.mine:last-child:nth-of-type(3)')
+  assert.deepEqual(calls.filter(body => body.action === 'send').map(body => body.text), ['接着处理', '优先执行'])
+  await click('#stop')
+  await visible('#queueStatus > button')
+  await click('#queueStatus > button')
+  await visible('article.mine:nth-of-type(4)')
+  assert.equal(messages.at(-1).text, '留在队列')
   await click('#back')
   await click('#sessions button:last-child')
   await visible('#terminal .xterm')
@@ -138,9 +162,9 @@ try {
   await visible('#pair')
   host.stdin.write('view ' + id + '\n')
   await click('#sessions button:first-child')
-  await visible('article.mine')
+  await visible('article.mine:last-child')
   assert.equal(await page.locator('#lease').isVisible(), false)
-  assert.equal(calls.filter(body => body.action === 'send').length, 1)
+  assert.equal(calls.filter(body => body.action === 'send').length, 3)
   assert.equal(calls.filter(body => body.action === 'decision').length, 1)
   assert.equal(new Set(calls.filter(body => body.op === 'state').map(body => body.client_id)).size, 3)
   assert.ok(frames.length > 12)

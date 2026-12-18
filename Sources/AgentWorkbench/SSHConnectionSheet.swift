@@ -18,11 +18,33 @@ struct SSHConnectionSheet: View {
     @State private var host = ""
     @State private var port = "22"
     @State private var status = ""
+    @State private var relay = true
     private let user = NSUserName()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("手机连接这台电脑").font(.headline)
+            Picker("连接方式", selection: $relay) {
+                Text("Remote Control").tag(true)
+                Text("局域网 SSH").tag(false)
+            }.pickerStyle(.segmented).labelsHidden()
+            if relay {
+                RemoteControlPanel(model: model, control: model.remoteControl)
+            } else {
+                sshFields
+            }
+            HStack {
+                Spacer()
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+                if !relay { Button("复制连接码", action: copyCode).buttonStyle(.borderedProminent) }
+            }
+        }
+        .padding(20)
+        .frame(width: 500)
+    }
+
+    private var sshFields: some View {
+        VStack(alignment: .leading, spacing: 12) {
             Text("先在系统设置的「通用 → 共享」开启远程登录，并允许此账号连接。")
                 .foregroundStyle(.secondary)
             if !addresses.isEmpty {
@@ -41,19 +63,10 @@ struct SSHConnectionSheet: View {
             }
             Text("Android 原生连接限同一局域网，换网后会自动寻找已配对电脑。")
                 .font(.caption).foregroundStyle(.secondary)
-            Link("跨网接续实验版 · 浏览器与自建中继设置", destination: URL(string: "https://github.com/Cass-ette/agent-workbench/tree/main/relay")!)
-                .font(.caption)
             Text("保持电脑和工作台运行。手机可查看项目和会话、输入并处理终端审批；断开手机连接不结束任务。复制内容可能被跨设备剪贴板同步。")
                 .font(.caption).foregroundStyle(.secondary)
             if !status.isEmpty { Text(status).font(.caption) }
-            HStack {
-                Spacer()
-                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("复制连接码", action: copyCode).buttonStyle(.borderedProminent)
-            }
         }
-        .padding(20)
-        .frame(width: 470)
         .task {
             addresses = await Task.detached {
                 let task = Process()

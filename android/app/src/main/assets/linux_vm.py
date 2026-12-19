@@ -563,9 +563,11 @@ class LinuxVM:
                 "wb_npm_root=$(npm root -g)",
             ])
         for client in requested:
+            package_script.append("echo WB_CLIENT:" + shlex.quote(client) + ":checking")
             if client == "agy":
                 installer = Path(__file__).with_name("install_agy.py").read_text()
                 package_script.append("python3 - musl <<'__WB_AGY__'\n" + installer + "\n__WB_AGY__")
+                package_script.extend(["echo WB_CLIENT:agy:validating", "agy --version", "echo WB_CLIENT:agy:ready"])
                 continue
             package_name, package_version = AGENT_PACKAGES[client].rsplit("@", 1)
             package_json = "$wb_npm_root/" + package_name + "/package.json"
@@ -576,9 +578,12 @@ class LinuxVM:
             )
             package_script.append(
                 "if ! command -v " + shlex.quote(client) + " >/dev/null 2>&1 || ! " + version_check + "; then "
+                "echo WB_CLIENT:" + shlex.quote(client) + ":installing; "
                 "npm install -g --no-audit --no-fund " + shlex.quote(AGENT_PACKAGES[client]) + "; fi"
             )
+            package_script.append("echo WB_CLIENT:" + shlex.quote(client) + ":validating")
             package_script.append(shlex.quote(client) + " --version")
+            package_script.append("echo WB_CLIENT:" + shlex.quote(client) + ":ready")
         package_script.append("mkdir -p /usr/local/bin")
         package_script.append("base64 -d > /usr/local/bin/wb-agent-runner.py <<'__WB_RUNNER__'\n" +
                               base64.b64encode(AGENT_RUNNER.encode()).decode() + "\n__WB_RUNNER__")

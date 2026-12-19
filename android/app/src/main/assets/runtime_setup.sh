@@ -64,16 +64,18 @@ if ! id workbench >/dev/null 2>&1; then
   useradd --create-home --shell /bin/bash workbench
 fi
 for cli in "$@"; do
+  printf '\nWB_CLIENT:%s:checking\n' "$cli"
   case "$cli" in
-    agy) stage "检查并安装 Antigravity"; python3 /tmp/workbench-install-agy.py glibc; continue ;;
+    agy) python3 /tmp/workbench-install-agy.py glibc ;;
     codex) wb_package='@openai/codex@0.169.0' ;;
     claude) wb_package='@anthropic-ai/claude-code@2.1.326' ;;
     *) echo '安装选项无效' >&2; exit 1 ;;
   esac
-  stage "检查并安装 $cli"
-  if ! "$cli" --version; then
-    npm install -g "$wb_package"
+  if [[ "$cli" != agy ]] && ! "$cli" --version; then
+    printf '\nWB_CLIENT:%s:installing\n' "$cli"
+    npm install -g --no-audit --no-fund "$wb_package"
   fi
+  printf '\nWB_CLIENT:%s:installed\n' "$cli"
 done
 DEBIAN_SETUP
 stage '以普通用户验证客户端版本'
@@ -83,7 +85,9 @@ export PATH=/usr/local/bin:/usr/bin:/bin
 [[ "$(id -u)" != 0 ]]
 if [[ " $* " == *" codex "* || " $* " == *" claude "* ]]; then node --version; fi
 for cli in "$@"; do
+  printf '\nWB_CLIENT:%s:validating\n' "$cli"
   "$cli" --version
+  printf '\nWB_CLIENT:%s:ready\n' "$cli"
 done
 VERIFY
 stage '安装检查完成，可以在工作区启动 Agent'

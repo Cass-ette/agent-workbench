@@ -998,6 +998,8 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     var environmentRevision by mutableStateOf(0); private set
     var runtimeStage by mutableStateOf("尚未检查本地 Agent 环境"); private set
     var runtimeLog by mutableStateOf(""); private set
+    var runtimeClientSteps by mutableStateOf<Map<String, String>>(emptyMap()); private set
+    var runtimeInstallEnvironment by mutableStateOf(""); private set
     var runtimeState by mutableStateOf("idle"); private set
     var runtimeEnvironment by mutableStateOf(store.runtimeEnvironment()); private set
     var runtimeEnvironmentsKnown by mutableStateOf(false); private set
@@ -1587,6 +1589,21 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         runtimeState = data.optString("state", "idle")
         runtimeStage = data.optString("stage")
         runtimeLog = data.optString("log")
+        runtimeInstallEnvironment = data.optString("environment")
+        val steps = data.optJSONObject("client_steps")
+        runtimeClientSteps = agentClients.keys.mapNotNull { id ->
+            val step = steps?.optString(id)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val label = when (step) {
+                "waiting" -> if (runtimeInstalling) "等待安装" else "未开始"
+                "checking" -> if (runtimeInstalling) "检查已有版本" else "检查未完成"
+                "installing" -> if (runtimeInstalling) "下载并安装" else "下载或安装未完成"
+                "installed" -> if (runtimeInstalling) "等待验证" else "尚未验证"
+                "validating" -> if (runtimeInstalling) "验证版本" else "版本验证未完成"
+                "ready" -> "已就绪"
+                else -> return@mapNotNull null
+            }
+            id to label
+        }.toMap()
         debianInstalled = data.optBoolean("debian_installed")
         deviceArchitecture = data.optString("architecture")
         localAgentSupported = data.optBoolean("local_agent_supported")
@@ -1609,6 +1626,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         if (busy) { onFailed?.invoke("正在执行其他连接操作，请完成后重试工具设置"); return }
         val selectedEnvironment = runtimeEnvironment
         val clients = installClients.toList()
+        if (install) runtimeClientSteps = emptyMap()
         connectionGeneration++
         busy = true; error = ""; notice = "正在连接 Termux 本地桥接…"
         worker.execute {

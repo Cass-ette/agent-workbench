@@ -71,6 +71,21 @@ class RuntimeTests(unittest.TestCase):
             installer.start(["codex"])
             self.assertEqual(self.wait_done(installer)["state"], "ready")
 
+    def test_failed_client_keeps_its_stage_and_other_clients_separate(self):
+        with tempfile.TemporaryDirectory() as root:
+            script = Path(root) / "runtime_setup.sh"
+            script.write_text("echo WB_CLIENT:claude:ready\necho WB_CLIENT:codex:installing\n"
+                              "echo WB_CLIENT:other:ready\necho WB_CLIENT:codex:invalid\nexit 7\n")
+            installer = R.RuntimeInstaller(root)
+            installer.start(["codex", "claude", "agy"])
+            result = self.wait_done(installer)
+            self.assertEqual(result["state"], "failed")
+            self.assertIn("Codex · 下载并安装", result["stage"])
+            self.assertEqual(result["client_steps"], {"claude": "ready", "codex": "installing", "agy": "waiting"})
+            script.write_text("echo WB_CLIENT:codex:ready\n")
+            installer.start(["codex"])
+            self.assertEqual(self.wait_done(installer)["client_steps"], {"codex": "ready"})
+
     def test_no_arbitrary_install_command(self):
         with tempfile.TemporaryDirectory() as root:
             installer = R.RuntimeInstaller(root)

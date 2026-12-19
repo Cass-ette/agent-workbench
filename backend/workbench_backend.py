@@ -1952,6 +1952,7 @@ def main():
     parser.add_argument("--include-archived", action="store_true")
     parser.add_argument("--session-id")
     parser.add_argument("--client", choices=["codex", "claude", "agy"])
+    parser.add_argument("--client-progress", action="store_true")
     parser.add_argument("--include-agy", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--fork-history", action="store_true")
@@ -1970,7 +1971,10 @@ def main():
         parser.error("请指定原会话以检查接续条件。")
     if arguments.action in ("clients-list", "clients-install"):
         if arguments.action == "clients-install":
-            desktop_clients.install(arguments.client)
+            def report(stage, received=0, attempt=1):
+                if arguments.client_progress:
+                    print(json.dumps(dict(stage=stage, received=received, attempt=attempt)), flush=True)
+            desktop_clients.install(arguments.client, report)
         print(json.dumps(desktop_clients.inventory()))
         return 0
     if arguments.action == "codex-open":

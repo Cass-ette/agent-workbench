@@ -480,12 +480,13 @@ struct BackendClient: Sendable {
         pythonPath = python
     }
 
-    func desktopClients(install: String? = nil) async throws -> [DesktopClient] {
-        let args = install.map { ["clients-install", "--client", $0] } ?? ["clients-list"]
-        return try JSONDecoder().decode([DesktopClient].self, from: await run(args))
+    func desktopClients(install: String? = nil, progress: ClientProgressHandler? = nil) async throws -> [DesktopClient] {
+        var args = install.map { ["clients-install", "--client", $0] } ?? ["clients-list"]
+        if progress != nil { args.append("--client-progress") }
+        return try JSONDecoder().decode([DesktopClient].self, from: await run(args, clientProgress: progress))
     }
 
-    func run(_ arguments: [String], stdin: Data? = nil) async throws -> Data {
+    func run(_ arguments: [String], stdin: Data? = nil, clientProgress: ClientProgressHandler? = nil) async throws -> Data {
         let script = scriptURL.path
         let python = pythonPath
         return try await Task.detached(priority: .userInitiated) {
@@ -505,7 +506,12 @@ struct BackendClient: Sendable {
                     input.fileHandleForWriting.write(stdin)
                     try input.fileHandleForWriting.close()
                 }
-                let data = output.fileHandleForReading.readDataToEndOfFile()
+                let data: Data
+                if let clientProgress {
+                    data = await ClientInstallProgress.read(output.fileHandleForReading, report: clientProgress)
+                } else {
+                    data = output.fileHandleForReading.readDataToEndOfFile()
+                }
                 let errorData = errors.fileHandleForReading.readDataToEndOfFile()
                 process.waitUntilExit()
                 guard process.terminationStatus == 0 else {

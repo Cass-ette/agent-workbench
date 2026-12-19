@@ -45,7 +45,7 @@ class DesktopClientTests(unittest.TestCase):
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
         row["sha512"] = hashlib.sha512(archive.read_bytes()).hexdigest()
-        return mock.patch.object(clients, "download", side_effect=lambda _, file: shutil.copyfile(archive, file))
+        return mock.patch.object(clients, "download", side_effect=lambda _, file, progress: shutil.copyfile(archive, file))
 
     def test_all_platforms_have_pins(self):
         data = json.loads((ROOT / "shared/desktop-clients.json").read_text())
@@ -53,15 +53,56 @@ class DesktopClientTests(unittest.TestCase):
         for rows in data.values():
             self.assertEqual(set(rows), set(clients.CLIENTS))
             for item in rows.values():
+                self.assertTrue(0 < item["size"] <= clients.MAX_BYTES)
                 self.assertRegex(item["sha512"], r"^[0-9a-f]{128}$")
                 self.assertRegex(item["version"], r"^\d+\.\d+\.\d+$")
                 self.assertTrue(item["url"].startswith(("https://registry.npmjs.org/", "https://storage.googleapis.com/antigravity-public/")))
 
+    def test_partial_transfer_resumes_and_reports_real_bytes(self):
+        package = dict(self.pinned["codex"], size=6, sha512=hashlib.sha512(b"abcdef").hexdigest())
+        archive = self.home / "download"
+        events = []
+        def attempt(command, **kwargs):
+            resumed = "--continue-at" in command
+            child = mock.MagicMock()
+            child.__enter__.return_value = child
+            child.returncode = 0 if resumed else 18
+            def communicate(timeout):
+                if resumed:
+                    self.assertEqual(archive.read_bytes(), b"abc")
+                    with archive.open("ab") as output:
+                        output.write(b"def")
+                    return b"206", None
+                archive.write_bytes(b"abc")
+                return b"200", None
+            child.communicate.side_effect = communicate
+            return child
+        with mock.patch.object(clients.subprocess, "Popen", side_effect=attempt), mock.patch.object(clients.time, "sleep"):
+            clients.download(package, archive, lambda *event: events.append(event))
+        clients.verify(archive, package)
+        self.assertEqual(events, [("connecting", 0, 1), ("downloading", 3, 1),
+                                  ("connecting", 3, 2), ("downloading", 6, 2)])
+
+    def test_download_retry_is_bounded_and_does_not_retry_permanent_failures(self):
+        for code, http, count, message in [(28, b"000", 3, "超时"), (22, b"503", 3, "503"),
+                                          (22, b"404", 1, "404"), (60, b"000", 1, "证书"),
+                                          (23, b"200", 1, "磁盘")]:
+            with self.subTest(code=code, http=http), mock.patch.object(clients.subprocess, "Popen") as run, \
+                    mock.patch.object(clients.time, "sleep"):
+                child = run.return_value.__enter__.return_value
+                child.returncode = code
+                child.communicate.return_value = (http, None)
+                with self.assertRaisesRegex(RuntimeError, message):
+                    clients.download(self.pinned["codex"], self.home / "download")
+                self.assertEqual(run.call_count, count)
+
     def test_clean_install_and_managed_upgrade(self):
         self.assertTrue(all(item["source"] == "missing" for item in clients.inventory()))
         for client in clients.CLIENTS:
+            stages = []
             with self.package(client, self.pinned[client]["version"]):
-                clients.install(client)
+                clients.install(client, stages.append)
+            self.assertEqual(stages, ["checking", "verifying", "unpacking", "validating", "activating"])
             self.assertEqual(clients.executable(client), clients.managed(client))
             self.assertEqual(clients.version(clients.executable(client)), self.pinned[client]["version"])
             with self.assertRaises(RuntimeError):

@@ -27,6 +27,7 @@ def main(libc):
     if not package:
         raise SystemExit("此架构没有匹配的 Antigravity Linux 安装包")
     filename, checksum = package
+    print("WB_CLIENT:agy:installing", flush=True)
     dest = Path("/usr/local/bin")
     dest.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest) as temporary:

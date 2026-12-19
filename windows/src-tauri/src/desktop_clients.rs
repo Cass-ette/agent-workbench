@@ -10,6 +10,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+use tauri::ipc::Channel;
 use uuid::Uuid;
 
 const CLIENTS: [&str; 3] = ["codex", "claude", "agy"];
@@ -21,6 +22,7 @@ struct Package {
     url: String,
     version: String,
     sha512: String,
+    size: usize,
 }
 
 fn catalog() -> Result<HashMap<String, Package>> {
@@ -174,6 +176,7 @@ pub(super) struct Row {
     source: &'static str,
     version: Option<String>,
     target: String,
+    size: usize,
     newer: bool,
     installable: bool,
 }
@@ -199,6 +202,7 @@ fn inspect(id: &str, package: &Package) -> Row {
         source,
         version,
         target: package.version.clone(),
+        size: package.size,
         newer,
         installable: source == "missing" || (source == "managed" && newer),
     }
@@ -224,38 +228,145 @@ impl Drop for Staging {
     }
 }
 
-async fn download(package: &Package, archive: &Path) -> Result<()> {
-    let mut out = fs::File::create_new(archive).map_err(|_| "无法创建临时包")?;
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(900))
-        .build()
-        .map_err(|_| "无法创建下载连接")?;
-    let mut response = client
-        .get(&package.url)
-        .send()
-        .await
-        .map_err(|_| "无法连接官方来源")?;
-    if !response.status().is_success() {
-        return Err(format!("下载失败（{}）", response.status()));
-    }
-    let mut hash = Sha512::new();
-    let mut size = 0;
-    while let Some(chunk) = response.chunk().await.map_err(|_| "下载中断，请重试")? {
-        size += chunk.len();
-        if size > LIMIT {
-            return Err("客户端安装包过大".into());
+#[derive(Serialize)]
+pub(super) struct Progress {
+    stage: &'static str,
+    received: usize,
+    attempt: u64,
+}
+
+impl Progress {
+    fn stage(stage: &'static str) -> Self {
+        Self {
+            stage,
+            received: 0,
+            attempt: 1,
         }
-        hash.update(&chunk);
-        out.write_all(&chunk)
-            .map_err(|_| "保存失败，请检查磁盘空间")?;
     }
-    if format!("{:x}", hash.finalize()) != package.sha512 {
-        return Err("安装包 SHA-512 校验失败，原版本未改动。".into());
+}
+
+async fn download(
+    client: &reqwest::Client,
+    package: &Package,
+    archive: &Path,
+    mut report: impl FnMut(Progress),
+) -> Result<()> {
+    use reqwest::{
+        StatusCode,
+        header::{CONTENT_RANGE, RANGE},
+    };
+    if !(1..=LIMIT).contains(&package.size) {
+        return Err("客户端安装包大小无效".into());
     }
-    Ok(())
+    let host = reqwest::Url::parse(&package.url).map_err(|_| "客户端来源无效")?;
+    let host = host.host_str().ok_or("客户端来源无效")?;
+    let deadline = Instant::now() + Duration::from_secs(900);
+    let mut out = fs::File::create_new(archive).map_err(|_| "无法创建临时包")?;
+    let mut hash = Sha512::new();
+    let mut received = 0;
+    let mut issue = String::new();
+    for attempt in 1..=3 {
+        report(Progress {
+            stage: "connecting",
+            received,
+            attempt,
+        });
+        if attempt > 1 {
+            tauri::async_runtime::spawn_blocking(move || {
+                std::thread::sleep(Duration::from_secs(attempt - 1))
+            })
+            .await
+            .map_err(|_| "无法重试下载")?;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            issue = "下载超时".into();
+            break;
+        };
+        let mut request = client.get(&package.url).timeout(remaining);
+        if received > 0 {
+            request = request.header(RANGE, format!("bytes={received}-"));
+        }
+        let mut response = match request.send().await {
+            Ok(value) => value,
+            Err(error) => {
+                issue = if error.is_timeout() {
+                    "连接超时"
+                } else {
+                    "无法连接官方源"
+                }
+                .into();
+                continue;
+            }
+        };
+        let status = response.status();
+        if status == StatusCode::PARTIAL_CONTENT {
+            let range = format!("bytes {received}-{}/{}", package.size - 1, package.size);
+            if received == 0
+                || response
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    != Some(&range)
+            {
+                return Err("续传范围与安装包不符，请重新下载。".into());
+            }
+        } else if status == StatusCode::OK {
+            if received > 0 {
+                // A server ignoring Range has sent the whole body. Never append it.
+                out = fs::File::create(archive).map_err(|_| "无法重建临时包")?;
+                received = 0;
+                hash = Sha512::new();
+            }
+        } else {
+            issue = format!("HTTP {}", status.as_u16());
+            if matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
+                continue;
+            }
+            break;
+        }
+        let mut last = None;
+        issue = "下载中断".into();
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) if received == package.size => {
+                    report(Progress::stage("verifying"));
+                    if format!("{:x}", hash.finalize()) != package.sha512 {
+                        return Err("安装包 SHA-512 校验失败，原版本未改动。".into());
+                    }
+                    return Ok(());
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    if error.is_timeout() {
+                        issue = "下载超时".into();
+                    }
+                    break;
+                }
+            };
+            if chunk.len() > package.size - received {
+                return Err("安装包超过预期大小，原版本未改动。".into());
+            }
+            out.write_all(&chunk)
+                .map_err(|_| "保存失败，请检查磁盘空间和目录权限。")?;
+            hash.update(&chunk);
+            received += chunk.len();
+            if received == package.size
+                || last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(250))
+            {
+                report(Progress {
+                    stage: "downloading",
+                    received,
+                    attempt,
+                });
+                last = Some(Instant::now());
+            }
+        }
+        if received == package.size {
+            break;
+        }
+    }
+    Err(format!("{host} · {issue}，请检查网络或代理后重试。"))
 }
 
 fn unpack(archive: &Path, dir: &Path, id: &str) -> Result<()> {
@@ -283,7 +394,8 @@ fn unpack(archive: &Path, dir: &Path, id: &str) -> Result<()> {
 }
 
 #[tauri::command]
-pub(super) async fn install_desktop_client(id: String) -> Result<Row> {
+pub(super) async fn install_desktop_client(id: String, progress: Channel<Progress>) -> Result<Row> {
+    let _ = progress.send(Progress::stage("checking"));
     let base = root(&id)?;
     let package = catalog()?.remove(&id).ok_or("没有匹配的安装包")?;
     fs::create_dir_all(&base).map_err(|_| "无法创建客户端目录")?;
@@ -309,17 +421,30 @@ pub(super) async fn install_desktop_client(id: String) -> Result<Row> {
     fs::create_dir(&stage).map_err(|_| "无法创建下载目录")?;
     let stage = Staging(stage);
     let archive = stage.0.join("download");
-    download(&package, &archive).await?;
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(35))
+        .build()
+        .map_err(|_| "无法创建下载连接")?;
+    download(&client, &package, &archive, |event| {
+        let _ = progress.send(event);
+    })
+    .await?;
     tauri::async_runtime::spawn_blocking(move || {
         let _lock = lock;
         let dir = stage.0.join("payload");
+        let _ = progress.send(Progress::stage("unpacking"));
         unpack(&archive, &dir, &id)?;
+        let _ = progress.send(Progress::stage("validating"));
         if version(&binary(&dir, &id)).as_ref() != Some(&package.version) {
             return Err("启动或版本验证失败，原版本未改动。".into());
         }
         if inspect(&id, &package) != before {
             return Err("本机安装已变化，请刷新后重试。".into());
         }
+        let _ = progress.send(Progress::stage("activating"));
         let tag = Uuid::new_v4().to_string();
         let pointer = stage.0.join("next");
         fs::write(&pointer, &tag).map_err(|_| "无法保存版本号")?;
@@ -334,11 +459,75 @@ pub(super) async fn install_desktop_client(id: String) -> Result<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+
+    #[test]
+    fn partial_download_is_resumed_or_restarted_and_checked() {
+        for (status, body, valid) in [
+            (
+                "206 Partial Content\r\nContent-Range: bytes 3-5/6",
+                "def",
+                true,
+            ),
+            ("200 OK", "abcdef", true),
+            (
+                "206 Partial Content\r\nContent-Range: bytes 2-4/6",
+                "def",
+                false,
+            ),
+            ("200 OK", "badexe", false),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let package = Package {
+                url: format!("http://{}/client", listener.local_addr().unwrap()),
+                size: 6,
+                version: "1.0.0".into(),
+                sha512: format!("{:x}", Sha512::digest(b"abcdef")),
+            };
+            let server = std::thread::spawn(move || {
+                for (status, body, len, resume) in [
+                    ("200 OK", "abc", 6, false),
+                    (status, body, body.len(), true),
+                ] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let headers = BufReader::new(&stream)
+                        .lines()
+                        .map_while(std::io::Result::ok)
+                        .take_while(|line| !line.is_empty());
+                    let ranged = headers.fold(false, |found, line| {
+                        found || line.eq_ignore_ascii_case("range: bytes=3-")
+                    });
+                    assert_eq!(ranged, resume);
+                    write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {len}\r\n\r\n{body}").unwrap();
+                }
+            });
+            let tmp = env::temp_dir().join(Uuid::new_v4().to_string());
+            fs::create_dir(&tmp).unwrap();
+            let _cleanup = Staging(tmp.clone());
+            let path = tmp.join("client");
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let mut events = Vec::new();
+            let result =
+                tauri::async_runtime::block_on(download(&client, &package, &path, |step| {
+                    events.push((step.stage, step.received, step.attempt));
+                }));
+            server.join().unwrap();
+            assert!(events.contains(&("connecting", 3, 2)));
+            assert_eq!(result.is_ok(), valid, "{result:?}");
+            if valid {
+                assert_eq!(fs::read(path).unwrap(), b"abcdef");
+                assert!(events.contains(&("downloading", 6, 2)));
+                assert_eq!(events.last().unwrap().0, "verifying");
+            }
+        }
+    }
+
     #[test]
     fn catalog_is_pinned_and_local_paths_are_bounded() {
         let packages = catalog().unwrap();
         for id in CLIENTS {
             let pkg = &packages[id];
+            assert!((1..=LIMIT).contains(&pkg.size));
             assert!(Version::parse(&pkg.version).is_ok());
             assert_eq!(pkg.sha512.len(), 128);
             assert!(

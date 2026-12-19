@@ -14,6 +14,23 @@ from agy_client import GATEWAY_ENV
 
 SENSITIVE = GATEWAY_ENV + ("WORKBENCH_GATEWAY_KEY", "CCH_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
              "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CODEX_HOME", "CLAUDE_CONFIG_DIR")
+CLIENT_NAMES = {"codex": "Codex", "claude": "Claude Code", "agy": "Antigravity"}
+CLIENT_STEPS = {"checking": "检查已有版本", "installing": "下载并安装", "installed": "等待验证",
+                "validating": "验证版本", "ready": "已就绪"}
+
+
+def record_progress(data, line):
+    if line.startswith("WB_STAGE:"):
+        data["stage"] = line[len("WB_STAGE:"):].strip()
+        return True
+    if line.startswith("WB_CLIENT:"):
+        client, _, step = line[len("WB_CLIENT:"):].strip().partition(":")
+        if client in data["client_steps"] and step in CLIENT_STEPS:
+            data["client_steps"][client] = step
+            data["stage"] = CLIENT_NAMES[client] + " · " + CLIENT_STEPS[step]
+            return True
+    return False
+
 
 class RuntimeInstaller:
     def __init__(self, root=None, bundle=None):
@@ -89,17 +106,19 @@ class RuntimeInstaller:
                 Path(recipe).unlink(missing_ok=True)
                 lock.close(); log.close(); raise
             data = {"state": "running", "stage": "正在检查已有环境", "clients": clients, "environment": environment,
+                    "client_steps": {client: "waiting" for client in clients},
                     "pid": child.pid, "started": time.time()}
             self.save(data)
             def collect():
                 try:
                     for line in child.stdout:
                         log.write(line); log.flush()
-                        if line.startswith("WB_STAGE:"):
-                            data["stage"] = line[len("WB_STAGE:"):].strip(); self.save(data)
+                        if record_progress(data, line):
+                            self.save(data)
                     code = child.wait()
                     data.update(state="ready" if code == 0 else "failed", exit_code=code,
-                                stage="安装检查通过，可回工作区启动" if code == 0 else "安装未完成，请查看日志并重试")
+                                stage="安装检查通过，可回工作区启动" if code == 0 else
+                                f"安装未完成（{data['stage']}），请查看日志并重试")
                     self.save(data)
                 finally:
                     Path(recipe).unlink(missing_ok=True)

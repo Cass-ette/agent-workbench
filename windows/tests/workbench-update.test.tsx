@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { WorkbenchUpdate } from "../src/WorkbenchUpdate";
 import { version } from "../package.json";
 
@@ -105,14 +105,20 @@ it("勾选测试版后立即检查测试通道，取消后恢复稳定通道", a
 
 it("只在确认后安装勾选的客户端，系统版只读，单项失败仍继续", async () => {
   const rows = [
-    { id: "codex", source: "missing", target: "1.0.0", installable: true },
-    { id: "claude", source: "system", version: "2.0.0", target: "2.1.0", newer: true, installable: false },
-    { id: "agy", source: "managed", version: "1.0.0", target: "1.1.0", newer: true, installable: true },
+    { id: "codex", source: "missing", target: "1.0.0", size: 160000000, installable: true },
+    { id: "claude", source: "system", version: "2.0.0", target: "2.1.0", size: 120000000, newer: true, installable: false },
+    { id: "agy", source: "managed", version: "1.0.0", target: "1.1.0", size: 100000000, newer: true, installable: true },
   ];
-  invoke.mockImplementation(async (cmd: string, args: { id: string }) => {
+  let finish!: () => void;
+  let send!: (value: object) => void;
+  invoke.mockImplementation(async (cmd: string, args) => {
     if (cmd === "desktop_clients") return rows;
     if (cmd === "install_desktop_client") {
-      if (args.id === "codex") throw new Error("校验失败");
+      if (args.id === "codex") {
+        send = args.progress.onmessage;
+        await new Promise<void>(resolve => { finish = resolve; });
+        throw new Error("校验失败");
+      }
       return { ...rows[2], installable: false, newer: false, version: "1.1.0" };
     }
     return null;
@@ -125,9 +131,21 @@ it("只在确认后安装勾选的客户端，系统版只读，单项失败仍�
   fireEvent.click(screen.getByRole("checkbox", { name: "Google Antigravity" }));
   fireEvent.click(screen.getByRole("button", { name: "安装或更新所选 (2)" }));
   expect(invoke.mock.calls.some(([cmd]) => cmd === "install_desktop_client")).toBe(false);
+  expect(screen.getByText(/共 260.0 MB/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "确认下载" }));
-  await screen.findByText(/校验失败.*Google Antigravity 已就绪/);
-  expect(invoke.mock.calls.filter(([cmd]) => cmd === "install_desktop_client")).toEqual([
-    ["install_desktop_client", { id: "codex" }], ["install_desktop_client", { id: "agy" }],
-  ]);
+  expect(screen.getByText("等待安装")).toBeTruthy();
+  act(() => send({ stage: "downloading", attempt: 2, received: 40000000 }));
+  expect(screen.getByText("重试 1/2 · 下载中 25% · 40.0 / 160.0 MB")).toBeTruthy();
+  const bar = screen.getByLabelText("OpenAI Codex 安装进度") as HTMLProgressElement;
+  expect(bar.value / bar.max).toBe(.25);
+  act(() => send({ stage: "verifying" }));
+  expect(screen.getByText(/校验 SHA-512/)).toBeTruthy();
+  await act(async () => finish());
+  act(() => send({ stage: "downloading", received: 50000000 }));
+  expect(screen.getByText(/校验失败/)).toBeTruthy();
+  expect(screen.getByText("已就绪")).toBeTruthy();
+  expect(screen.queryByLabelText("OpenAI Codex 安装进度")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "重试所选 (1)" }));
+  expect(screen.getByText(/共 160.0 MB/)).toBeTruthy();
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "install_desktop_client").map(([, args]) => args.id)).toEqual(["codex", "agy"]);
 });

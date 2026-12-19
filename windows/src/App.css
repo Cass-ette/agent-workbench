@@ -396,3 +396,8 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ctp-accent); }
 .desktop-clients label span:last-of-type { font-size: 12px; }
 .desktop-clients small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ctp-muted); }
 .desktop-clients p { white-space: pre-line; overflow-wrap: anywhere; }
+.desktop-clients > section { min-width: 0; }
+.client-progress { display: flex; align-items: center; gap: 12px; margin: 4px 0 0 24px; font-size: 12px; color: var(--ctp-muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.client-progress progress { flex: 1; min-width: 40px; height: 8px; accent-color: var(--accent); }
+.client-progress[data-stage="failed"] { color: var(--ctp-red); user-select: text; }
+.client-progress[data-stage="ready"] { color: var(--ctp-green); }

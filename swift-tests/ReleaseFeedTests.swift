@@ -12,6 +12,25 @@ private final class URLRecorder: @unchecked Sendable {
 final class ReleaseFeedTests: XCTestCase {
     let address = "https://github.com/Cass-ette/claude-cchp-manager/releases/download/test/update.json"
 
+    @MainActor
+    func testClientDownloadEventsAreSeparateFromInventory() async throws {
+        let pipe = Pipe()
+        let records = """
+        {"stage":"connecting","received":0,"attempt":1}
+        {"stage":"downloading","received":2000000,"attempt":2}
+        {"stage":"verifying","received":0,"attempt":1}
+        [{"id":"codex","size":8000000,"source":"missing","target":"1.0.0","newer":false,"installable":true}]
+
+        """
+        try pipe.fileHandleForWriting.write(contentsOf: Data(records.utf8))
+        try pipe.fileHandleForWriting.close()
+        var steps = [ClientInstallProgress]()
+        let data = await ClientInstallProgress.read(pipe.fileHandleForReading) { steps.append($0) }
+        let items = try JSONDecoder().decode([DesktopClient].self, from: data)
+        XCTAssertEqual(steps.map(\.stage), [.connecting, .downloading, .verifying])
+        XCTAssertEqual(steps[1].label(total: items[0].size), "重试 1/2 · 下载中 25% · 2.0 / 8.0 MB")
+    }
+
     func release(preview: Bool, published: String, draft: Bool = false, address: String? = nil) -> WorkbenchRelease {
         WorkbenchRelease(draft: draft, prerelease: preview, published_at: published,
                          assets: [.init(name: "update.json", browser_download_url: URL(string: address ?? self.address)!)])

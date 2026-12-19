@@ -119,6 +119,9 @@ class VMTests(unittest.TestCase):
             self.assertIn("@anthropic-ai/claude-code@2.1.326", script)
             self.assertIn("p.version===process.argv[2]", script)
             self.assertIn("npm install -g --no-audit --no-fund", script)
+            for client in ("codex", "claude"):
+                for event in ("checking", "installing", "validating", "ready"):
+                    self.assertIn(f"WB_CLIENT:{client}:{event}", script)
             encoded = re.search(r"base64 -d > /usr/local/bin/wb-agent-runner.py <<'__WB_RUNNER__'\n([^\n]+)", script)[1]
             self.assertEqual(base64.b64decode(encoded).decode(), V.AGENT_RUNNER)
             metadata = json.loads(installation_path.read_text())

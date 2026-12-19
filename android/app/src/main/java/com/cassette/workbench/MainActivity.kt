@@ -865,7 +865,13 @@ termux-reload-settings
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = id in model.installClients, enabled = !model.runtimeInstalling && !model.busy,
                             onCheckedChange = { checked -> model.installClients = if (checked) model.installClients + id else model.installClients - id })
-                        Text(label)
+                        Text(label, Modifier.weight(1f))
+                        if (model.runtimeInstallEnvironment == model.runtimeEnvironment) {
+                            model.runtimeClientSteps[id]?.let { step ->
+                                Text(step, style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
                     }
                 }
             }

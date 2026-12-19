@@ -1,50 +1,50 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.43 测试版（Pre-release）\n\n## 三端测试版 · 独立网关与浏览器接续实验\n\n- 移除了专用余额、账单、分组倍率查询和旧网关部署入口。保留原调用配置、Key、历史和本地 Token 统计，不读取或删除旧账单凭据。已有兼容模型 API 和网关可以继续使用。\n- Mac、Windows 和 Android 图形对话支持排队后续消息、停止并发送、暂停／继续及移除排队项；断线或回执不确定时不会自动重发。Mac 原有 Codex 终端图形对话增加经当前轮次校验的「本轮补充」。\n- Mac 与 Windows「手机连接」统一提供 Remote Control 和局域网 SSH 入口。桌面安装包包含接续 helper；公网中继仍需自行部署，使用带受信任 HTTPS 证书的域名或 IP，并将私有 `host.json` 放入当前用户目录。安装包不会自动开启公网访问。浏览器首次配对需在电脑核对指纹和授权；Android 原生连接继续使用局域网 SSH。详见 [个人中继说明](../relay/README.md)。\n\n建议等任务结束后覆盖升级。Mac 未经 Apple 公证，Windows 未做商业代码签名。\n\n\n源码提交：189fb4e8de8f65d405bdbb32b18630a7f9dfee52",
+  "notes": "1.2.0-beta.44 测试版（Pre-release）\n\n## 三端测试版 · 客户端安装进度与断线重试\n\n- 本测试版可下载安装。Mac 和 Windows 的「更新与客户端」会分别显示 Codex、Claude Code、Antigravity 的安装包大小、下载百分比、校验和版本验证进度。\n- 桌面端遇到短暂网络中断时最多自动重试两次，官方源支持时从断点续传。失败原因显示在对应组件下方，其余所选组件继续安装，最后可单独重试失败项。\n- Android 的 Debian 和 Linux VM 安装页逐项显示检查、下载与安装、版本验证和就绪状态。安装失败时保留出错阶段，可展开日志排查。\n\n升级保留配置、Key、历史和运行环境。建议等任务结束后覆盖升级。Mac 未经 Apple 公证，Windows 未做商业代码签名。\n\n\n源码提交：d870baac97ffc8c08409475a36331c0ef8b83a0b",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-50375036871-1/Agent-Workbench-macos-universal-1.2.0-beta.43.zip",
-      "size": 134282369,
-      "sha256": "f303f6ad057067b3cfd4c60a7409ba0717ae5166134af48a45119c93260f5430",
-      "release_version": "1.2.0-beta.43"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-50498745663-2/Agent-Workbench-macos-universal-1.2.0-beta.44.zip",
+      "size": 134314380,
+      "sha256": "c2ff9cba7767b408016d402d5e884a637562a85fd36691183d0600d53cc6d5b8",
+      "release_version": "1.2.0-beta.44"
     },
     {
       "platform": "windows",
       "arch": "x64",
       "channel": "preview",
-      "version": "0.1.104",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-50375036871-1/Agent-Workbench-windows-x64-1.2.0-beta.43-setup.exe",
-      "size": 28093518,
-      "sha256": "b6c8204a72fb287270797cfb1a78bb3b2acc98acd7841ef85e955857ded7b91b",
-      "release_version": "1.2.0-beta.43"
+      "version": "0.1.105",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-50498745663-2/Agent-Workbench-windows-x64-1.2.0-beta.44-setup.exe",
+      "size": 28097716,
+      "sha256": "efc2beab7e47abd72a66938d601dc3e3f614ebc6833575b3c302196236d73f87",
+      "release_version": "1.2.0-beta.44"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.151",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-50375036871-1/Agent-Workbench-android-universal-1.2.0-beta.43.apk",
-      "size": 10076747,
-      "sha256": "0400c4b383d0b76b6ccee380f5349732b494aa9018d0016bdaacd05dc3b2a6b6",
-      "build": 153,
+      "version": "0.1.152",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-50498745663-2/Agent-Workbench-android-universal-1.2.0-beta.44.apk",
+      "size": 10078875,
+      "sha256": "9e3c7799043fa8774e8b4cc89b696640089443877e6cadf238842951fc8ae565",
+      "build": 154,
       "signing": "development",
-      "release_version": "1.2.0-beta.43"
+      "release_version": "1.2.0-beta.44"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.151",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-50375036871-1/Agent-Workbench-android-universal-1.2.0-beta.43.apk",
-      "size": 10076747,
-      "sha256": "0400c4b383d0b76b6ccee380f5349732b494aa9018d0016bdaacd05dc3b2a6b6",
-      "build": 153,
+      "version": "0.1.152",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-50498745663-2/Agent-Workbench-android-universal-1.2.0-beta.44.apk",
+      "size": 10078875,
+      "sha256": "9e3c7799043fa8774e8b4cc89b696640089443877e6cadf238842951fc8ae565",
+      "build": 154,
       "signing": "release",
-      "release_version": "1.2.0-beta.43"
+      "release_version": "1.2.0-beta.44"
     }
   ]
 }

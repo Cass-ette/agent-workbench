@@ -5,6 +5,7 @@ import Foundation
 final class ModelCatalogCache {
     struct Entry: Codable {
         var models: [String] = []
+        var effortLevels: [String: [String]]?
         var selected = ""
     }
 
@@ -29,11 +30,13 @@ final class ModelCatalogCache {
         entries[key(profile, gateway, catalogURL)] ?? Entry()
     }
 
-    func remember(profile: String, gateway: String, catalogURL: String = "", selected: String, models: [String]? = nil) {
+    func remember(profile: String, gateway: String, catalogURL: String = "", selected: String, models: [String]? = nil,
+                  effortLevels: [String: [String]]? = nil) {
         guard !profile.isEmpty else { return }
         let scope = key(profile, gateway, catalogURL)
         var entry = entries[scope] ?? Entry()
         if let models { entry.models = models }
+        if let effortLevels { entry.effortLevels = effortLevels }
         entry.selected = selected
         entries[scope] = entry
         if let data = try? JSONEncoder().encode(entries) { defaults.set(data, forKey: storageKey) }

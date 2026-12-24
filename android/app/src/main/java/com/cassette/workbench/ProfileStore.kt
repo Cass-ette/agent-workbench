@@ -24,10 +24,12 @@ data class KeyProfile(
     val favorites: Set<String> = emptySet(),
     val allowInsecureLan: Boolean = false,
     val modelCatalogUrl: String = "",
+    val effortLevels: Map<String, List<String>> = emptyMap(),
 ) {
     fun json() = JSONObject().put("id", id).put("name", name).put("gateway", gateway)
         .put("models", JSONArray(models)).put("favorites", JSONArray(favorites.toList())).put("allowInsecureLan", allowInsecureLan)
         .put("model_catalog_url", modelCatalogUrl)
+        .put("effort_levels", JSONObject(effortLevels))
 }
 
 data class TaskOptions(
@@ -93,7 +95,8 @@ class ProfileStore(context: Context) {
         (0 until values.length()).map { index ->
             val row = values.getJSONObject(index)
             KeyProfile(row.getString("id"), row.getString("name"), row.getString("gateway"),
-                row.optJSONArray("models").strings(), row.optJSONArray("favorites").strings().toSet(), row.optBoolean("allowInsecureLan", false), row.optString("model_catalog_url"))
+                row.optJSONArray("models").strings(), row.optJSONArray("favorites").strings().toSet(), row.optBoolean("allowInsecureLan", false), row.optString("model_catalog_url"),
+                ReasoningEffort.readCatalog(row))
         }
     } catch (_: Exception) { emptyList() }
 

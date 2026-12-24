@@ -471,10 +471,10 @@ struct ManagerView: View {
                     Label("思考", systemImage: "slider.horizontal.3")
                 }
                 .buttonStyle(.bordered)
-                .help("启动默认思考强度：\(ReasoningEffort.label(model.selectedReasoningEffort))")
+                .help("启动默认思考强度：\(ReasoningEffort.label(model.selectedEffortOptions.effective(model.selectedReasoningEffort)))")
                 .popover(isPresented: $reasoningPresented) {
                     VStack(alignment: .leading, spacing: 14) {
-                        ReasoningEffortSlider(value: $model.selectedReasoningEffort, label: "启动默认思考强度")
+                        ReasoningEffortSlider(value: $model.selectedReasoningEffort, options: model.selectedEffortOptions, label: "启动默认思考强度")
                         Text(model.activeClient == .agy ? "应用于使用当前配置和模型新建或恢复的 Antigravity 会话。" : "按客户端、调用配置和模型分别保存，用于之后启动或恢复。客户端默认不额外指定；当前运行会话请使用终端旁的思考强度入口。")
                             .font(.caption).foregroundStyle(.secondary)
                     }.padding(18).frame(width: 350)

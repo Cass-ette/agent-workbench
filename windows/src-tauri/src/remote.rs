@@ -475,7 +475,7 @@ pub(super) fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value,
         return Ok(
             json!({"schema":1,"platform":"windows","clients":["claude","codex","agy"],"capabilities":["sessions","observe","conversation","conversation-send","conversation-file-v1","chat-v1","chat-attachments-v1","launch","system-cli","official-codex","history","history-archive","history-projects","history-project-archive","reasoning-effort","models","attachments"],
             "profiles":config.profiles,"workspace":config.workspace,"workspaces":[],"profile_id":config.selected_profile_id,
-            "client":config.client,"model":config.model,"permissions":config.remote_permissions,"sessions":sessions}),
+            "client":config.client,"model":config.model,"agy_protocols":config.agy_protocols,"permissions":config.remote_permissions,"sessions":sessions}),
         );
     }
     let root = app.path().app_config_dir().map_err(|e| e.to_string())?;
@@ -536,7 +536,7 @@ pub(super) fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value,
             text("profile_id").into(),
             state,
         ))?;
-        return Ok(json!({"models":models}));
+        return Ok(json!(models));
     }
     if op == "launch" {
         let client = text("client").to_string();

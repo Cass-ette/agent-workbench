@@ -111,13 +111,14 @@ fn default_read_models() -> bool { true }
 #[derive(Serialize)]
 struct AddProfileResponse {
     profile: KeyProfile,
-    models: Vec<String>,
-    catalog_notice: String,
+    #[serde(flatten)]
+    catalog: ModelCatalog,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct ModelCatalog {
     models: Vec<String>,
+    effort_levels: HashMap<String, Vec<&'static str>>,
     catalog_notice: String,
 }
 
@@ -517,14 +518,21 @@ async fn fetch_model_catalog_at(gateway: &str, key: &str, model_catalog_url: &st
         let body: Value = response.json().await.map_err(|_| "模型列表响应不是有效 JSON".to_string())?;
         let rows = body["data"].as_array().or_else(|| body["models"].as_array())
             .ok_or("网关没有返回有效模型列表；可取消读取列表后保存并手动填写模型 ID。")?;
-        let mut models: Vec<String> = rows.iter()
-            .filter_map(|row| row["id"].as_str().or_else(|| row["name"].as_str()))
-            .filter(|id| !id.trim().is_empty()).map(str::to_string).collect();
+        let mut models = Vec::new();
+        let mut effort_levels = HashMap::new();
+        for row in rows {
+            let Some(id) = row["id"].as_str().filter(|s| !s.trim().is_empty())
+                .or_else(|| row["name"].as_str().filter(|s| !s.trim().is_empty())) else { continue };
+            models.push(id.to_string());
+            if let Some(levels) = reasoning::catalog_levels(row) {
+                effort_levels.insert(id.to_string(), levels);
+            }
+        }
         models.sort_unstable(); models.dedup();
         let catalog_notice = if models.is_empty() { "网关返回了空模型列表，请手动填写模型 ID；实际可用性由客户端请求确认。" } else { "" }.into();
-        return Ok(ModelCatalog { models, catalog_notice });
+        return Ok(ModelCatalog { models, effort_levels, catalog_notice });
     }
-    Ok(ModelCatalog { models: vec![], catalog_notice: "网关未提供模型列表接口；Key 尚未验证，请手动填写模型 ID。".into() })
+    Ok(ModelCatalog { catalog_notice: "网关未提供模型列表接口；Key 尚未验证，请手动填写模型 ID。".into(), ..Default::default() })
 }
 
 async fn fetch_models(gateway: &str, key: &str) -> Result<Vec<String>, String> {
@@ -556,7 +564,7 @@ async fn add_profile(
     let gateway = normalize_gateway(&request.gateway)?;
     let model_catalog_url = normalize_model_catalog_url(&request.model_catalog_url)?;
     let catalog = if request.read_models { fetch_model_catalog_at(&gateway, request.key.trim(), &model_catalog_url).await? }
-        else { ModelCatalog { models: vec![], catalog_notice: "已跳过模型列表读取；Key 和模型尚未验证，请手动填写模型 ID。".into() } };
+        else { ModelCatalog { catalog_notice: "已跳过模型列表读取；Key 和模型尚未验证，请手动填写模型 ID。".into(), ..Default::default() } };
     let profile = KeyProfile {
         id: Uuid::new_v4().to_string(),
         name: name.to_string(),
@@ -577,7 +585,7 @@ async fn add_profile(
         *config = original;
         return Err(error);
     }
-    Ok(AddProfileResponse { profile, models: catalog.models, catalog_notice: catalog.catalog_notice })
+    Ok(AddProfileResponse { profile, catalog })
 }
 
 #[tauri::command]
@@ -609,7 +617,7 @@ async fn update_profile_connection(request: UpdateProfileConnectionRequest, stat
     let catalog = if request.read_models {
         let key = key_entry(&previous.id)?.get_password().map_err(|_| "Windows 凭据管理器中没有这把 Key")?;
         fetch_model_catalog_at(&gateway, &key, &model_catalog_url).await?
-    } else { ModelCatalog { models: vec![], catalog_notice: "已跳过模型列表读取；连接尚未验证。".into() } };
+    } else { ModelCatalog { catalog_notice: "已跳过模型列表读取；连接尚未验证。".into(), ..Default::default() } };
     let profile = KeyProfile { gateway, model_catalog_url, ..previous.clone() };
     let mut config = state.config.lock().map_err(|_| "配置锁异常")?;
     let index = config.profiles.iter().position(|p| p.id == previous.id).ok_or("调用配置已删除")?;
@@ -619,7 +627,7 @@ async fn update_profile_connection(request: UpdateProfileConnectionRequest, stat
     let original = config.clone();
     config.profiles[index] = profile.clone();
     if let Err(error) = write_config(&state.config_path, &config) { *config = original; return Err(error); }
-    Ok(AddProfileResponse { profile, models: catalog.models, catalog_notice: catalog.catalog_notice })
+    Ok(AddProfileResponse { profile, catalog })
 }
 
 #[tauri::command]
@@ -1669,6 +1677,20 @@ mod tests {
         for url in ["http://gateway.test/models", "https://key@gateway.test/models", "https://gateway.test/models?token=x", "file:///tmp/models"] {
             assert!(super::gateway_model_urls(gateway, url).is_err());
         }
+    }
+
+    #[test]
+    fn catalog_extracts_declared_efforts_in_one_request() {
+        let (url, server) = catalog_fixture(vec![("200 OK", r#"{"data":[
+            {"id":"deepseek-v4-pro","effort":{"supported_levels":["low","high","max"]}},
+            {"id":"manual","reasoning_effort":"high"}, {"id":"empty","supported_reasoning_efforts":[]},
+            {"id":"objects","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"effort":"low"},"high","bad\ntext"]}
+        ]}"#)]);
+        let catalog = tauri::async_runtime::block_on(super::fetch_model_catalog(&url, "dummy")).unwrap();
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(serde_json::json!(catalog)["effort_levels"], serde_json::json!({
+            "deepseek-v4-pro":["low","high","max"], "empty":[], "objects":["low","high"]
+        }));
     }
 
     #[test]

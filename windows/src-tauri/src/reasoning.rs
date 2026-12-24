@@ -1,5 +1,21 @@
 pub const LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
+pub fn catalog_levels(row: &serde_json::Value) -> Option<Vec<&'static str>> {
+    let values = [
+        &row["effort"]["supported_levels"],
+        &row["supported_reasoning_efforts"],
+        &row["supportedReasoningEfforts"],
+        &row["reasoning_efforts"],
+    ]
+    .into_iter()
+    .find_map(serde_json::Value::as_array)?;
+    Some(LEVELS.iter().copied().filter(|level| {
+        values.iter().any(|v| {
+            v.as_str().or_else(|| v["effort"].as_str()).or_else(|| v["reasoningEffort"].as_str()) == Some(*level)
+        })
+    }).collect())
+}
+
 pub fn normalize(value: Option<&str>) -> Result<Option<&str>, String> {
     match value {
         None | Some("" | "default") => Ok(None),

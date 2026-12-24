@@ -76,6 +76,7 @@ data class TerminalSession(
     val conversationNotice: String = "",
     val confirmConversationDraft: Boolean = false,
     val localConversation: Boolean = false,
+    val effortOptions: EffortOptions = ReasoningEffort.options(client, "", ""),
 ) {
     val canWrite get() = !isChat && input.canWrite
 }
@@ -96,7 +97,9 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     var remoteClient by mutableStateOf("codex")
     var remoteWorkspace by mutableStateOf("")
     var remoteScope by mutableStateOf("workbench")
-    var remoteModels by mutableStateOf(emptyList<String>()); private set
+    private var remoteCatalog by mutableStateOf<Pair<RemoteProfile, ModelCatalog>?>(null)
+    private fun remoteConfig(id: String) = remoteWorkbench?.profiles?.firstOrNull { it.id == id }
+    val remoteModels get() = remoteCatalog?.takeIf { it.first == remoteConfig(remoteProfile) }?.second?.models.orEmpty()
     private var remoteTarget = ""
     private var remoteRefreshing = false
     private var remotePollAt = 0L
@@ -633,8 +636,9 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     if (result != null && (remoteWorkbench == null || remoteTarget != target.id)) {
+                        scopeEfforts(result.profiles.associate { "ssh:${target.id}:${it.id}" to (it.gateway to it.protocol) })
                         remoteProfile = result.profile; remoteWorkspace = result.workspace; remoteClient = result.client.takeIf { it in result.clients } ?: result.clients.firstOrNull().orEmpty(); remoteModel = result.model
-                        remoteModels = emptyList(); selectedHistory = null
+                        remoteCatalog = null; selectedHistory = null
                     }
                     if (result != null) {
                         val active = result.tasks.filter { it.running }.mapTo(mutableSetOf()) { it.id }
@@ -694,16 +698,22 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         return next
     }
 
-    fun selectRemoteProfile(id: String) { remoteProfile = id; remoteModel = ""; remoteModels = emptyList(); loadRemoteModels() }
+    fun selectRemoteProfile(id: String) { remoteProfile = id; remoteModel = ""; remoteCatalog = null; loadRemoteModels() }
     fun loadRemoteModels() {
         val target = sshTarget?.id ?: return
-        val profile = remoteProfile
+        val profile = remoteConfig(remoteProfile) ?: return
+        val epoch = remoteConnectionEpoch
         if (busy) return
         busy = true
         worker.execute {
             try {
-                val models = remoteRequest(target, JSONObject().put("op", "models").put("profile_id", profile)).getJSONArray("models").strings()
-                main.post { if (sshTarget?.id == target && remoteProfile == profile) { remoteModels = models; if (remoteModel !in models) remoteModel = models.firstOrNull().orEmpty() } }
+                val catalog = ModelCatalog.remote(remoteRequest(target, JSONObject().put("op", "models").put("profile_id", profile.id)))
+                main.post {
+                    if (epoch == remoteConnectionEpoch && sshTarget?.id == target && remoteConfig(remoteProfile) == profile) {
+                        remoteCatalog = profile to catalog
+                        if (remoteModel.isBlank()) remoteModel = catalog.models.firstOrNull().orEmpty()
+                    }
+                }
             } catch (cause: Exception) { main.post { error = safeError(cause) } }
             finally { main.post { busy = false } }
         }
@@ -739,15 +749,18 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
             // is resolved on the computer, so never apply an unrelated UI selection.
             val effort = when {
                 action == "recent" -> null
-                action == "original" && source != null -> reasoningPreferences[ReasoningEffort.key(
-                    source.client, "ssh:$target:${source.profileId}", source.configuredModel)]
-                else -> remoteStartupReasoningEffort
+                action == "original" && source != null -> remoteSavedEffort(source.client, source.profileId, source.configuredModel)?.let {
+                    remoteOptions(source.client, source.profileId, source.configuredModel).effective(it)
+                }
+                else -> remoteEffortOptions.effective(remoteStartupReasoningEffort)
             }
             if (effort != null) body.put("reasoning_effort", effort)
         }
         if (chat) body.put("chat", true).put("mode", "new")
         if (source != null) body.put("history_ref", source.reference)
         val epoch = remoteConnectionEpoch
+        val effortOptions = if (action in listOf("", "fork") && body.has("profile_id"))
+            remoteOptions(body.getString("client"), body.getString("profile_id"), body.optString("model")) else null
         busy = true; error = ""
         worker.execute {
             try {
@@ -768,7 +781,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                     "original", "recent" -> "已用电脑原配置恢复对话"
                     "fork" -> "已用当前电脑配置创建独立分支"
                     else -> "已在电脑新建会话"
-                })
+                }, effortOptions = effortOptions)
                 main.post { selectedHistory = null }
             } catch (cause: Exception) { main.post { error = safeError(cause) } }
             finally { main.post { busy = false; refreshRemote() } }
@@ -792,7 +805,8 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
             finally { main.post { busy = false } }
         }
     }
-    private fun attachRemoteInWorker(target: String, id: String, epoch: Int, resultMessage: String = "已接管电脑会话输入", observe: Boolean = false) {
+    private fun attachRemoteInWorker(target: String, id: String, epoch: Int, resultMessage: String = "已接管电脑会话输入", observe: Boolean = false,
+                                     effortOptions: EffortOptions? = null) {
         check(foreground && epoch == remoteConnectionEpoch) { "连接已切换，请重新选择会话" }
         val route = if (observe) "observe" else "attach"
         val row = termux.request("/remote/$target/$route", "POST", JSONObject().put("session_id", id), 70000)
@@ -800,6 +814,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         val readOnly = observe || !row.optBoolean("can_write", true)
         val session = TerminalSession(row.getString("id"), row.getString("title"), row.getString("workspace"), row.optString("client", "codex"),
             bridgePort = termux.currentPort, remoteTarget = target, remoteId = row.getString("remote_id"),
+            effortOptions = effortOptions ?: ReasoningEffort.options(row.optString("client"), "", ""),
             conversationOpen = readOnly && row.optString("client") == "codex" && remoteWorkbench?.capabilities?.contains("conversation") == true)
         main.post {
             if (!foreground || epoch != remoteConnectionEpoch) return@post
@@ -956,20 +971,39 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     var history by mutableStateOf(emptyList<LocalConversation>()); private set
     var historyProjects by mutableStateOf(emptyList<HistoryProject>()); private set
     private var reasoningPreferences by mutableStateOf(store.loadReasoningPreferences())
-    private fun reasoningFor(client: String, profile: String, model: String) = reasoningPreferences[ReasoningEffort.key(client, profile, model)] ?: "default"
-    val startupReasoningEffort get() = reasoningFor(options.client, options.profileId, options.model)
-    val remoteStartupReasoningEffort get() = reasoningFor(remoteClient, "ssh:${sshTarget?.id}:$remoteProfile", remoteModel)
-    fun setStartupReasoningEffort(value: String) = saveReasoning(options.client, options.profileId, options.model, value)
-    fun setRemoteStartupReasoningEffort(value: String) = saveReasoning(remoteClient, "ssh:${sshTarget?.id}:$remoteProfile", remoteModel, value)
-    private fun saveReasoning(client: String, profile: String, model: String, value: String) {
-        if(value !in ReasoningEffort.levels) return
-        val next = reasoningPreferences + (ReasoningEffort.key(client, profile, model) to value)
+    private fun scopeEfforts(routes: Map<String, Pair<String, String>>) {
+        val next = ReasoningEffort.scoped(reasoningPreferences, routes)
+        if (next == reasoningPreferences) return
+        reasoningPreferences = next
+        runCatching { store.saveReasoningPreferences(next) }.onFailure { error = "无法保存思考强度设置" }
+    }
+    private fun savedEffort(client: String, profile: String, model: String, gateway: String, protocol: String = "openai") =
+        reasoningPreferences[ReasoningEffort.key(client, profile, model, gateway, protocol)]
+    private fun remoteKey(client: String, id: String, model: String): String {
+        val config = remoteConfig(id)
+        return ReasoningEffort.key(client, "ssh:${sshTarget?.id}:$id", model, config?.gateway.orEmpty(), config?.protocol ?: "openai")
+    }
+    private fun remoteSavedEffort(client: String, id: String, model: String) = reasoningPreferences[remoteKey(client, id, model)]
+    private fun remoteOptions(client: String, id: String, model: String): EffortOptions {
+        val config = remoteConfig(id)
+        val levels = remoteCatalog?.takeIf { it.first == config }?.second?.efforts?.get(model)
+        return ReasoningEffort.options(client, config?.gateway.orEmpty(), model, levels)
+    }
+    val startupEffortOptions get() = ReasoningEffort.options(options.client, profile?.gateway.orEmpty(), options.model, profile?.effortLevels?.get(options.model))
+    val remoteEffortOptions get() = remoteOptions(remoteClient, remoteProfile, remoteModel)
+    val startupReasoningEffort get() = savedEffort(options.client, options.profileId, options.model, profile?.gateway.orEmpty(), agyProtocol) ?: "default"
+    val remoteStartupReasoningEffort get() = remoteSavedEffort(remoteClient, remoteProfile, remoteModel) ?: "default"
+    fun setStartupReasoningEffort(value: String) = saveReasoning(ReasoningEffort.key(options.client, options.profileId, options.model, profile?.gateway.orEmpty(), agyProtocol), startupEffortOptions, value)
+    fun setRemoteStartupReasoningEffort(value: String) = saveReasoning(remoteKey(remoteClient, remoteProfile, remoteModel), remoteEffortOptions, value)
+    private fun saveReasoning(key: String, options: EffortOptions, value: String) {
+        if (value !in options.levels) return
+        val next = reasoningPreferences + (key to value)
         runCatching { store.saveReasoningPreferences(next) }.onSuccess { reasoningPreferences = next }.onFailure { error = "无法保存思考强度设置" }
     }
     fun insertReasoningCommand(id: String, value: String): Boolean {
         val session = sessions.firstOrNull { it.id == id } ?: return false
         val command = ReasoningEffort.command(session.client, value)
-        if(selectedSession != id || !session.canWrite || session.exitCode != null || command == null) {
+        if(selectedSession != id || !session.canWrite || session.exitCode != null || command == null || value !in session.effortOptions.levels) {
             error = "目标终端已切换、结束或没有输入控制权"; return false
         }
         send(id, "\u001b[200~$command\u001b[201~")
@@ -1024,6 +1058,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     } else sshTarget?.name ?: "请选择电脑"
 
     init {
+        scopeEfforts(profiles.associate { it.id to (it.gateway to store.agyProtocol(it.id)) })
         sessions = store.sessionRows().let { rows -> (0 until rows.length()).mapNotNull { index ->
             runCatching { rows.getJSONObject(index).let { TerminalSession(it.getString("id"), it.getString("title"), it.getString("workspace"), it.getString("client"), bridgePort = it.optInt("bridge_port", termux.currentPort), restoredOutputPending = true,
                 isChat = it.optBoolean("chat"), localConversation = it.optBoolean("conversation"),
@@ -1418,9 +1453,10 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 val gateway = GatewayPolicy.normalize(address, allowInsecureLan)
                 val catalogUrl = GatewayPolicy.normalizeCatalogUrl(modelCatalogUrl, allowInsecureLan)
                 var catalogNotice = if (validate) "" else "已跳过模型列表读取；Key 和模型尚未验证，请手动填写模型 ID"
-                val models = if (validate) try { GatewayClient.models(gateway, key.trim(), catalogUrl, allowInsecureLan) }
-                    catch (cause: ModelCatalogUnavailable) { catalogNotice = cause.message.orEmpty(); emptyList() } else emptyList()
-                val created = KeyProfile(name = name.trim(), gateway = gateway, models = models, allowInsecureLan = allowInsecureLan, modelCatalogUrl = catalogUrl)
+                val catalog = if (validate) try { GatewayClient.catalog(gateway, key.trim(), catalogUrl, allowInsecureLan) }
+                    catch (cause: ModelCatalogUnavailable) { catalogNotice = cause.message.orEmpty(); ModelCatalog() } else ModelCatalog()
+                val models = catalog.models
+                val created = KeyProfile(name = name.trim(), gateway = gateway, models = models, allowInsecureLan = allowInsecureLan, modelCatalogUrl = catalogUrl, effortLevels = catalog.efforts)
                 store.saveSecret(created.id, key.trim())
                 main.post {
                     try {
@@ -1445,13 +1481,13 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 val gateway = GatewayPolicy.normalize(address, allowInsecureLan)
                 val catalogUrl = GatewayPolicy.normalizeCatalogUrl(modelCatalogUrl, allowInsecureLan)
                 var catalogNotice = if(validate) "" else "已跳过模型列表读取；连接尚未验证"
-                val models = if(validate) try { GatewayClient.models(gateway, store.secret(id), catalogUrl, allowInsecureLan) }
-                    catch(cause: ModelCatalogUnavailable) { catalogNotice = cause.message.orEmpty(); emptyList() } else emptyList()
+                val catalog = if(validate) try { GatewayClient.catalog(gateway, store.secret(id), catalogUrl, allowInsecureLan) }
+                    catch(cause: ModelCatalogUnavailable) { catalogNotice = cause.message.orEmpty(); ModelCatalog() } else ModelCatalog()
                 main.post {
                     try {
                         val current = profiles.find { it.id == id } ?: throw IllegalStateException("调用配置已删除")
                         check(current.gateway == previous.gateway && current.modelCatalogUrl == previous.modelCatalogUrl) { "连接设置已更改，请重新打开后保存" }
-                        val updated = current.copy(gateway = gateway, modelCatalogUrl = catalogUrl, models = models, allowInsecureLan = allowInsecureLan)
+                        val updated = current.copy(gateway = gateway, modelCatalogUrl = catalogUrl, models = catalog.models, allowInsecureLan = allowInsecureLan, effortLevels = catalog.efforts)
                         val next = profiles.map { if(it.id == id) updated else it }
                         store.saveProfiles(next); profiles = next
                         notice = "连接设置已保存；已运行终端保留原配置。" + catalogNotice
@@ -1483,11 +1519,12 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         worker.execute {
             try {
                 val key = store.secret(selected.id)
-                val models = GatewayClient.models(selected.gateway, key, selected.modelCatalogUrl, selected.allowInsecureLan)
+                val catalog = GatewayClient.catalog(selected.gateway, key, selected.modelCatalogUrl, selected.allowInsecureLan)
+                val models = catalog.models
                 main.post {
                     val current = profiles.find { it.id == selected.id }
                     if(current == null || current.gateway != selected.gateway || current.modelCatalogUrl != selected.modelCatalogUrl) { loadingModels = false; return@post }
-                    profiles = profiles.map { if (it.id == selected.id) it.copy(models = models) else it }; store.saveProfiles(profiles)
+                    profiles = profiles.map { if (it.id == selected.id) it.copy(models = models, effortLevels = catalog.efforts) else it }; store.saveProfiles(profiles)
                     if (options.profileId == selected.id && options.model.isBlank() && models.isNotEmpty()) {
                         updateOptions(options.copy(model = models[0]))
                     }
@@ -1551,7 +1588,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     fun selectExecutionLocation(value: String) {
         if (remoteScope == "official") remoteScope = "workbench"
         remoteWantedId = ""; remoteAutoRetry = false; remoteConnectionEpoch++; computerDiscovery.cancel()
-        remoteWorkbench = null; remoteMessage = ""; remoteModels = emptyList(); selectedHistory = null
+        remoteWorkbench = null; remoteMessage = ""; remoteCatalog = null; selectedHistory = null
         remoteConnecting = false; remoteLoginId = ""
         when (value) {
             "local-debian" -> { updateOptions(options.copy(executionId = "local")); selectRuntimeEnvironment("debian") }
@@ -1733,6 +1770,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 val client = if (remote != null) "ssh" else if (shell) {
                     when (shellKind) { "debian" -> "debian-shell"; "vm" -> "vm-shell"; else -> "shell" }
                 } else source?.client ?: snapshot.client
+                val effortOptions = ReasoningEffort.options(client, selected?.gateway.orEmpty(), snapshot.model, selected?.effortLevels?.get(snapshot.model))
                 val body = JSONObject().put("client", client)
                     .put("mode", if (remote == null) snapshot.mode else "new").put("workspace", snapshot.workspace)
                     .put("codex_compatibility", snapshot.codexCompatibility)
@@ -1746,7 +1784,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 else if (!shell && selected != null) body.put("profile_id", selected.id).put("model", snapshot.model)
                     .put("gateway", selected.gateway).put("key", store.secret(selected.id))
                     .put("agy_protocol", store.agyProtocol(selected.id))
-                    .put("reasoning_effort", reasoningFor(client, selected.id, snapshot.model))
+                    .put("reasoning_effort", effortOptions.effective(savedEffort(client, selected.id, snapshot.model, selected.gateway, store.agyProtocol(selected.id)) ?: "default"))
                 if (chat) body.put("chat", true)
                 val result = termux.request("/sessions", "POST", body, if (source != null || chat) 15000 else 4000)
                 if (chat) check(result.opt("chat") == true) { "桥接未确认图形会话，请在运行环境中重新连接" }
@@ -1765,6 +1803,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                         }
                 }
                 val terminal = TerminalSession(result.getString("id"), title, remote?.destination ?: snapshot.workspace, client, bridgePort = termux.currentPort, isChat = chat,
+                    effortOptions = effortOptions,
                     localConversation = !chat && remote == null && client == "codex" && result.optBoolean("conversation"))
                 main.post {
                     if (original == null && source != null && selectedHistory == source) updateOptions(options.copy(mode = "new"))

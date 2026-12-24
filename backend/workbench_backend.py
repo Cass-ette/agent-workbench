@@ -131,8 +131,10 @@ def model_catalog(key, gateway, read_models=True, model_catalog_url=""):
     if not read_models:
         return {"models": [], "catalog_notice": "已跳过模型列表读取；Key 和模型尚未验证，请手动填写模型 ID。"}
     try:
-        models = fetch_models(key, gateway, model_catalog_url=model_catalog_url) if model_catalog_url else fetch_models(key, gateway)
-        return {"models": models, "catalog_notice": "" if models else "网关返回了空模型列表，请手动填写模型 ID；实际可用性由客户端请求确认。"}
+        efforts = {}
+        models = fetch_models(key, gateway, model_catalog_url=model_catalog_url, effort_levels=efforts)
+        return {"models": models, "effort_levels": efforts,
+                "catalog_notice": "" if models else "网关返回了空模型列表，请手动填写模型 ID；实际可用性由客户端请求确认。"}
     except ModelCatalogUnavailable:
         return {"models": [], "catalog_notice": "网关未提供模型列表接口；Key 尚未验证，请手动填写模型 ID。"}
 
@@ -1704,7 +1706,7 @@ def catalog_opener(url):
     return build_opener(ProxyHandler({"https": proxy} if proxy else {}), NoModelListRedirect())
 
 
-def fetch_models(key, gateway=None, model_catalog_url=""):
+def fetch_models(key, gateway=None, model_catalog_url="", *, effort_levels=None):
     if gateway is None and not model_catalog_url:
         model_catalog_url = default_model_catalog_url()
     gateway = gateway or gateway_url()
@@ -1744,9 +1746,19 @@ def fetch_models(key, gateway=None, model_catalog_url=""):
         rows = payload.get("data", payload.get("models")) if isinstance(payload, dict) else None
         if not isinstance(rows, list):
             raise RuntimeError("网关没有返回有效模型列表；可取消读取列表后保存并手动填写模型 ID。")
-        return sorted({row.get("id") or row.get("name") for row in rows
-                       if isinstance(row, dict) and isinstance(row.get("id") or row.get("name"), str)
-                       and (row.get("id") or row.get("name")).strip()})
+        models = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            name = row.get("id") or row.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            models.add(name)
+            if effort_levels is not None:
+                levels = agent_reasoning.catalog_levels(row)
+                if levels is not None:
+                    effort_levels[name] = levels
+        return sorted(models)
     raise ModelCatalogUnavailable("网关未提供模型列表接口。")
 
 

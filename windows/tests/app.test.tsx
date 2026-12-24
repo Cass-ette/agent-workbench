@@ -274,6 +274,33 @@ describe("工作会话配置", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "外观" }), { target: { value: "light" } });
     expect(terminalOptions.at(-1)?.theme?.background).toBe("#eff1f5");
   });
+  it("目录声明限制档位，旧选择不传给启动命令，已打开会话保留自己的档位", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const normal = invoke.getMockImplementation()!;
+    const legacyKey = JSON.stringify(["claude", "fixture-profile", models[0]]);
+    localStorage.setItem("reasoning.preferences", JSON.stringify({ [legacyKey]: "medium" }));
+    invoke.mockImplementation(async (cmd: string, args) => {
+      if (cmd === "models_for_profile") return { models, effort_levels: { [models[0]]: ["low", "high", "max"], [models[1]]: [] } };
+      if (cmd === "start_terminal") return { id: "limited", title: "Claude", workspace: "C:\\test-project" };
+      return normal(cmd, args);
+    });
+    const select = await openApp();
+    fireEvent.click(screen.getByText(/更多启动设置/));
+    expect(screen.getByText(/旧选择 medium/)).toBeTruthy();
+    expect(screen.getByRole("slider", { name: /启动默认思考强度/ }).getAttribute("max")).toBe("3");
+    fireEvent.click(screen.getByRole("button", {name: "新建会话"}));
+    await screen.findByRole("tab");
+    expect(invoke.mock.calls.find(([cmd]) => cmd === "start_terminal")?.[1].request.reasoning_effort).toBe("default");
+    fireEvent.change(select, { target: { value: models[1] } });
+    expect(await screen.findByText(/暂无兼容档位/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "思考强度", exact: true }));
+    const dialog = within(screen.getByRole("dialog", { name: "当前会话思考强度" }));
+    expect(dialog.queryByRole("button", { name: "medium" })).toBeNull();
+    fireEvent.change(dialog.getByRole("slider"), {target: {value: "2"}});
+    fireEvent.click(dialog.getByText("填入当前终端"));
+    expect(terminalPaste).toHaveBeenCalledExactlyOnceWith("/effort high");
+  });
+
   it("启动强度按模型保存，当前会话命令保持客户端并且不会自动发送", async () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
     const normalInvoke = invoke.getMockImplementation()!;

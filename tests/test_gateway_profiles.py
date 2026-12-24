@@ -302,6 +302,20 @@ class GatewayProfileTests(unittest.TestCase):
                 BACKEND.fetch_models("dummy", "https://gateway.test")
             self.assertNotIn("private-value", str(error.exception))
 
+    def test_catalog_extracts_only_supported_native_levels_without_an_extra_request(self):
+        payload = {"data": [
+            {"id": "deepseek-v4-pro", "effort": {"supported_levels": ["low", "high", "max"]}},
+            {"id": "manual", "reasoning_effort": "high"},
+            {"id": "objects", "supportedReasoningEfforts": [{"reasoningEffort": "high"}, {"effort": "low"}, "high", "bad\ntext"]},
+            {"id": "empty", "supported_reasoning_efforts": []},
+        ]}
+        with patch.object(BACKEND, "build_opener") as build:
+            build.return_value.open.return_value = io.BytesIO(json.dumps(payload).encode())
+            catalog = BACKEND.model_catalog("dummy", "https://gateway.test")
+            self.assertEqual(build.return_value.open.call_count, 1)
+        self.assertEqual(catalog["effort_levels"], {"deepseek-v4-pro": ["low", "high", "max"],
+                                                   "objects": ["low", "high"], "empty": []})
+
     def test_generic_api_prefixes_are_preserved_for_client_endpoints(self):
         for path in ("", "/v1", "/proxy/v1", "/api/paas/v4", "/tenant/anthropic", "/v2%2Ftenant/v1"):
             with self.subTest(path=path):

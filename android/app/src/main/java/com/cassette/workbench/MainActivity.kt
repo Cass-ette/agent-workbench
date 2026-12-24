@@ -265,7 +265,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                 }
                 OutlinedTextField(value = model.options.workspace, onValueChange = { model.updateOptions(model.options.copy(workspace = it)) }, label = { Text("手机项目目录") }, singleLine = true,
                     modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) model.terminalFocusChanged("", true) })
-                ReasoningEffortSlider(model.startupReasoningEffort, model::setStartupReasoningEffort, "启动默认思考强度")
+                ReasoningEffortSlider(model.startupReasoningEffort, model::setStartupReasoningEffort, "启动默认思考强度", model.startupEffortOptions)
                 Text("按客户端、调用配置和模型分别保存；当前会话使用终端旁的入口调整。", style = MaterialTheme.typography.labelSmall)
                 if (model.options.client == "codex" && model.runtimeEnvironment == "debian") Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = model.options.codexCompatibility, onCheckedChange = { enabled ->
@@ -989,7 +989,7 @@ private fun usageCompact(value: UsageSummary): String = if (value.inputTokens ==
 
 @Composable private fun TerminalPanel(model: WorkbenchModel, session: TerminalSession, modifier: Modifier = Modifier, showTitle: Boolean = false) {
     var reasoningOpen by remember(session.id) { mutableStateOf(false) }
-    var effort by remember(session.id) { mutableStateOf("high") }
+    var effort by remember(session.id) { mutableStateOf("default") }
     var closing by remember { mutableStateOf(false) }
     var terminating by remember { mutableStateOf(false) }
     var attachmentTarget by remember { mutableStateOf("") }
@@ -1023,7 +1023,7 @@ private fun usageCompact(value: UsageSummary): String = if (value.inputTokens ==
     val clipboard = LocalClipboardManager.current
     if(reasoningOpen) AlertDialog(onDismissRequest = { reasoningOpen = false }, title = { Text("当前会话思考强度") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            ReasoningEffortSlider(effort, { effort = it }, "选择思考强度")
+            ReasoningEffortSlider(effort, { effort = it }, "选择思考强度", session.effortOptions)
             Text("明确档位只调整强度，保留模型；客户端默认会打开原生设置。填入后请在 CLI 输入框确认并按回车；由客户端确认生效。", style = MaterialTheme.typography.bodySmall)
             Text(ReasoningEffort.command(session.client, effort).orEmpty(), style = MaterialTheme.typography.labelMedium)
             if(session.client == "codex") Text("Codex 原生目录未收录的第三方模型可能拒绝 /model。若提示 Model unavailable，请设置启动默认强度，再自行结束并按原配置恢复对话；无需创建分支。", style = MaterialTheme.typography.bodySmall)

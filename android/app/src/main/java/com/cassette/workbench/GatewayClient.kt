@@ -6,6 +6,28 @@ import java.net.URL
 
 class GatewayHttpException(val status: Int, message: String) : IllegalStateException(message)
 class ModelCatalogUnavailable : IllegalStateException("网关未提供模型列表接口；Key 尚未验证，请手动填写模型 ID")
+data class ModelCatalog(val models: List<String> = emptyList(), val efforts: Map<String, List<String>> = emptyMap()) {
+    companion object {
+        fun parse(data: JSONObject): ModelCatalog {
+            val rows = data.optJSONArray("data") ?: data.optJSONArray("models") ?: error("网关没有返回有效模型列表；可取消读取列表后保存")
+            val efforts = mutableMapOf<String, List<String>>()
+            val models = (0 until rows.length()).mapNotNull { index ->
+                val row = rows.optJSONObject(index) ?: return@mapNotNull null
+                val id = (row.opt("id") as? String)?.takeIf(String::isNotBlank)
+                    ?: (row.opt("name") as? String)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+                ReasoningEffort.declared(row)?.let { efforts[id] = it }
+                id
+            }.distinct().sorted()
+            return ModelCatalog(models, efforts)
+        }
+
+        fun remote(response: JSONObject): ModelCatalog {
+            // Older Windows desktops wrapped their whole catalog inside `models`.
+            val data = response.optJSONObject("models") ?: response
+            return ModelCatalog(data.getJSONArray("models").strings(), ReasoningEffort.readCatalog(data))
+        }
+    }
+}
 
 object GatewayClient {
     fun json(url: String, key: String, method: String = "GET", body: JSONObject? = null, timeout: Int = 12000, bridge: Boolean = false, includeApiKey: Boolean = true): JSONObject {
@@ -51,7 +73,10 @@ object GatewayClient {
         } finally { connection.disconnect() }
     }
 
-    fun models(gateway: String, key: String, modelCatalogUrl: String = "", allowInsecureLan: Boolean = false): List<String> {
+    fun models(gateway: String, key: String, modelCatalogUrl: String = "", allowInsecureLan: Boolean = false) =
+        catalog(gateway, key, modelCatalogUrl, allowInsecureLan).models
+
+    fun catalog(gateway: String, key: String, modelCatalogUrl: String = "", allowInsecureLan: Boolean = false): ModelCatalog {
         for (url in GatewayPolicy.modelUrls(gateway, modelCatalogUrl, allowInsecureLan)) {
             val data = try { json("$url?limit=1000", key) } catch (cause: GatewayHttpException) {
                 if (cause.status in setOf(401, 403)) {
@@ -62,11 +87,7 @@ object GatewayClient {
                 } else if (cause.status in setOf(404, 405, 501)) continue
                 else throw cause
             }
-            val rows = data.optJSONArray("data") ?: data.optJSONArray("models") ?: error("网关没有返回有效模型列表；可取消读取列表后保存")
-            return (0 until rows.length()).mapNotNull { index ->
-                val row = rows.optJSONObject(index)
-                row?.optString("id")?.takeIf(String::isNotBlank) ?: row?.optString("name")?.takeIf(String::isNotBlank)
-            }.distinct().sorted()
+            return ModelCatalog.parse(data)
         }
         throw ModelCatalogUnavailable()
     }

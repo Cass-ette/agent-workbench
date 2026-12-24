@@ -9,7 +9,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.style.TextOverflow
 import org.json.JSONObject
 
-data class RemoteProfile(val id: String, val name: String)
+data class RemoteProfile(val id: String, val name: String, val gateway: String = "", val catalogUrl: String = "", val protocol: String = "openai")
 data class RemoteTask(
     val id: String, val title: String, val workspace: String, val running: Boolean, val client: String = "",
     val remoteControl: Boolean? = null, val lastActivity: Long? = null, val phase: String = "",
@@ -39,7 +39,9 @@ data class RemoteWorkbench(
             val profiles = value.getJSONArray("profiles")
             val sessions = value.getJSONArray("sessions")
             return RemoteWorkbench(value.getString("platform"), (0 until profiles.length()).map {
-                val row = profiles.getJSONObject(it); RemoteProfile(row.getString("id"), row.getString("name"))
+                val row = profiles.getJSONObject(it); RemoteProfile(row.getString("id"), row.getString("name"),
+                    row.optString("gateway"), row.optString("model_catalog_url"),
+                    value.optJSONObject("agy_protocols")?.optString(row.getString("id"))?.takeIf { it == "genai" } ?: "openai")
             }, (0 until sessions.length()).map {
                 val row = sessions.getJSONObject(it)
                 RemoteTask(row.getString("id"), row.getString("title"), row.getString("workspace"), row.optBoolean("running", true), row.optString("client"),
@@ -87,7 +89,7 @@ data class RemoteWorkbench(
     }
     if (model.remoteScope == "official") Text("沿用电脑工作台已登录的 ChatGPT 账号。需要登录时请在电脑上完成。", style = MaterialTheme.typography.bodySmall)
     if (model.remoteScope == "workbench") {
-        if(remote.capabilities.contains("reasoning-effort")) ReasoningEffortSlider(model.remoteStartupReasoningEffort, model::setRemoteStartupReasoningEffort, "电脑启动默认思考强度")
+        if(remote.capabilities.contains("reasoning-effort")) ReasoningEffortSlider(model.remoteStartupReasoningEffort, model::setRemoteStartupReasoningEffort, "电脑启动默认思考强度", model.remoteEffortOptions)
         OutlinedTextField(value = model.remoteModel, onValueChange = { model.remoteModel = it }, label = { Text("电脑模型 ID") },
             modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) model.terminalFocusChanged("", true) }, singleLine = true)
         Row {

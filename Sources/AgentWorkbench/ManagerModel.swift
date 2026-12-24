@@ -51,6 +51,7 @@ struct ModelResponse: Decodable, Sendable {
     let models: [String]
     let gateway: String?
     var catalog_notice: String? = nil
+    var effort_levels: [String: [String]]? = nil
 }
 
 struct LocalHistoryEntry: Decodable, Identifiable, Equatable {
@@ -216,6 +217,7 @@ private struct AddedProfile: Decodable {
     let model_count: Int
     let models: [String]
     let catalog_notice: String?
+    let effort_levels: [String: [String]]?
 }
 
 private struct RemovedProfile: Decodable {
@@ -358,6 +360,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     let workspace: String
     let sessionMode: SessionMode
     let gateway: String
+    let effortOptions: EffortOptions
     let isGlobal: Bool
     let sourceHistoryRef: String?
     private(set) var namedHistoryRef: String?
@@ -375,7 +378,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     init(client: ClientKind, profile: KeyProfile?, model: String, workspace: String,
          sessionMode: SessionMode, gateway: String, launchSpec: TerminalLaunchSpec,
          isGlobal: Bool = false, sourceHistoryRef: String? = nil, forkSourceRef: String? = nil, customTitle: String? = nil, permissions: String = "系统 CLI 权限",
-         interactiveChat: Bool = false) {
+         interactiveChat: Bool = false, effortOptions: EffortOptions? = nil) {
+        self.effortOptions = effortOptions ?? EffortOptions(client: client, gateway: gateway, model: model)
         id = launchSpec.id
         self.client = client
         profileID = profile?.id ?? "global"
@@ -443,7 +447,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         return TerminalSession(client: .codex, profile: profile, model: model, workspace: workspace,
                                sessionMode: .resume, gateway: gateway, launchSpec: spec,
                                sourceHistoryRef: history.history_ref, customTitle: customTitle ?? history.title,
-                               permissions: permissions)
+                               permissions: permissions, effortOptions: effortOptions)
     }
 }
 
@@ -779,21 +783,26 @@ final class ManagerModel: ObservableObject {
     @Published var archivingHistoryRef = ""
     @Published private var reasoningPreferences: [String: String] = [:]
     private var reasoningDefaults = UserDefaults.standard
+    private func effortOptions(_ client: ClientKind, _ profile: KeyProfile?, _ gateway: String, _ model: String) -> EffortOptions {
+        let declared = modelCatalog.entry(profile: profile?.id ?? "", gateway: gateway, catalogURL: profile?.model_catalog_url ?? "").effortLevels?[model]
+        return EffortOptions(client: client, gateway: gateway, model: model, declared: declared)
+    }
+    var selectedEffortOptions: EffortOptions { effortOptions(activeClient, selectedProfile, gateway, selectedModel) }
     var selectedReasoningEffort: String {
-        get { reasoningEffort(client: activeClient, profile: selectedProfileID, model: selectedModel) }
+        get { reasoningEffort(client: activeClient, profile: selectedProfileID, model: selectedModel, gateway: gateway, protocolName: agyProtocol) }
         set {
-            guard ReasoningEffort.levels.contains(newValue) else { return }
-            reasoningPreferences[ReasoningEffort.key(client: activeClient, profile: selectedProfileID, model: selectedModel)] = newValue
+            guard selectedEffortOptions.levels.contains(newValue) else { return }
+            reasoningPreferences[ReasoningEffort.key(client: activeClient, profile: selectedProfileID, model: selectedModel, gateway: gateway, agyProtocol: agyProtocol)] = newValue
             reasoningDefaults.set(reasoningPreferences, forKey: "reasoning.preferences")
         }
     }
-    private func reasoningEffort(client: ClientKind, profile: String, model: String) -> String {
-        let value = reasoningPreferences[ReasoningEffort.key(client: client, profile: profile, model: model)] ?? "default"
+    private func reasoningEffort(client: ClientKind, profile: String, model: String, gateway: String, protocolName: String = "openai") -> String {
+        let value = reasoningPreferences[ReasoningEffort.key(client: client, profile: profile, model: model, gateway: gateway, agyProtocol: protocolName)] ?? "default"
         return ReasoningEffort.levels.contains(value) ? value : "default"
     }
     func insertReasoningCommand(sessionID: UUID, level: String) {
         guard selectedTerminalID == sessionID, let session = selectedTerminal, session.isRunning,
-              let command = ReasoningEffort.command(client: session.client, level: level),
+              session.effortOptions.levels.contains(level), let command = ReasoningEffort.command(client: session.client, level: level),
               session.control.insertNativeCommand(command) else { setError("请选择仍在运行的目标终端。"); return }
         statusMessage = "已填入 \(command)；请确认输入框内容后按回车，生效情况由 CLI 确认。"
         isStatusError = false
@@ -907,7 +916,7 @@ final class ManagerModel: ObservableObject {
         if op == "state" {
             return ["schema": 1, "platform": "macos", "clients": ClientKind.allCases.map(\.rawValue), "capabilities": ["sessions", "observe", "conversation", "conversation-send", "conversation-file-v1", "chat-v1", "chat-attachments-v1", "launch", "system-cli", "official-codex", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
                     "profiles": profiles.map { ["id": $0.id, "name": $0.name, "gateway": $0.gateway ?? defaultGateway, "model_catalog_url": $0.model_catalog_url ?? ""] },
-                    "workspace": workspace, "workspaces": workspaces, "client": activeClient.rawValue,
+                    "workspace": workspace, "workspaces": workspaces, "client": activeClient.rawValue, "agy_protocols": agyProtocols.filter { profiles.map(\.id).contains($0.key) },
                     "profile_id": selectedProfileID, "model": selectedModel,
                     "permissions": Dictionary(uniqueKeysWithValues: ClientKind.allCases.map { ($0.rawValue, agentPermissions?.mode(for: $0).rawValue ?? "unreviewed") }),
                     "sessions": terminalSessions.map(remoteSessionRow)] as [String: Any]
@@ -1368,6 +1377,12 @@ final class ManagerModel: ObservableObject {
             defaultGateway = state.gateway
             gateway = state.gateway
             profiles = state.profiles
+            let gateways = Dictionary(profiles.map { ($0.id, $0.gateway ?? state.gateway) }, uniquingKeysWith: { first, _ in first })
+            let scoped = ReasoningEffort.scoped(reasoningPreferences, gateways: gateways, protocols: agyProtocols)
+            if scoped != reasoningPreferences {
+                reasoningPreferences = scoped
+                reasoningDefaults.set(scoped, forKey: "reasoning.preferences")
+            }
             workspaces = state.workspaces
 
             let last = state.last_launch
@@ -1515,7 +1530,7 @@ final class ManagerModel: ObservableObject {
             if selectedModel.isEmpty {
                 selectedModel = models.first ?? ""
             }
-            modelCatalog.remember(profile: profileID, gateway: gateway, catalogURL: requestCatalogURL, selected: selectedModel, models: models)
+            modelCatalog.remember(profile: profileID, gateway: gateway, catalogURL: requestCatalogURL, selected: selectedModel, models: models, effortLevels: response.effort_levels ?? [:])
             isUsingCachedModels = fetched.isEmpty && !models.isEmpty
             isLoadingModels = false
             statusMessage = modelLoadError.isEmpty ? "\(models.count) 个可用模型" : modelLoadError
@@ -1549,7 +1564,7 @@ final class ManagerModel: ObservableObject {
             selectedModel = models.first ?? ""
             modelLoadError = added.catalog_notice ?? ""
             isUsingCachedModels = false
-            modelCatalog.remember(profile: added.id, gateway: gateway, catalogURL: selectedProfile?.model_catalog_url ?? "", selected: selectedModel, models: models)
+            modelCatalog.remember(profile: added.id, gateway: gateway, catalogURL: selectedProfile?.model_catalog_url ?? "", selected: selectedModel, models: models, effortLevels: added.effort_levels ?? [:])
             resetPricing()
             addProfileStatus = "已保存；" + (modelLoadError.isEmpty ? "找到 \(added.model_count) 个模型，未发起推理。" : modelLoadError)
             statusMessage = addProfileStatus
@@ -2189,7 +2204,8 @@ final class ManagerModel: ObservableObject {
         let permissions = agentPermissions.mode(for: client)
         var backendArguments = [backend.scriptURL.path, action, "--workspace", directory,
                                 "--permission-mode", permissions.rawValue]
-        let requestedEffort = effort ?? reasoningEffort(client: client, profile: profile.id, model: model)
+        let options = effortOptions(client, profile, targetGateway, model)
+        let requestedEffort = options.effective(effort ?? reasoningEffort(client: client, profile: profile.id, model: model, gateway: targetGateway))
         if requestedEffort != "default" { backendArguments += ["--reasoning-effort", requestedEffort] }
         if !original {
             backendArguments += ["--profile-id", profile.id, "--model", model,
@@ -2221,7 +2237,7 @@ final class ManagerModel: ObservableObject {
                                       workspace: directory, sessionMode: mode, gateway: targetGateway,
                                       launchSpec: launch, sourceHistoryRef: original ? history?.history_ref : nil,
                                       forkSourceRef: original ? nil : history?.history_ref, customTitle: original ? history?.title : nil,
-                                      permissions: permissions.label(for: client), interactiveChat: chat)
+                                      permissions: permissions.label(for: client), interactiveChat: chat, effortOptions: options)
         if chat && !startChat(session) { return }
         terminalSessions.append(session)
         selectTerminal(session.id)
@@ -2257,7 +2273,7 @@ final class ManagerModel: ObservableObject {
         if let sourceEntry {
             args += ["--fork-history", "--history-ref", sourceEntry.history_ref, "--session-id", sourceEntry.sessionID]
         }
-        let effort = requestedEffort ?? reasoningEffort(client: .agy, profile: profile.id, model: model)
+        let effort = effortOptions(.agy, profile, targetGateway, model).effective(requestedEffort ?? reasoningEffort(client: .agy, profile: profile.id, model: model, gateway: targetGateway, protocolName: protocolName))
         if effort != "default" { args += ["--reasoning-effort", effort] }
         let source = ProcessInfo.processInfo.environment
         let environment = ["HOME=\(NSHomeDirectory())", "PATH=\(source["PATH"] ?? "/usr/bin:/bin")",
@@ -2268,7 +2284,8 @@ final class ManagerModel: ObservableObject {
         let session = TerminalSession(client: .agy, profile: profile, model: model, workspace: directory,
                                       sessionMode: entry == nil && sourceEntry == nil ? .new : .resume, gateway: targetGateway, launchSpec: launch,
                                       sourceHistoryRef: entry?.history_ref, forkSourceRef: sourceEntry?.history_ref,
-                                      customTitle: entry?.title, permissions: permissions.label(for: .agy))
+                                      customTitle: entry?.title, permissions: permissions.label(for: .agy),
+                                      effortOptions: effortOptions(.agy, profile, targetGateway, model))
         terminalSessions.append(session)
         selectTerminal(session.id)
         statusMessage = "正在使用「\(profile.name)」启动 Antigravity。"

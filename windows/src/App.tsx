@@ -30,8 +30,8 @@ import {
 } from "lucide-react";
 import "@xterm/xterm/css/xterm.css";
 import "./App.css";
-import { CurrentReasoningDialog, ReasoningSlider, effortKey, readEffortPreferences } from "./ReasoningEffort";
-import type { Effort } from "./ReasoningEffort";
+import { CurrentReasoningDialog, ReasoningSlider, effortKey, readEffortPreferences, effectiveEffort, effortOptions, scopeEffortPreferences } from "./ReasoningEffort";
+import type { Effort, EffortOptions } from "./ReasoningEffort";
 import { UsageStatus } from "./UsagePanel";
 import { WorkbenchUpdate } from "./WorkbenchUpdate";
 import { SSHConnection } from "./SSHConnection";
@@ -73,7 +73,8 @@ interface AppStateResponse {
   config_path: string;
 }
 
-interface ModelCatalog { models: string[]; catalog_notice?: string; }
+interface ModelCatalog { models: string[]; catalog_notice?: string; effort_levels?: Record<string, string[]>; }
+const catalogScope = (p: KeyProfile) => JSON.stringify([p.id, p.gateway, p.model_catalog_url ?? ""]);
 interface AddProfileResponse extends ModelCatalog { profile: KeyProfile; }
 
 interface TerminalInfo {
@@ -118,6 +119,7 @@ interface HistoryProject {
 }
 
 interface Session extends TerminalInfo {
+  effortOptions?: EffortOptions;
   client: ClientKind;
   model: string;
   profileName: string;
@@ -151,7 +153,11 @@ const emptyConfig: AppConfig = {
 function App() {
   const appearance = useAppearance();
   const [effortPreferences, setEffortPreferences] = useState(readEffortPreferences);
-  const [reasoningTarget, setReasoningTarget] = useState<{ id: string; client: "codex" | "claude" } | null>(null);
+  const [reasoningTarget, setReasoningTarget] = useState<{ id: string; client: "codex" | "claude"; options: EffortOptions } | null>(null);
+  const [effortCatalogs, setEffortCatalogs] = useState<Record<string, Record<string, string[]>>>({});
+  function rememberEfforts(profile: KeyProfile, catalog: ModelCatalog) {
+    setEffortCatalogs(current => ({ ...current, [catalogScope(profile)]: catalog.effort_levels ?? {} }));
+  }
   const [agyProtocols, setAgyProtocols] = useState<Record<string, AgyProtocol>>({});
   const [showTools, setShowTools] = useState(false);
   const [agentPermissions, setAgentPermissions] = useState(readAgentPermissions);
@@ -234,9 +240,18 @@ function App() {
       setError(errorMessage(cause));
     });
   }
-  const startupEffort = effortPreferences[effortKey(config.client, config.selected_profile_id, config.model)] ?? "default";
+  function reasoningFor(client: ClientKind, profile: KeyProfile | undefined, model: string, protocol?: AgyProtocol) {
+    const id = profile?.id ?? "";
+    const key = effortKey(client, id, model, profile?.gateway, protocol);
+    const saved = effortPreferences[key] ?? "default";
+    const options = effortOptions(client, profile?.gateway ?? "", model, profile ? effortCatalogs[catalogScope(profile)]?.[model] : undefined);
+    return { key, saved, options, value: effectiveEffort(options, saved) };
+  }
+  const startup = reasoningFor(config.client, selectedProfile, config.model, agyProtocol);
+  const startupEffort = startup.value;
   function setStartupEffort(value: Effort) {
-    const next = { ...effortPreferences, [effortKey(config.client, config.selected_profile_id, config.model)]: value };
+    if (!startup.options.levels.includes(value)) return;
+    const next = { ...effortPreferences, [startup.key]: value };
     try { window.localStorage.setItem("reasoning.preferences", JSON.stringify(next)); setEffortPreferences(next); }
     catch { setError("无法保存思考强度设置，请重试。"); }
   }
@@ -294,7 +309,14 @@ function App() {
           ...response.config,
           client: official ? "codex" : clients.includes(response.config.client) ? response.config.client : "claude",
         });
-        setAgyProtocols((response.config as AppConfig & { agy_protocols?: Record<string, AgyProtocol> }).agy_protocols ?? {});
+        const protocols = (response.config as AppConfig & { agy_protocols?: Record<string, AgyProtocol> }).agy_protocols ?? {};
+        setAgyProtocols(protocols);
+        const scoped = scopeEffortPreferences(effortPreferences, response.config.profiles, protocols);
+        if (JSON.stringify(scoped) !== JSON.stringify(effortPreferences)) {
+          setEffortPreferences(scoped);
+          try { localStorage.setItem("reasoning.preferences", JSON.stringify(scoped)); }
+          catch { setError("无法保存思考强度设置，请重试。"); }
+        }
         setConfigPath(response.config_path);
       })
       .catch((cause: unknown) => setError(errorMessage(cause)))
@@ -444,6 +466,7 @@ function App() {
     const added = addedCatalog.current;
     if (added?.id === selectedProfile.id && added.reload === modelReload) {
       setModels(added.catalog.models);
+      rememberEfforts(selectedProfile, added.catalog);
       setCatalogNotice(added.catalog.catalog_notice ?? "");
       setModelLoadError("");
       setIsLoadingModels(false);
@@ -456,6 +479,7 @@ function App() {
       .then((catalog) => {
         if (cancelled) return;
         const items = catalog.models;
+        rememberEfforts(selectedProfile, catalog);
         setCatalogNotice(catalog.catalog_notice ?? "");
         setModels((previous) => items.length ? items : previous);
         setConfig((current) => ({
@@ -557,6 +581,8 @@ function App() {
     starting.current = true;
     setIsStarting(true);
     try {
+      const reasoning = reasoningFor(client, original ? config.profiles.find(p => p.id === original.profile_id) : selectedProfile,
+        model, original ? original.agy_protocol : agyProtocol);
       const info = await invoke<TerminalInfo>("start_terminal", {
         request: {
           profile_id: useOfficial ? officialProfile : original ? "" : selectedProfile?.id,
@@ -571,8 +597,7 @@ function App() {
           history_action: original ? "original" : source ? "fork" : undefined,
           permission_mode: agentPermissions?.[client] ?? "restricted",
           agy_protocol: client === "agy" ? (original ? original.agy_protocol : agyProtocol) : undefined,
-          reasoning_effort: useOfficial ? "default" : effortPreferences[effortKey(client, original?.profile_id ?? config.selected_profile_id,
-            original?.configured_model ?? original?.model ?? model)] ?? "default",
+          reasoning_effort: useOfficial || original?.scope === "global" ? "default" : reasoning.value,
         },
       });
       if (chat && info.chat !== true) throw new Error("工作台未确认图形对话，请检查版本。");
@@ -580,6 +605,7 @@ function App() {
         ...info,
         client,
         model,
+        effortOptions: useOfficial || original?.scope === "global" ? undefined : reasoning.options,
         profileName,
         official: useOfficial,
         mode,
@@ -1046,7 +1072,7 @@ function App() {
                     </select>
                   </label> : <small>{config.client === "codex" ? "Codex 使用 Responses 接口。" : "Claude 使用 Messages 接口。"}</small>}
                 </div>
-                <ReasoningSlider value={startupEffort} onChange={setStartupEffort} label="启动默认思考强度" />
+                <ReasoningSlider value={startup.saved} options={startup.options} onChange={setStartupEffort} label="启动默认思考强度" />
               </div>
             </details>}
             <div className="setup-footnote">
@@ -1086,7 +1112,8 @@ function App() {
                   </button>}
                 {activeSession && activeSession.client !== "agy" && !activeSession.chat && !activeSession.conversation && activeSession.exitCode === null &&
                   <button className="secondary-button" onClick={() => {
-                    if (activeSession.client !== "agy") setReasoningTarget({ id: activeSession.id, client: activeSession.client });
+                    if (activeSession.client !== "agy") setReasoningTarget({ id: activeSession.id, client: activeSession.client,
+                      options: activeSession.effortOptions ?? effortOptions(activeSession.client, "", activeSession.model) });
                   }}>思考强度</button>}
                 {activeSession && !activeSession.chat && activeSession.exitCode === null && (
                   <button className="icon-button stop-button" title="停止并关闭此终端" disabled={closingIds.includes(activeSession.id)} onClick={() => closeSession(activeSession)}><Square size={13} fill="currentColor" /></button>
@@ -1218,7 +1245,7 @@ function App() {
             if (canReceiveInput(id)) terminalRefs.current.get(id)?.focus?.();
           });
         }} />}
-      {reasoningTarget && <CurrentReasoningDialog client={reasoningTarget.client} close={() => setReasoningTarget(null)} insert={(command) => {
+      {reasoningTarget && <CurrentReasoningDialog client={reasoningTarget.client} options={reasoningTarget.options} close={() => setReasoningTarget(null)} insert={(command) => {
         const session = sessionsRef.current.find((item) => item.id === reasoningTarget.id);
         const terminal = terminalRefs.current.get(reasoningTarget.id);
         if (!canReceiveInput(reasoningTarget.id) || !session || !terminal) {
@@ -1296,6 +1323,7 @@ function App() {
             profile_id: editingConnection.id, gateway, model_catalog_url, read_models,
           } });
           const selected = config.selected_profile_id === response.profile.id;
+          rememberEfforts(response.profile, response);
           if (selected) {
             addedCatalog.current = { id: response.profile.id, reload: modelReload, catalog: response };
             setModels(response.models); setCatalogNotice(response.catalog_notice ?? ""); setModelLoadError("");
@@ -1320,6 +1348,7 @@ function App() {
               model: response.models[0] ?? "",
             }));
             setModels(response.models);
+            rememberEfforts(response.profile, response);
             setCatalogNotice(response.catalog_notice ?? "");
             setModelQuery("");
             setShowProfileDialog(false);

@@ -5,6 +5,18 @@ import re
 LEVELS = ("low", "medium", "high", "xhigh", "max")
 
 
+def catalog_levels(row):
+    """None means unknown. An explicit list can have no CLI-compatible values."""
+    effort = row.get("effort")
+    for values in (effort.get("supported_levels") if isinstance(effort, dict) else None,
+                   row.get("supported_reasoning_efforts"), row.get("supportedReasoningEfforts"),
+                   row.get("reasoning_efforts")):
+        if isinstance(values, list):
+            names = [v.get("effort", v.get("reasoningEffort")) if isinstance(v, dict) else v for v in values]
+            return [level for level in LEVELS if level in names]
+    return None
+
+
 def normalize(value):
     if value in (None, "", "default"):
         return ""

@@ -1,26 +1,26 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.44 测试版（Pre-release）\n\n## 三端测试版 · 客户端安装进度与断线重试\n\n- 本测试版可下载安装。Mac 和 Windows 的「更新与客户端」会分别显示 Codex、Claude Code、Antigravity 的安装包大小、下载百分比、校验和版本验证进度。\n- 桌面端遇到短暂网络中断时最多自动重试两次，官方源支持时从断点续传。失败原因显示在对应组件下方，其余所选组件继续安装，最后可单独重试失败项。\n- Android 的 Debian 和 Linux VM 安装页逐项显示检查、下载与安装、版本验证和就绪状态。安装失败时保留出错阶段，可展开日志排查。\n\n升级保留配置、Key、历史和运行环境。建议等任务结束后覆盖升级。Mac 未经 Apple 公证，Windows 未做商业代码签名。\n\n\n源码提交：d870baac97ffc8c08409475a36331c0ef8b83a0b",
+  "notes": "1.2.0-beta.45 测试版（Pre-release）\n\n## 桌面测试版 · 修复网关代理连接\n\n- 本测试版（Pre-release）可下载安装。Windows 和 Mac 修复了系统代理已开启、工作台却直连网关导致模型列表超时的问题。\n- 查询模型列表和新启动的工作台配置会话优先使用已有代理环境变量，否则读取系统手动设置的 HTTPS 代理。本机回环网关仍直连。\n- 更新后可直接刷新模型列表，无需重新添加调用配置。正在运行的终端不会自动切换线路。Android 沿用上次测试版。\n\n升级保留配置、Key、历史和运行环境。建议等任务结束后覆盖升级。Mac 未经 Apple 公证，Windows 未做商业代码签名。\n\n\n源码提交：f13df06c4d8b23424ea3cca13ea89f2a43f54d77",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-50498745663-2/Agent-Workbench-macos-universal-1.2.0-beta.44.zip",
-      "size": 134314380,
-      "sha256": "c2ff9cba7767b408016d402d5e884a637562a85fd36691183d0600d53cc6d5b8",
-      "release_version": "1.2.0-beta.44"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51530029458-2/Agent-Workbench-macos-universal-1.2.0-beta.45.zip",
+      "size": 134314954,
+      "sha256": "1be34a698cc7f11acf64df9e05697b5f6906b6f292c6baff4474ae124ac71e2b",
+      "release_version": "1.2.0-beta.45"
     },
     {
       "platform": "windows",
       "arch": "x64",
       "channel": "preview",
-      "version": "0.1.105",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-50498745663-2/Agent-Workbench-windows-x64-1.2.0-beta.44-setup.exe",
-      "size": 28097716,
-      "sha256": "efc2beab7e47abd72a66938d601dc3e3f614ebc6833575b3c302196236d73f87",
-      "release_version": "1.2.0-beta.44"
+      "version": "0.1.106",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51530029458-2/Agent-Workbench-windows-x64-1.2.0-beta.45-setup.exe",
+      "size": 28105741,
+      "sha256": "bb7f44cf9de1f0b3ae5707786d621d4571784e56af36f5692e96fe2e89abf7f2",
+      "release_version": "1.2.0-beta.45"
     },
     {
       "platform": "android",

@@ -12,12 +12,15 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+import urllib.request as urlrequest
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -54,6 +57,15 @@ DEFAULT_MODEL = "kimi-for-coding-highspeed"
 GATEWAY_CONFIG = TEST_ROOT / "gateway.json"
 
 
+def is_loopback(host):
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def normalize_gateway(value):
     value = value.strip().rstrip("/")
     parsed = urlparse(value)
@@ -68,13 +80,7 @@ def normalize_gateway(value):
     if not parsed.hostname or port == 0 or any(c.isspace() or ord(c) < 32 for c in value) or "\\" in value:
         raise RuntimeError("网关地址格式无效。")
     path = parsed.path.rstrip("/")
-    host = (parsed.hostname or "").lower()
-    loopback = host == "localhost"
-    try:
-        loopback = loopback or ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        ...
-    if parsed.scheme == "http" and not loopback:
+    if parsed.scheme == "http" and not is_loopback(parsed.hostname):
         raise RuntimeError("远程网关必须使用 HTTPS，避免下游调用 Key 明文传输。")
     if path == "/v1":
         value = value[:-3]
@@ -572,6 +578,7 @@ def run_agy(arguments):
         command, gateway_env = launch_options(gateway, protocol, arguments.model, read_profile_key(profile),
                                                    arguments.agy_permission, agent_reasoning.normalize(arguments.reasoning_effort))
         environment.update(gateway_env)
+        apply_gateway_network(environment, gateway)
         session_id = str(uuid.UUID(arguments.session_id)) if arguments.session_id else None
         if arguments.fork_history:
             source = next((r for r in local_agy_rows(workspace)
@@ -678,21 +685,49 @@ def local_network_bypass(environment):
     return ",".join(dict.fromkeys(entries))
 
 
-def codex_environment(home, key):
+GATEWAY_PROXY_VARIABLES = ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+
+
+def gateway_proxy(url, environment):
+    target = urlparse(url)
+    if target.scheme != "https" or not target.hostname or is_loopback(target.hostname):
+        return None
+    bypass = local_network_bypass(environment)
+    if "*" in bypass.split(",") or urlrequest.proxy_bypass_environment(target.netloc, {"no": bypass}):
+        return None
+    for name in GATEWAY_PROXY_VARIABLES:
+        if environment.get(name):
+            return environment[name]
+    # urllib.getproxies() ignores macOS settings even when only NO_PROXY is set.
+    system = getattr(urlrequest, "getproxies_macosx_sysconf", None)
+    if system is not None:
+        proxy = system().get("https")
+        if proxy and not urlrequest.proxy_bypass_macosx_sysconf(target.hostname):
+            return proxy
+    return None
+
+
+def apply_gateway_network(environment, gateway):
+    proxy = gateway_proxy(gateway, environment)
+    if proxy and not any(environment.get(k) for k in GATEWAY_PROXY_VARIABLES):
+        environment["HTTPS_PROXY"] = proxy
+    bypass = local_network_bypass(environment)
+    environment.update(NO_PROXY=bypass, no_proxy=bypass)
+
+
+def codex_environment(home, key, gateway=""):
     migrate_codex_database_paths(home)
     """Child environment for Codex: the workbench key under its own name, nothing else."""
     environment = dict(os.environ)
     for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_SQLITE_HOME", "CODEX_HOME",
                  "WORKBENCH_GATEWAY_KEY", "CCH_API_KEY"):
         environment.pop(name, None)
-    bypass = local_network_bypass(environment)
+    apply_gateway_network(environment, gateway)
     environment.update({
         "CODEX_HOME": str(home),
         "WORKBENCH_GATEWAY_KEY": key,
         # Older isolated Codex homes may still name the provider key CCH_API_KEY.
         "CCH_API_KEY": key,
-        "NO_PROXY": bypass,
-        "no_proxy": bypass,
     })
     return environment
 
@@ -1422,7 +1457,7 @@ def launch_history(history_ref, session_id, client, profile_id, model, workspace
         if client == "codex":
             if not same_config:
                 codex_config(profile_id, model, gateway, workspace, branch_home=home, reasoning_effort=reasoning_effort)
-            environment = codex_environment(home, key)
+            environment = codex_environment(home, key, gateway)
             command = build_codex_command(model, workspace, "resume", session_id, fork_history=not same_config,
                                           permission_mode=permission_mode, reasoning_effort=reasoning_effort)
             command += tool_args(home, "codex") or []
@@ -1473,7 +1508,7 @@ def launch_codex_profile(profile_id, model, workspace_value, session_mode, gatew
                               fingerprint=history_module().key_fingerprint(key), reasoning_effort=reasoning_effort)
     remember_workspace(workspace)
     save_last_launch(profile, model, workspace, session_mode, "codex", MANAGER_LAST_LAUNCH)
-    environment = codex_environment(codex_home, key)
+    environment = codex_environment(codex_home, key, gateway)
     command = build_codex_command(model, workspace, session_mode, permission_mode=permission_mode, reasoning_effort=reasoning_effort)
     command += tool_args(codex_home, "codex") or []
     if chat:
@@ -1662,13 +1697,20 @@ def close_http_error(exc):
         exc.close()
 
 
+def catalog_opener(url):
+    proxy = gateway_proxy(url, os.environ)
+    if proxy and "://" in proxy and not proxy.lower().startswith("http://"):
+        raise RuntimeError("模型列表需要 HTTP 代理，请检查 HTTPS_PROXY 或系统代理设置。")
+    return build_opener(ProxyHandler({"https": proxy} if proxy else {}), NoModelListRedirect())
+
+
 def fetch_models(key, gateway=None, model_catalog_url=""):
     if gateway is None and not model_catalog_url:
         model_catalog_url = default_model_catalog_url()
     gateway = gateway or gateway_url()
     headers = {"User-Agent": "agent-workbench-metadata/1.0"}
-    opener = build_opener(ProxyHandler({}), NoModelListRedirect())
     for url in gateway_model_urls(gateway, model_catalog_url):
+        opener = catalog_opener(url)
         try:
             try:
                 response = opener.open(Request(url + "?limit=1000", headers={
@@ -1688,8 +1730,15 @@ def fetch_models(key, gateway=None, model_catalog_url=""):
             if 300 <= exc.code < 400:
                 raise RuntimeError("模型列表接口要求重定向，请填写服务的最终地址。") from None
             raise RuntimeError("网关模型列表读取失败：HTTP " + str(exc.code)) from None
-        except (URLError, TimeoutError, OSError):
-            raise RuntimeError("无法连接网关，请检查地址、网络和服务状态。") from None
+        except (URLError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, TimeoutError):
+                raise RuntimeError("连接网关超时，请检查网络和 HTTPS 代理设置。") from None
+            if isinstance(reason, socket.gaierror):
+                raise RuntimeError("无法解析网关或代理域名，请检查地址和 DNS。") from None
+            if isinstance(reason, ssl.SSLError):
+                raise RuntimeError("网关 TLS 连接失败，请检查证书和 HTTPS 代理设置。") from None
+            raise RuntimeError("无法连接网关，请检查地址、网络、代理和服务状态。") from None
         except (ValueError, TypeError):
             raise RuntimeError("模型列表不是预期的 JSON，请检查网关地址。") from None
         rows = payload.get("data", payload.get("models")) if isinstance(payload, dict) else None
@@ -1734,7 +1783,7 @@ def build_launch(key, model, smoke=False, workspace=None, session_mode="new", ga
             environment.pop(name, None)
     environment.pop("MAX_THINKING_TOKENS", None)
     environment.pop("CLAUDE_CODE_EFFORT_LEVEL", None)
-    bypass = local_network_bypass(environment)
+    apply_gateway_network(environment, gateway)
     environment.update({
         "CLAUDE_CONFIG_DIR": str(config_dir or CONFIG_DIR),
         "ANTHROPIC_BASE_URL": gateway_claude_base(gateway),
@@ -1748,8 +1797,6 @@ def build_launch(key, model, smoke=False, workspace=None, session_mode="new", ga
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
         "DISABLE_AUTOUPDATER": "1",
-        "NO_PROXY": bypass,
-        "no_proxy": bypass,
     })
     settings = config_dir / "settings.json" if isolated_branch else SETTINGS
     mcp = '{"mcpServers":{}}' if isolated_branch else str(EMPTY_MCP)

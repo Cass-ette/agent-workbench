@@ -22,6 +22,7 @@ mod usage;
 mod updates;
 mod desktop_clients;
 pub mod tools;
+use hyper_util::client::proxy::matcher::Matcher;
 use keyring::Entry;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use reqwest::{Client, Url};
@@ -391,6 +392,12 @@ fn write_config(path: &Path, config: &AppConfig) -> Result<(), String> {
     fs::rename(temporary, path).map_err(|error| format!("保存配置失败：{error}"))
 }
 
+fn loopback_gateway(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    host.eq_ignore_ascii_case("localhost")
+        || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|address| address.is_loopback())
+}
+
 fn normalize_gateway(value: &str) -> Result<String, String> {
     let mut url = Url::parse(value.trim()).map_err(|_| "网关地址格式无效".to_string())?;
     if !matches!(url.scheme(), "http" | "https")
@@ -404,14 +411,7 @@ fn normalize_gateway(value: &str) -> Result<String, String> {
     if value.trim().chars().any(|c| c.is_whitespace() || c.is_control()) || value.contains('\\') || url.port() == Some(0) {
         return Err("网关地址格式无效".into());
     }
-    let host = url.host_str().unwrap_or_default();
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .map(|address| address.is_loopback())
-            .unwrap_or(false);
-    if url.scheme() == "http" && !loopback {
+    if url.scheme() == "http" && !loopback_gateway(&url) {
         return Err("远程网关必须使用 HTTPS".into());
     }
     let path = url.path().trim_end_matches('/').to_string();
@@ -453,20 +453,61 @@ fn gateway_model_urls(gateway: &str, model_catalog_url: &str) -> Result<Vec<Stri
     Ok(urls)
 }
 
-async fn fetch_model_catalog_at(gateway: &str, key: &str, model_catalog_url: &str) -> Result<ModelCatalog, String> {
-    let urls = gateway_model_urls(gateway, model_catalog_url)?;
-    let client = Client::builder()
+// The CLI processes don't necessarily read Windows' Internet Settings themselves.
+// Use the same matcher as reqwest, without replacing an explicit environment proxy.
+fn matched_gateway_proxy(gateway: &str, matcher: &Matcher) -> Option<String> {
+    let url = Url::parse(gateway).ok()?;
+    if url.scheme() != "https" || loopback_gateway(&url) { return None; }
+    let proxy = matcher.intercept(&url.as_str().parse().ok()?)?;
+    if proxy.basic_auth().is_some() || proxy.raw_auth().is_some() { return None; }
+    Some(proxy.uri().to_string())
+}
+
+fn explicit_gateway_proxy() -> Option<String> {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"].into_iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
+}
+
+fn gateway_system_proxy(gateway: &str) -> Option<String> {
+    if explicit_gateway_proxy().is_some() { return None; }
+    matched_gateway_proxy(gateway, &Matcher::from_system())
+}
+
+fn catalog_client(endpoint: &str) -> Result<Client, String> {
+    let url = Url::parse(endpoint).map_err(|_| "模型目录地址无效")?;
+    let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("agent-workbench/0.1")
-        .timeout(Duration::from_secs(15))
-        .build().map_err(|_| "无法创建网关连接".to_string())?;
+        .timeout(Duration::from_secs(15));
+    if loopback_gateway(&url) {
+        builder = builder.no_proxy();
+    } else if let Some(value) = explicit_gateway_proxy() {
+        // Otherwise the OS HTTPS setting would take precedence over ALL_PROXY.
+        let proxy = reqwest::Proxy::https(value).map_err(|_| "网关代理地址无效，请检查 HTTPS_PROXY 或 ALL_PROXY")?;
+        builder = builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_env()));
+    }
+    builder.build().map_err(|_| "无法创建网关连接".to_string())
+}
+
+fn catalog_connection_error(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        "连接网关超时，请检查网络和 HTTPS 代理设置".into()
+    } else {
+        "连接网关失败，请检查地址、网络、代理和服务状态".into()
+    }
+}
+
+async fn fetch_model_catalog_at(gateway: &str, key: &str, model_catalog_url: &str) -> Result<ModelCatalog, String> {
+    let urls = gateway_model_urls(gateway, model_catalog_url)?;
+    // An explicit catalog can be local even when the inference API is remote.
+    let client = catalog_client(&urls[0])?;
     for url in urls {
         let mut response = client.get(format!("{url}?limit=1000"))
             .header("x-api-key", key).header("anthropic-version", "2023-06-01")
-            .send().await.map_err(|_| "连接网关失败，请检查地址、网络和服务状态".to_string())?;
+            .send().await.map_err(catalog_connection_error)?;
         if matches!(response.status().as_u16(), 401 | 403) {
             response = client.get(&url).bearer_auth(key).send().await
-                .map_err(|_| "连接网关失败，请检查地址、网络和服务状态".to_string())?;
+                .map_err(catalog_connection_error)?;
         }
         let status = response.status();
         if matches!(status.as_u16(), 404 | 405 | 501) { continue; }
@@ -874,9 +915,11 @@ fn start_terminal_inner(
         return Err("无法确认原 Key 或网关仍可用，可从当前项目的历史创建分支。".into());
     }
     let needs_fork = source.is_some() && (force_fork || !matches_original);
+    let system_proxy = gateway_system_proxy(&profile.gateway);
     if request.client == "agy" {
-        let (shell, command, info) = agy::prepare(&config_root, &workspace, &request, &profile, &key,
+        let (mut shell, command, info) = agy::prepare(&config_root, &workspace, &request, &profile, &key,
                                                  source.as_ref(), needs_fork)?;
+        if let Some(proxy) = system_proxy { shell.env("HTTPS_PROXY", proxy); }
         // Do not run user PowerShell profiles or leave an interactive shell with the gateway key.
         return launch_terminal(shell, command, false, false, info, None, app, &state);
     }
@@ -906,7 +949,8 @@ fn start_terminal_inner(
                 .map_err(|error| format!("写入隔离 Codex 配置失败：{error}"))?;
         }
         if request.chat {
-            let context = official::Context::for_home(selected_home)?;
+            let mut context = official::Context::for_home(selected_home)?;
+            if let Some(proxy) = system_proxy { context.env.push(("HTTPS_PROXY", proxy.into())); }
             return chat::launch(&config_root, &workspace, request, context, Some(key), app, &state);
         }
         let mut args = vec![
@@ -1038,6 +1082,7 @@ fn start_terminal_inner(
                                       std::env::var("no_proxy").ok().as_deref());
     shell.env("NO_PROXY", &bypass);
     shell.env("no_proxy", &bypass);
+    if let Some(proxy) = system_proxy { shell.env("HTTPS_PROXY", proxy); }
     shell.cwd(&workspace);
     if request.client == "codex" {
         shell.env_remove("OPENAI_API_KEY");
@@ -1458,6 +1503,18 @@ mod tests {
     fn proxy_bypass_keeps_user_rules_and_local_gateway() {
         assert_eq!(super::local_network_bypass(Some("build.test,localhost"), Some("build.test,.internal.test")),
                    "127.0.0.1,localhost,::1,build.test,.internal.test");
+    }
+
+    #[test]
+    fn gateway_proxy_uses_https_settings_except_for_local_and_bypassed_hosts() {
+        let matcher = super::Matcher::builder().https("127.0.0.1:18080").no(".private.test").build();
+        let gateway = normalize_gateway("https://gateway.test/v1").unwrap();
+        assert_eq!(super::gateway_model_urls(&gateway, "").unwrap(), ["https://gateway.test/v1/models"]);
+        assert_eq!(super::matched_gateway_proxy(&gateway, &matcher).as_deref(), Some("http://127.0.0.1:18080/"));
+        for gateway in ["http://localhost:8081", "https://localhost", "https://127.0.0.2",
+                        "https://[::1]:9000", "https://api.private.test/v1"] {
+            assert_eq!(super::matched_gateway_proxy(gateway, &matcher), None);
+        }
     }
 
     #[test]

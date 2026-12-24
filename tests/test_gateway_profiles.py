@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 
 BACKEND_PATH = Path(__file__).resolve().parents[1] / "backend" / "workbench_backend.py"
@@ -260,6 +260,47 @@ class GatewayProfileTests(unittest.TestCase):
             opener.open.side_effect = respond
             self.assertEqual(BACKEND.fetch_models("test-key", "https://api.example.test"), ["model-a"])
             self.assertEqual(opener.open.call_count, 2)
+
+    def test_catalog_and_launch_share_system_proxy_even_with_no_proxy(self):
+        proxy = "http://127.0.0.1:18080"
+        gateway = BACKEND.normalize_gateway("https://gateway.test/v1")
+        with patch.dict(BACKEND.os.environ, {"NO_PROXY": "localhost,.private.test"}, clear=True), \
+                patch.object(BACKEND.urlrequest, "getproxies_macosx_sysconf", create=True, return_value={"https": proxy}), \
+                patch.object(BACKEND.urlrequest, "proxy_bypass_macosx_sysconf", create=True, return_value=False), \
+                patch.object(BACKEND, "build_opener") as build:
+            build.return_value.open.return_value = io.BytesIO(b'{"data":[]}')
+            BACKEND.fetch_models("dummy", gateway)
+            self.assertEqual(build.call_args.args[0].proxies, {"https": proxy})
+            self.assertEqual(build.return_value.open.call_args.args[0].full_url, "https://gateway.test/v1/models?limit=1000")
+            _, claude = BACKEND.build_launch("dummy", "model", gateway=gateway)
+            codex = BACKEND.codex_environment(BACKEND.TEST_ROOT, "dummy", gateway)
+            for env in (claude, codex):
+                self.assertEqual(env["HTTPS_PROXY"], proxy)
+                self.assertIn(".private.test", env["NO_PROXY"])
+            self.assertNotIn("HTTPS_PROXY", BACKEND.os.environ)
+
+    def test_proxy_selection_respects_actual_catalog_host_and_bypass(self):
+        proxy = "http://127.0.0.1:18080"
+        env = {"https_proxy": proxy, "NO_PROXY": ".private.test", "no_proxy": "skip.test"}
+        with patch.dict(BACKEND.os.environ, env, clear=True), patch.object(BACKEND, "build_opener") as build:
+            for host in ("localhost", "127.0.0.2", "[::1]", "api.private.test", "skip.test"):
+                BACKEND.catalog_opener("https://" + host + "/models")
+                self.assertEqual(build.call_args.args[0].proxies, {})
+            build.return_value.open.return_value = io.BytesIO(b'{"data":[]}')
+            BACKEND.fetch_models("dummy", "http://localhost:8081", "https://catalog.test/models")
+            self.assertEqual(build.call_args.args[0].proxies, {"https": proxy})
+        with patch.object(BACKEND.urlrequest, "getproxies_macosx_sysconf", create=True, return_value={"https": proxy}), \
+                patch.object(BACKEND.urlrequest, "proxy_bypass_macosx_sysconf", create=True, return_value=True):
+            self.assertIsNone(BACKEND.gateway_proxy("https://bypass.test", {}))
+            self.assertEqual(BACKEND.gateway_proxy("https://gateway.test", {"ALL_PROXY": "http://explicit.test"}),
+                             "http://explicit.test")
+
+    def test_catalog_timeout_reports_proxy_hint_without_raw_exception(self):
+        with patch.object(BACKEND, "build_opener") as build:
+            build.return_value.open.side_effect = URLError(TimeoutError("private-value"))
+            with self.assertRaisesRegex(RuntimeError, "超时.*代理") as error:
+                BACKEND.fetch_models("dummy", "https://gateway.test")
+            self.assertNotIn("private-value", str(error.exception))
 
     def test_generic_api_prefixes_are_preserved_for_client_endpoints(self):
         for path in ("", "/v1", "/proxy/v1", "/api/paas/v4", "/tenant/anthropic", "/v2%2Ftenant/v1"):

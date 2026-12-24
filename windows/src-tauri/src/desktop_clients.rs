@@ -421,8 +421,7 @@ pub(super) async fn install_desktop_client(id: String, progress: Channel<Progres
     fs::create_dir(&stage).map_err(|_| "无法创建下载目录")?;
     let stage = Staging(stage);
     let archive = stage.0.join("download");
-    let client = reqwest::Client::builder()
-        .https_only(true)
+    let client = crate::download_proxy::builder()?
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(35))

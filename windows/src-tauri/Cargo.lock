@@ -5155,6 +5155,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "uuid",
+ "windows-registry",
  "windows-sys 0.61.2",
 ]
 

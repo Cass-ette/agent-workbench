@@ -20,6 +20,7 @@ mod reasoning;
 mod terminal_job;
 mod usage;
 mod updates;
+mod download_proxy;
 mod desktop_clients;
 pub mod tools;
 use hyper_util::client::proxy::matcher::Matcher;
@@ -463,13 +464,13 @@ fn matched_gateway_proxy(gateway: &str, matcher: &Matcher) -> Option<String> {
     Some(proxy.uri().to_string())
 }
 
-fn explicit_gateway_proxy() -> Option<String> {
+fn explicit_https_proxy() -> Option<String> {
     ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"].into_iter()
         .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
 }
 
 fn gateway_system_proxy(gateway: &str) -> Option<String> {
-    if explicit_gateway_proxy().is_some() { return None; }
+    if explicit_https_proxy().is_some() { return None; }
     matched_gateway_proxy(gateway, &Matcher::from_system())
 }
 
@@ -481,7 +482,7 @@ fn catalog_client(endpoint: &str) -> Result<Client, String> {
         .timeout(Duration::from_secs(15));
     if loopback_gateway(&url) {
         builder = builder.no_proxy();
-    } else if let Some(value) = explicit_gateway_proxy() {
+    } else if let Some(value) = explicit_https_proxy() {
         // Otherwise the OS HTTPS setting would take precedence over ALL_PROXY.
         let proxy = reqwest::Proxy::https(value).map_err(|_| "网关代理地址无效，请检查 HTTPS_PROXY 或 ALL_PROXY")?;
         builder = builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_env()));

@@ -74,6 +74,7 @@ Claude 需要支持 Anthropic Messages 的网关，Codex 需要支持 OpenAI Res
 | --- | --- |
 | `claude` 或 `codex` 无法识别 | 在新开的 PowerShell 中运行相应 `--version`；确认 CLI 已安装、PATH 生效，再重开工作台。 |
 | 模型列表连接失败 | 检查网关地址、网关或 SSH 隧道是否运行；不要把别人的 `127.0.0.1` 当作远程地址。 |
+| 浏览器能下载，工作台检查更新或下载超时 | 检查 Windows 手动代理及 `HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`。清单、发布页和安装包可能分别走 `raw.githubusercontent.com`、`github.com`、`release-assets.githubusercontent.com`。仅开启浏览器插件或 PAC 不等同于设置手动代理。`1.2.0-beta.44` 及更早版本不能自动读取 Windows 系统代理，可从发布页下载新版覆盖安装，无需卸载。 |
 | 401 / 403 | 在应用里核对当前网关的调用 Key、权限和有效期。 |
 | 没有可选模型 | 先添加调用配置；已有配置时看具体错误并点刷新，不必反复重建。 |
 | 选了模型但启动失败 | 检查该网关和模型是否支持所选客户端所需协议及工具。 |

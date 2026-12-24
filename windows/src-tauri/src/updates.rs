@@ -137,8 +137,7 @@ impl Package {
 }
 
 fn client() -> Result<Client, String> {
-    Client::builder()
-        .https_only(true)
+    crate::download_proxy::builder()?
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(35))
         .user_agent("Agent-Workbench")
@@ -154,13 +153,15 @@ async fn fetch(client: &Client, url: &str) -> Result<Response, String> {
         .await
         .and_then(Response::error_for_status)
         .map_err(|error| {
-            format!(
-                "无法从 GitHub 读取更新。{}",
-                error
-                    .status()
-                    .map(|s| format!("（HTTP {}）", s.as_u16()))
-                    .unwrap_or_default()
-            )
+            // Redirect URLs can contain signed query parameters. Show only the host.
+            let host = error.url().and_then(Url::host_str).unwrap_or("GitHub");
+            if let Some(status) = error.status() {
+                format!("读取更新失败：{host} 返回 HTTP {}。", status.as_u16())
+            } else if error.is_timeout() {
+                format!("连接 {host} 超时，请检查网络和 HTTPS 代理设置。")
+            } else {
+                format!("无法连接 {host}，请检查网络、代理和证书。")
+            }
         })
 }
 
@@ -488,6 +489,19 @@ pub(crate) fn install_workbench_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_errors_never_echo_signed_asset_parameters() {
+        let client = Client::builder().https_only(true).no_proxy().build().unwrap();
+        // The HTTPS-only client rejects this locally without contacting the host.
+        let error = tauri::async_runtime::block_on(fetch(
+            &client,
+            "http://assets.test/file?signature=private-value",
+        ))
+        .unwrap_err();
+        assert!(error.contains("assets.test"));
+        assert!(!error.contains("signature") && !error.contains("private-value"));
+    }
 
     #[test]
     fn discovers_published_previews_and_rejects_untrusted_manifests() {

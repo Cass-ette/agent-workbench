@@ -1,50 +1,50 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.46 测试版（Pre-release）\n\n## 桌面测试版 · 修复 Windows 更新与下载代理\n\n- 本测试版（Pre-release）可下载安装。Windows 检查更新、下载工作台和安装客户端时，可识别按协议分别设置的 HTTPS 代理，并优先使用启动环境中的 `HTTPS_PROXY` 或 `ALL_PROXY`。\n- 更新连接失败时会显示出错的主机和错误类型，便于区分连接超时和 HTTP 错误。\n- 若旧版仍无法在线下载，请从本次发布的附件中下载 Windows x64 安装包覆盖安装，无需卸载。Mac 同步构建，Android 沿用已校验的测试包。\n\n升级保留配置、Key、历史和运行环境。建议等任务结束后覆盖升级。Mac 未经 Apple 公证，Windows 未做商业代码签名。\n\n\n源码提交：384758a71a3a5be1a569c6dbeb9b98440abc97b9",
+  "notes": "1.2.0-beta.47 测试版（Pre-release）\n\n## 三端测试版 · 按模型显示思考强度\n\n- 本测试版（Pre-release）可下载安装。Mac、Windows 和 Android 刷新模型列表后，优先显示目录声明且工作台支持的思考档位，不会额外发起推理。\n- 智谱官方 Responses 入口的 `glm-5.3` 在 Codex 下提供内置参考。没有声明或参考时，手动档位会标明未验证。实际支持情况以客户端和服务商为准。\n- 启动偏好按客户端、配置、网关和模型保存，Antigravity 还区分协议。旧选择不在当前档位中时会提示，不自动改用其他强度。\n- 手机连接电脑时也能读取电脑的档位信息。建议两端都升级后再刷新模型列表。\n\n升级保留配置、Key、历史和运行环境。建议等任务结束后覆盖升级。Mac 未经 Apple 公证，Windows 未做商业代码签名。\n\n\n源码提交：25d4b42fe83f6c2c341c68599af4c328f33c3d1b",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51540856949-4/Agent-Workbench-macos-universal-1.2.0-beta.46.zip",
-      "size": 134315014,
-      "sha256": "952420b35e659e2111104a0d698b996f4a7e3dcd5f6e804157bd1fa685dd138f",
-      "release_version": "1.2.0-beta.46"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51587327497-2/Agent-Workbench-macos-universal-1.2.0-beta.47.zip",
+      "size": 134338024,
+      "sha256": "8c8b963f102d7dad39e6cf31021f143f0264cf60ef7c3e3a373beb484eb9d829",
+      "release_version": "1.2.0-beta.47"
     },
     {
       "platform": "windows",
       "arch": "x64",
       "channel": "preview",
-      "version": "0.1.107",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51540856949-4/Agent-Workbench-windows-x64-1.2.0-beta.46-setup.exe",
-      "size": 28100794,
-      "sha256": "eea7bf634b28429464328352aae8a24d373696977d96b414ebbe9626f6c32888",
-      "release_version": "1.2.0-beta.46"
+      "version": "0.1.108",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51587327497-2/Agent-Workbench-windows-x64-1.2.0-beta.47-setup.exe",
+      "size": 28101103,
+      "sha256": "c2307f6538234ce91e69e1293792830ab6888f1da1d22c67ccfe8e5e671522a7",
+      "release_version": "1.2.0-beta.47"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.152",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-50498745663-2/Agent-Workbench-android-universal-1.2.0-beta.44.apk",
-      "size": 10078875,
-      "sha256": "9e3c7799043fa8774e8b4cc89b696640089443877e6cadf238842951fc8ae565",
-      "build": 154,
+      "version": "0.1.155",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51587327497-2/Agent-Workbench-android-universal-1.2.0-beta.47.apk",
+      "size": 10086879,
+      "sha256": "614c6e7b410b4652085f9dd86ed37a89414a02362e68cc4dec02e26e1bff44e6",
+      "build": 157,
       "signing": "development",
-      "release_version": "1.2.0-beta.44"
+      "release_version": "1.2.0-beta.47"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.152",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-50498745663-2/Agent-Workbench-android-universal-1.2.0-beta.44.apk",
-      "size": 10078875,
-      "sha256": "9e3c7799043fa8774e8b4cc89b696640089443877e6cadf238842951fc8ae565",
-      "build": 154,
+      "version": "0.1.155",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51587327497-2/Agent-Workbench-android-universal-1.2.0-beta.47.apk",
+      "size": 10086879,
+      "sha256": "614c6e7b410b4652085f9dd86ed37a89414a02362e68cc4dec02e26e1bff44e6",
+      "build": 157,
       "signing": "release",
-      "release_version": "1.2.0-beta.44"
+      "release_version": "1.2.0-beta.47"
     }
   ]
 }

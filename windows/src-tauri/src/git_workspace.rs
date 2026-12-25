@@ -71,6 +71,17 @@ fn git_cmd(cwd: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     cmd.output().map_err(|_| "未找到 Git，请确认本机已安装 Git。".to_string())
 }
 
+fn display_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    #[cfg(windows)]
+    if let Some(stripped) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{stripped}");
+    } else if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        return stripped.to_string();
+    }
+    text
+}
+
 fn repo_root(workspace: &Path) -> Result<Option<PathBuf>, String> {
     if !workspace.is_dir() {
         return Ok(None);
@@ -248,7 +259,7 @@ pub fn status_for(workspace: &Path) -> Result<GitStatusSnapshot, String> {
 
     Ok(GitStatusSnapshot {
         is_repo: true,
-        root: root.display().to_string(),
+        root: display_path(&root),
         branch,
         is_worktree,
         files,
@@ -389,7 +400,7 @@ pub fn list_worktrees_for(workspace: &Path) -> Result<Vec<GitWorktree>, String> 
             branch.clone()
         };
         items.push(GitWorktree {
-            path: canonical.display().to_string(),
+            path: display_path(&canonical),
             branch: display_branch,
             head: short_head,
             is_main: *is_first,
@@ -443,7 +454,7 @@ pub fn create_worktree_in(base_dir: &Path, workspace: &Path, name: &str) -> Resu
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
     Ok(GitWorktree {
-        path: canonical.display().to_string(),
+        path: display_path(&canonical),
         branch: branch_name,
         head,
         is_main: false,
@@ -468,7 +479,7 @@ pub fn remove_worktree_in(workspace: &Path, target_path: &str) -> Result<(), Str
     if entry.dirty {
         return Err("该 Worktree 仍有未提交改动，请先提交或回退后再移除。".into());
     }
-    let target_str = target.to_string_lossy().to_string();
+    let target_str = display_path(&target);
     let out = git_cmd(&root, &["worktree", "remove", &target_str])?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -610,6 +621,7 @@ mod tests {
         assert!(git_cmd(&dir, &["init", "-b", "main"]).unwrap().status.success());
         assert!(git_cmd(&dir, &["config", "user.email", "test@workbench.local"]).unwrap().status.success());
         assert!(git_cmd(&dir, &["config", "user.name", "Workbench Test"]).unwrap().status.success());
+        assert!(git_cmd(&dir, &["config", "core.autocrlf", "false"]).unwrap().status.success());
         fs::write(dir.join("hello.txt"), "line1\nline2\n").unwrap();
         assert!(git_cmd(&dir, &["add", "hello.txt"]).unwrap().status.success());
         assert!(git_cmd(&dir, &["commit", "-m", "initial"]).unwrap().status.success());
@@ -646,7 +658,7 @@ mod tests {
         // Revert both tracked and untracked files cleanly.
         revert_file_in(&repo, "hello.txt", false).unwrap();
         revert_file_in(&repo, "notes.md", true).unwrap();
-        assert_eq!(fs::read_to_string(repo.join("hello.txt")).unwrap(), "line1\nline2\n");
+        assert_eq!(fs::read_to_string(repo.join("hello.txt")).unwrap().replace("\r\n", "\n"), "line1\nline2\n");
         assert!(!repo.join("notes.md").exists());
         assert!(status_for(&repo).unwrap().files.is_empty());
 

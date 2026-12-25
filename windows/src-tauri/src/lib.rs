@@ -12,6 +12,7 @@ mod remote;
 mod relay;
 mod ssh;
 mod git_workspace;
+mod router;
 mod discovery;
 mod attachments;
 mod chat_attachments;
@@ -245,6 +246,7 @@ impl TerminalHandle {
 
 struct AppState {
     ssh_bridge: ssh::Bridge,
+    router: router::RouteProxy,
     chats: Mutex<HashMap<String, Arc<chat::Session>>>,
     remote: remote::Service,
     remote_sessions: Mutex<HashMap<String, Value>>,
@@ -261,6 +263,7 @@ impl AppState {
         let config = read_config(&config_path).unwrap_or_default();
         Self {
             ssh_bridge: ssh::Bridge::default(),
+            router: router::RouteProxy::new(),
             chats: Mutex::new(HashMap::new()),
             remote: remote::Service::default(),
             remote_sessions: Mutex::new(HashMap::new()),
@@ -594,10 +597,98 @@ async fn add_profile(
 }
 
 #[tauri::command]
+fn list_routes(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<Vec<router::RouteConfig>, String> {
+    let root = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let routes = router::load_routes(&root);
+    state.router.sync_routes(routes.clone());
+    Ok(routes)
+}
+
+#[tauri::command]
+fn save_route(
+    route: router::RouteConfig,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<router::RouteConfig, String> {
+    let root = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let saved = router::upsert_route(&root, route)?;
+    state.router.sync_routes(router::load_routes(&root));
+    Ok(saved)
+}
+
+#[tauri::command]
+fn delete_route(
+    route_id: String,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let root = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let deleted = router::delete_route(&root, &route_id)?;
+    state.router.sync_routes(router::load_routes(&root));
+    Ok(deleted)
+}
+
+#[tauri::command]
+fn route_runtime_status(
+    route_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<router::RouteRuntimeStatus, String> {
+    Ok(state.router.status_snapshot(route_id.as_deref()))
+}
+
+#[tauri::command]
+fn pin_route_upstream(
+    route_id: String,
+    node_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<router::RouteRuntimeStatus, String> {
+    Ok(state.router.pin_node(&route_id, node_id))
+}
+
+#[tauri::command]
+fn reset_route_cooldowns(
+    route_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<router::RouteRuntimeStatus, String> {
+    Ok(state.router.reset_cooldowns(route_id.as_deref()))
+}
+
+#[tauri::command]
 async fn models_for_profile(
     profile_id: String,
     state: State<'_, AppState>,
 ) -> Result<ModelCatalog, String> {
+    if profile_id.starts_with("route-") {
+        let root = state.config_path.parent().ok_or("配置目录无效")?;
+        let routes = router::load_routes(root);
+        let route = routes.into_iter().find(|r| r.id == profile_id)
+            .ok_or("找不到所选路由方案，请刷新编排列表")?;
+        let profiles = state.config.lock().map_err(|_| "配置锁异常")?.profiles.clone();
+        let mut discovered: HashMap<String, Vec<String>> = HashMap::new();
+        for rule in &route.rules {
+            for node in &rule.nodes {
+                if !node.enabled || !node.allowed_models.is_empty() || discovered.contains_key(&node.profile_id) {
+                    continue;
+                }
+                if let Some(prof) = profiles.iter().find(|p| p.id == node.profile_id) {
+                    if let Ok(key) = key_entry(&prof.id).and_then(|e| e.get_password().map_err(|_| String::new())) {
+                        if let Ok(cat) = fetch_model_catalog_at(&prof.gateway, &key, &prof.model_catalog_url).await {
+                            discovered.insert(node.profile_id.clone(), cat.models);
+                            continue;
+                        }
+                    }
+                }
+                discovered.insert(node.profile_id.clone(), Vec::new());
+            }
+        }
+        let models = router::virtual_models_for_route(&route, &discovered);
+        let catalog_notice = if models.is_empty() {
+            "路由节点未限定模型白名单且未能拉取目录，可手动填写模型 ID。".into()
+        } else {
+            String::new()
+        };
+        return Ok(ModelCatalog { models, effort_levels: HashMap::new(), catalog_notice });
+    }
     let profile = {
         let config = state.config.lock().map_err(|_| "配置锁异常")?;
         config
@@ -653,7 +744,9 @@ fn replace_profile_key(profile_id: String, gateway: String, key: String, state: 
 #[tauri::command]
 fn select_profile(profile_id: String, state: State<'_, AppState>) -> Result<(), String> {
     let mut config = state.config.lock().map_err(|_| "配置锁异常")?;
-    if !config
+    let is_valid_route = profile_id.starts_with("route-") && state.config_path.parent()
+        .is_some_and(|root| router::load_routes(root).iter().any(|r| r.id == profile_id));
+    if !is_valid_route && !config
         .profiles
         .iter()
         .any(|profile| profile.id == profile_id)
@@ -939,13 +1032,39 @@ fn start_terminal_inner(
     if request.model.trim().is_empty() {
         return Err(if original { "无法识别原模型，可从当前项目的历史创建分支" } else { "请选择模型" }.into());
     }
-    let profile = {
-        let config = state.config.lock().map_err(|_| "配置锁异常")?;
-        config.profiles.iter().find(|profile| profile.id == request.profile_id).cloned()
-            .ok_or(if original { "原调用配置已移除或无法识别，可从当前项目的历史创建分支" } else { "找不到所选 Key 配置" })?
+    let (profile, key, live_gateway, is_route) = if request.profile_id.starts_with("route-") {
+        let routes = router::load_routes(&config_root);
+        let route = routes.iter().find(|r| r.id == request.profile_id).cloned()
+            .ok_or("找不到所选路由方案，请刷新编排列表")?;
+        state.router.sync_routes(routes);
+        let cfg_path = state.config_path.clone();
+        let resolver = Arc::new(move |pid: &str| {
+            let cfg = read_config(&cfg_path).ok()?;
+            let prof = cfg.profiles.into_iter().find(|p| p.id == pid)?;
+            let secret = key_entry(&prof.id).ok()?.get_password().ok()?;
+            Some(router::ResolvedProfile { name: prof.name, gateway: prof.gateway, key: secret })
+        });
+        let (port, token) = state.router.ensure_started(resolver)?;
+        let stored = format!("route://{}", route.id);
+        let live = format!("http://127.0.0.1:{port}/r/{}", route.id);
+        let virtual_profile = KeyProfile {
+            id: route.id,
+            name: route.name,
+            gateway: stored,
+            model_catalog_url: String::new(),
+        };
+        (virtual_profile, token, live, true)
+    } else {
+        let profile = {
+            let config = state.config.lock().map_err(|_| "配置锁异常")?;
+            config.profiles.iter().find(|profile| profile.id == request.profile_id).cloned()
+                .ok_or(if original { "原调用配置已移除或无法识别，可从当前项目的历史创建分支" } else { "找不到所选 Key 配置" })?
+        };
+        let key = key_entry(&profile.id)?.get_password()
+            .map_err(|_| "Windows 凭据管理器中没有这把 Key".to_string())?;
+        let live = profile.gateway.clone();
+        (profile, key, live, false)
     };
-    let key = key_entry(&profile.id)?.get_password()
-        .map_err(|_| "Windows 凭据管理器中没有这把 Key".to_string())?;
     if source.is_some() && !original && request.confirmed_gateway.as_deref() != Some(profile.gateway.as_str()) {
         return Err("目标网关已变更，请刷新后重新确认".into());
     }
@@ -957,7 +1076,7 @@ fn start_terminal_inner(
         }
     }
     use sha2::{Digest, Sha256};
-    let fingerprint = format!("{:x}", Sha256::digest(key.as_bytes()));
+    let fingerprint = if is_route { "route".to_string() } else { format!("{:x}", Sha256::digest(key.as_bytes())) };
     let matches_original = source.as_ref().is_some_and(|entry| {
         history::can_resume_in_place(entry, &profile.id, &request.model, &profile.gateway, &fingerprint)
             && (request.client != "agy" || entry.agy_protocol.as_deref() == Some(request.agy_protocol.as_deref().unwrap_or("openai")))
@@ -966,9 +1085,11 @@ fn start_terminal_inner(
         return Err("无法确认原 Key 或网关仍可用，可从当前项目的历史创建分支。".into());
     }
     let needs_fork = source.is_some() && (force_fork || !matches_original);
-    let system_proxy = gateway_system_proxy(&profile.gateway);
+    let system_proxy = gateway_system_proxy(&live_gateway);
     if request.client == "agy" {
-        let (mut shell, command, info) = agy::prepare(&config_root, &workspace, &request, &profile, &key,
+        let mut agy_profile = profile.clone();
+        agy_profile.gateway = live_gateway.clone();
+        let (mut shell, command, info) = agy::prepare(&config_root, &workspace, &request, &agy_profile, &key,
                                                  source.as_ref(), needs_fork)?;
         if let Some(proxy) = system_proxy { shell.env("HTTPS_PROXY", proxy); }
         // Do not run user PowerShell profiles or leave an interactive shell with the gateway key.
@@ -992,10 +1113,10 @@ fn start_terminal_inner(
             "model = {}\nmodel_provider = \"workbench_gateway\"\n{}sandbox_mode = \"workspace-write\"\ndisable_response_storage = true\n\n[model_providers.workbench_gateway]\nname = \"Workbench gateway\"\nbase_url = {}\nwire_api = \"responses\"\nenv_key = \"WORKBENCH_GATEWAY_KEY\"\n",
             serde_json::to_string(&request.model).map_err(|error| error.to_string())?,
             reasoning::config_line(effort.as_deref(), &fs::read_to_string(codex_home.join("config.toml")).unwrap_or_default())?,
-            serde_json::to_string(&gateway_api_base(&profile.gateway))
+            serde_json::to_string(&gateway_api_base(&live_gateway))
                 .map_err(|error| error.to_string())?,
         );
-        if source.is_none() || branch.is_some() {
+        if source.is_none() || branch.is_some() || is_route {
             fs::write(codex_home.join("config.toml"), config_text)
                 .map_err(|error| format!("写入隔离 Codex 配置失败：{error}"))?;
         }
@@ -1055,7 +1176,7 @@ fn start_terminal_inner(
         fs::create_dir_all(&claude_home)
             .map_err(|error| format!("创建隔离 Claude 配置失败：{error}"))?;
         shell.env("CLAUDE_CONFIG_DIR", claude_home);
-        shell.env("ANTHROPIC_BASE_URL", gateway_claude_base(&profile.gateway));
+        shell.env("ANTHROPIC_BASE_URL", gateway_claude_base(&live_gateway));
         shell.env("ANTHROPIC_API_KEY", &key);
         shell.env_remove("MAX_THINKING_TOKENS");
         shell.env_remove("CLAUDE_CODE_EFFORT_LEVEL");
@@ -1518,6 +1639,12 @@ pub fn run() {
             model_pricing,
             save_pricing_source,
             add_profile,
+            list_routes,
+            save_route,
+            delete_route,
+            route_runtime_status,
+            pin_route_upstream,
+            reset_route_cooldowns,
             update_profile_connection,
             replace_profile_key,
             models_for_profile,

@@ -432,18 +432,82 @@ def remove_profile_key(profile_id):
     print(json.dumps({"id": profile_id, "name": name, "removed": True}, ensure_ascii=False))
 
 
+def route_module():
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import route_proxy
+    return route_proxy
+
+
+def resolve_profile_or_route(profile_id, gateway_value=None):
+    if isinstance(profile_id, str) and profile_id.startswith("route-"):
+        rm = route_module()
+        route = next((item for item in rm.load_routes(TEST_ROOT) if item["id"] == profile_id), None)
+        if route is None:
+            raise RuntimeError("找不到所选路由方案；请刷新编排列表。")
+        runtime = rm.read_live_runtime(TEST_ROOT)
+        if runtime is None:
+            raise RuntimeError("本地路由代理尚未就绪，请重试启动。")
+        live_gateway = f"http://127.0.0.1:{runtime['port']}/r/{route['id']}"
+        profile = {"id": route["id"], "name": route["name"], "gateway": f"route://{route['id']}", "is_route": True}
+        return profile, runtime["client_token"], live_gateway, True
+    profile = next((item for item in load_profiles() if item["id"] == profile_id), None)
+    if profile is None:
+        raise RuntimeError("找不到所选调用 Key；请刷新列表。")
+    gateway = normalize_gateway(gateway_value) if gateway_value else profile["gateway"]
+    return profile, read_profile_key(profile), gateway, False
+
+
+def load_routes_safe():
+    try:
+        return route_module().load_routes(TEST_ROOT)
+    except Exception:
+        return []
+
+
 def gui_state():
     prepare_isolated_config()
     print(json.dumps({
         "gateway": gateway_url(),
         "profiles": [{"id": item["id"], "name": item["name"], "gateway": item["gateway"], "model_catalog_url": item.get("model_catalog_url", "")}
                      for item in load_profiles()],
+        "routes": load_routes_safe(),
         "last_launch": load_last_launch(MANAGER_LAST_LAUNCH),
         "workspaces": load_workspaces(),
     }, ensure_ascii=False))
 
 
 def profile_models(profile_id, gateway_value=None):
+    if isinstance(profile_id, str) and profile_id.startswith("route-"):
+        rm = route_module()
+        route = next((item for item in rm.load_routes(TEST_ROOT) if item["id"] == profile_id), None)
+        if route is None:
+            raise RuntimeError("找不到所选路由方案；请刷新编排列表。")
+        discovered = {}
+        profiles_by_id = {item["id"]: item for item in load_profiles()}
+        for rule in route.get("rules") or []:
+            for node in rule.get("nodes") or []:
+                pid = node["profile_id"]
+                if not node.get("enabled", True) or node.get("allowed_models") or pid in discovered:
+                    continue
+                prof = profiles_by_id.get(pid)
+                if not prof:
+                    continue
+                try:
+                    cat = model_catalog(read_profile_key(prof), prof["gateway"], model_catalog_url=prof.get("model_catalog_url", ""))
+                    discovered[pid] = cat.get("models") or []
+                except Exception:
+                    discovered[pid] = []
+        models = rm.virtual_models_for_route(route, discovered)
+        print(json.dumps({
+            "profile_id": profile_id,
+            "gateway": f"route://{profile_id}",
+            "model_catalog_url": "",
+            "models": models,
+            "effort_levels": {},
+            "catalog_notice": "" if models else "路由节点未限定白名单且未能读取目录，可手动填写模型 ID。",
+        }, ensure_ascii=False))
+        return
     profile = next((item for item in load_profiles() if item["id"] == profile_id), None)
     if profile is None:
         raise RuntimeError("找不到所选调用 Key；请刷新列表。")
@@ -464,6 +528,7 @@ def usage_snapshot():
                 if home.name.startswith(("branch-", "scope-")) and not home.is_symlink())
     snapshot = scan_cached(CONFIG_DIR / "projects", CODEX_HOME_ROOT, TEST_ROOT / "usage", claude_branches=branches)
     names = {p["id"]: p["name"] for p in load_profiles()}
+    names.update({r["id"]: r["name"] for r in load_routes_safe()})
     for session in snapshot["sessions"]:
         session["profile_name"] = session.get("profile_name") or names.get(session.get("profile_id"), "")
         for record in session.get("_pricing_records", []):
@@ -646,9 +711,7 @@ def run_agy(arguments):
 
 def launch_profile(profile_id, model, workspace_value, session_mode, gateway_value=None, permission_mode="restricted", reasoning_effort=None, session_id=None):
     agent_reasoning.normalize(reasoning_effort)
-    profile = next((item for item in load_profiles() if item["id"] == profile_id), None)
-    if profile is None:
-        raise RuntimeError("找不到所选调用 Key；请刷新列表。")
+    profile, key, gateway, is_route = resolve_profile_or_route(profile_id, gateway_value)
     workspace = Path(workspace_value).expanduser()
     try:
         workspace = workspace.resolve(strict=True)
@@ -658,31 +721,31 @@ def launch_profile(profile_id, model, workspace_value, session_mode, gateway_val
         raise RuntimeError("工作目录必须是文件夹。")
     if session_mode not in {"new", "continue", "resume"}:
         raise RuntimeError("会话方式无效。")
-    key = read_profile_key(profile)
-    gateway = normalize_gateway(gateway_value) if gateway_value else profile["gateway"]
     validate_model_id(model)
     remember_workspace(workspace)
     save_last_launch(profile, model, workspace, session_mode, "claude", MANAGER_LAST_LAUNCH)
     prepare_isolated_config()
-    fingerprint = history_module().key_fingerprint(key)
-    scope = json.dumps([profile_id, model, gateway, str(workspace), fingerprint], ensure_ascii=False)
+    stored_gateway = profile["gateway"] if is_route else gateway
+    fingerprint = "route" if is_route else history_module().key_fingerprint(key)
+    scope = json.dumps([profile_id, model, stored_gateway, str(workspace), fingerprint], ensure_ascii=False)
     home = CLAUDE_BRANCH_ROOT / ("scope-" + hashlib.sha256(scope.encode()).hexdigest()[:24])
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     if not (home / "settings.json").exists():
         private_write(home / "settings.json", SETTINGS.read_text())
     private_write(home / "workbench-profile.json", json.dumps({
         "profile_id": profile_id, "profile_name": profile["name"], "model": model,
-        "gateway": gateway, "key_fingerprint": fingerprint,
+        "gateway": stored_gateway, "key_fingerprint": fingerprint,
     }, ensure_ascii=False))
     return launch(model, selected_key=key, selected_name=profile["name"],
                   workspace=workspace, session_mode=session_mode, gateway=gateway, config_dir=home,
                   permission_mode=permission_mode, reasoning_effort=reasoning_effort, session_id=session_id)
 
 
-def codex_config(profile_id, model, gateway=None, workspace=None, branch_home=None, fingerprint="", reasoning_effort=None):
+def codex_config(profile_id, model, gateway=None, workspace=None, branch_home=None, fingerprint="", reasoning_effort=None, stored_gateway=None):
     agent_reasoning.normalize(reasoning_effort)
     gateway = gateway or gateway_url()
-    identity = [profile_id, model, gateway, str(workspace or "")]
+    identity_gateway = stored_gateway or gateway
+    identity = [profile_id, model, identity_gateway, str(workspace or "")]
     if fingerprint:
         identity.append(fingerprint)
     scope = json.dumps(identity, ensure_ascii=False, separators=(",", ":"))
@@ -706,7 +769,7 @@ def codex_config(profile_id, model, gateway=None, workspace=None, branch_home=No
     private_write(home / "config.toml", config)
     if branch_home is None:
         private_write(home / "workbench-profile.json", json.dumps({
-            "profile_id": profile_id, "model": model, "gateway": gateway, "key_fingerprint": fingerprint,
+            "profile_id": profile_id, "model": model, "gateway": identity_gateway, "key_fingerprint": fingerprint,
         }, ensure_ascii=False))
     return home
 
@@ -896,6 +959,7 @@ def history_module():
 
 def history_roots():
     profiles = {item["id"]: item["name"] for item in load_profiles()}
+    profiles.update({r["id"]: r["name"] for r in load_routes_safe()})
     profiles[OFFICIAL_CODEX] = OFFICIAL_CODEX_LABEL
     codex_roots = []
     try:
@@ -1497,22 +1561,18 @@ def launch_history(history_ref, session_id, client, profile_id, model, workspace
     if original:
         profile_id = row["profile_id"]
         model = row["_configured_model"]
-    profile = next((item for item in load_profiles() if item["id"] == profile_id), None)
-    if profile is None:
-        raise RuntimeError("原调用配置已移除或无法识别；可从当前项目的历史创建分支。" if original
-                           else "找不到目标调用配置；请刷新配置列表。")
+    profile, key, gateway, is_route = resolve_profile_or_route(profile_id, None)
     if not isinstance(model, str) or not model.strip() or len(model) > 250 or any(c in model for c in "\0\r\n"):
         raise RuntimeError("无法识别原模型；可从当前项目的历史创建分支。" if original else "目标模型无效。")
-    gateway = profile["gateway"]
-    if gateway_value and normalize_gateway(gateway_value) != gateway:
+    stored_gateway = profile["gateway"]
+    if gateway_value and not is_route and normalize_gateway(gateway_value) != stored_gateway:
         raise RuntimeError("目标网关已变更；请刷新配置后重新确认。")
-    key = read_profile_key(profile)
 
     executable = CODEX if client == "codex" else CLAUDE
     if not executable.is_file():
         raise RuntimeError("未找到对应客户端；没有恢复会话。")
-    fingerprint = session_history.key_fingerprint(key)
-    matches = session_history.can_resume_in_place(row, profile_id, model, gateway, fingerprint)
+    fingerprint = "route" if is_route else session_history.key_fingerprint(key)
+    matches = session_history.can_resume_in_place(row, profile_id, model, stored_gateway, fingerprint)
     if original and not matches:
         raise RuntimeError("无法确认原 Key 或网关仍可用；可从当前项目的历史创建分支。")
     if finished_turn:
@@ -1524,12 +1584,12 @@ def launch_history(history_ref, session_id, client, profile_id, model, workspace
         home, seed = Path(row["_home"]), Path(row["_path"])
     else:
         parent = CODEX_HOME_ROOT / profile_id if client == "codex" else CLAUDE_BRANCH_ROOT
-        home, seed = session_history.stage_branch(row, parent, profile_id, profile["name"], model, gateway, fingerprint)
+        home, seed = session_history.stage_branch(row, parent, profile_id, profile["name"], model, stored_gateway, fingerprint)
     print("恢复方式：" + ("原地续接（保留原会话 ID）" if same_config else "独立分支（保留来源会话）"), flush=True)
     try:
         if client == "codex":
-            if not same_config:
-                codex_config(profile_id, model, gateway, workspace, branch_home=home, reasoning_effort=reasoning_effort)
+            if not same_config or is_route:
+                codex_config(profile_id, model, gateway, workspace, branch_home=home, reasoning_effort=reasoning_effort, stored_gateway=stored_gateway)
             environment = codex_environment(home, key, gateway)
             command = build_codex_command(model, workspace, "resume", session_id, fork_history=not same_config,
                                           permission_mode=permission_mode, reasoning_effort=reasoning_effort)
@@ -1560,9 +1620,7 @@ def launch_history(history_ref, session_id, client, profile_id, model, workspace
 
 def launch_codex_profile(profile_id, model, workspace_value, session_mode, gateway_value=None, permission_mode="restricted", reasoning_effort=None, chat=False):
     agent_reasoning.normalize(reasoning_effort)
-    profile = next((item for item in load_profiles() if item["id"] == profile_id), None)
-    if profile is None:
-        raise RuntimeError("找不到所选调用 Key；请刷新列表。")
+    profile, key, gateway, is_route = resolve_profile_or_route(profile_id, gateway_value)
     workspace = Path(workspace_value).expanduser()
     try:
         workspace = workspace.resolve(strict=True)
@@ -1572,13 +1630,13 @@ def launch_codex_profile(profile_id, model, workspace_value, session_mode, gatew
         raise RuntimeError("工作目录必须是文件夹。")
     if session_mode not in {"new", "continue", "resume"}:
         raise RuntimeError("会话方式无效。")
-    key = read_profile_key(profile)
-    gateway = normalize_gateway(gateway_value) if gateway_value else profile["gateway"]
     validate_model_id(model)
     if not CODEX.is_file():
         raise RuntimeError("请到「更新与客户端」安装 Codex。")
+    stored_gateway = profile["gateway"] if is_route else gateway
+    fingerprint = "route" if is_route else history_module().key_fingerprint(key)
     codex_home = codex_config(profile_id, model, gateway, workspace,
-                              fingerprint=history_module().key_fingerprint(key), reasoning_effort=reasoning_effort)
+                              fingerprint=fingerprint, reasoning_effort=reasoning_effort, stored_gateway=stored_gateway)
     remember_workspace(workspace)
     save_last_launch(profile, model, workspace, session_mode, "codex", MANAGER_LAST_LAUNCH)
     environment = codex_environment(codex_home, key, gateway)
@@ -2060,6 +2118,63 @@ def open_external_codex(ref, thread, pid=0, *, system=False):
         return launch_history(ref, thread, "codex", None, None, workspace, original=True)
 
 
+def serve_route_proxy():
+    rm = route_module()
+    prepare_isolated_config()
+
+    def resolve_profile(pid):
+        prof = next((item for item in load_profiles() if item["id"] == pid), None)
+        if prof is None:
+            return None
+        try:
+            key = read_profile_key(prof)
+        except Exception:
+            return None
+        return {"id": prof["id"], "name": prof["name"], "gateway": prof["gateway"], "key": key}
+
+    coord = rm.RouteCoordinator(lambda: rm.load_routes(TEST_ROOT), resolve_profile)
+    server = rm.RouteProxyServer(coord).start()
+    rt_path = rm.runtime_file(TEST_ROOT)
+    info = {
+        "pid": os.getpid(),
+        "port": server.port,
+        "client_token": server.client_token,
+        "control_token": server.control_token,
+    }
+    rm._private_write_json(rt_path, info)
+    print(json.dumps(info), flush=True)
+    stop_event = threading.Event()
+
+    def handle_signal(_sig, _frame):
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    def watch_stdin():
+        try:
+            for _ in sys.stdin:
+                pass
+        finally:
+            stop_event.set()
+
+    import threading
+    threading.Thread(target=watch_stdin, daemon=True).start()
+    try:
+        while not stop_event.wait(0.5):
+            pass
+    finally:
+        server.stop()
+        try:
+            if rt_path.is_file():
+                current = json.loads(rt_path.read_text(encoding="utf-8"))
+                if current.get("pid") == os.getpid():
+                    rt_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description="独立启动 Claude / Codex，不修改原客户端配置")
     parser.add_argument("action", nargs="?", default="menu", choices=[
@@ -2068,6 +2183,7 @@ def main():
         "gui-state", "terminal-history-refs", "history-list", "history-list-global", "history-archive-stdin", "history-rename-stdin", "history-projects", "history-project-archive-stdin", "history-project-create-stdin", "history-project-rename-stdin", "history-project-delete-stdin", "history-project-assign-stdin", "history-launch", "history-import-launch", "history-resume-original",
         "profile-models", "add-profile-stdin", "remove-profile", "set-gateway-stdin",
         "set-profile-gateway-stdin", "replace-profile-key-stdin", "project-navigator-stdin", "terminal-tab-refs-stdin",
+        "routes-list", "route-save-stdin", "route-delete", "route-proxy-serve",
         "launch", "codex-launch", "agy-launch", "agy-history",
         "tools-get", "tools-save", "tools-import",
         "screen-probe", "codex-open", "codex-transcripts-stdin", "codex-queue-stdin", "codex-queue-start-stdin", "codex-official-status",
@@ -2214,6 +2330,16 @@ def main():
                               arguments.gateway_url,
                               include_global=arguments.action == "history-import-launch",
                               force_fork=arguments.fork_history, permission_mode=arguments.permission_mode, reasoning_effort=arguments.reasoning_effort)
+    if arguments.action == "routes-list":
+        print(json.dumps({"routes": route_module().load_routes(TEST_ROOT)}, ensure_ascii=False)); return 0
+    if arguments.action == "route-save-stdin":
+        saved = route_module().upsert_route(TEST_ROOT, json.load(sys.stdin))
+        print(json.dumps(saved, ensure_ascii=False)); return 0
+    if arguments.action == "route-delete":
+        if not arguments.profile_id: raise RuntimeError("缺少 route id。")
+        print(json.dumps({"deleted": route_module().delete_route(TEST_ROOT, arguments.profile_id)})); return 0
+    if arguments.action == "route-proxy-serve":
+        return serve_route_proxy()
     if arguments.action == "profile-models":
         if not arguments.profile_id: raise RuntimeError("缺少 profile-id。")
         profile_models(arguments.profile_id, arguments.gateway_url); return 0

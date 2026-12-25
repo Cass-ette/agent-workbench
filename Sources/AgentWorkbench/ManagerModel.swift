@@ -38,6 +38,7 @@ struct LastLaunch: Decodable {
 private struct GatewayState: Decodable {
     let gateway: String
     let profiles: [KeyProfile]
+    var routes: [RouteConfig]? = nil
     let last_launch: LastLaunch?
     let workspaces: [String]
 }
@@ -789,6 +790,12 @@ final class ManagerModel: ObservableObject {
     private var officialProcess: Process?
     var officialRunning: Bool { terminalSessions.contains { $0.isRunning && $0.profileID == OfficialCodex.profile.id } }
     @Published var profiles: [KeyProfile] = []
+    @Published var routes: [RouteConfig] = []
+    @Published var isRouteComposerPresented = false
+    @Published var editingRouteID: String? = nil
+    @Published var routeRuntimeStatus = RouteRuntimeStatus()
+    private let routeProxy = RouteProxyController()
+    private var routeStatusTask: Task<Void, Never>?
     @Published var selectedProfileID = ""
     @Published var models: [String] = []
     @Published var selectedModel = "" {
@@ -1194,17 +1201,115 @@ final class ManagerModel: ObservableObject {
         activeClient = ClientKind(rawValue: UserDefaults.standard.string(forKey: "client.kind") ?? "") ?? .claude
         launchScope = LaunchScope.restore(from: modelDefaults, client: activeClient)
         notifier.configure { [weak self] id in self?.selectTab(id) }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.routeProxy.stop() }
+        }
     }
 
     var selectedProfile: KeyProfile? {
         profiles.first { $0.id == selectedProfileID }
+            ?? routes.first { $0.id == selectedProfileID }?.asVirtualProfile
+    }
+
+    func profileOrRoute(id: String) -> KeyProfile? {
+        profiles.first { $0.id == id }
+            ?? routes.first { $0.id == id }?.asVirtualProfile
+    }
+
+    func cachedModels(for profile: KeyProfile) -> [String] {
+        modelCatalog.entry(profile: profile.id, gateway: profile.gateway ?? defaultGateway, catalogURL: profile.model_catalog_url ?? "").models
     }
 
     func profileName(for tab: WorkspaceTab) -> String {
         if let host = tab.sshHost { return "SSH · \(host)" }
         if tab.isGlobal { return "系统 CLI" }
         if tab.profileID == OfficialCodex.profile.id { return OfficialCodex.profile.name }
-        return profiles.first { $0.id == tab.profileID }?.name ?? "原配置不可用"
+        return profileOrRoute(id: tab.profileID)?.name ?? "原配置不可用"
+    }
+
+    func openRouteComposer(editing routeID: String? = nil) {
+        editingRouteID = routeID
+        isRouteComposerPresented = true
+    }
+
+    func ensureRouteProxyRunning() async throws {
+        guard let backend else { throw BackendError(message: "本机后端尚未就绪。") }
+        try await routeProxy.ensureStarted(backend: backend)
+        startRouteStatusPollingIfNeeded()
+    }
+
+    private func startRouteStatusPollingIfNeeded() {
+        guard routeStatusTask == nil else { return }
+        routeStatusTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard let self, self.routeProxy.isRunning else { continue }
+                if self.terminalSessions.contains(where: { $0.isRunning && $0.profileID.hasPrefix("route-") }) {
+                    await self.refreshRouteRuntimeStatus()
+                }
+            }
+        }
+    }
+
+    func refreshRouteRuntimeStatus(routeID: String? = nil) async {
+        if let status = await routeProxy.fetchStatus(routeID: routeID) {
+            routeRuntimeStatus = status
+        }
+    }
+
+    func saveRoute(_ route: RouteConfig) async throws -> RouteConfig {
+        guard let backend else { throw BackendError(message: "本机后端尚未就绪。") }
+        let payload = try JSONEncoder().encode(route)
+        let data = try await backend.run(["route-save-stdin"], stdin: payload)
+        let saved = try JSONDecoder().decode(RouteConfig.self, from: data)
+        if let idx = routes.firstIndex(where: { $0.id == saved.id }) {
+            routes[idx] = saved
+        } else {
+            routes.append(saved)
+        }
+        try? await ensureRouteProxyRunning()
+        await routeProxy.reload()
+        statusMessage = "已保存路由方案「\(saved.name)」。"
+        isStatusError = false
+        return saved
+    }
+
+    func deleteRoute(_ routeID: String) async {
+        guard let backend else { return }
+        do {
+            _ = try await backend.run(["route-delete", "--profile-id", routeID])
+            routes.removeAll { $0.id == routeID }
+            await routeProxy.reload()
+            if selectedProfileID == routeID {
+                if let first = profiles.first {
+                    await selectProfile(first)
+                } else {
+                    selectedProfileID = ""
+                }
+            }
+            statusMessage = "已删除路由方案。"
+            isStatusError = false
+        } catch {
+            setError(error.localizedDescription)
+        }
+    }
+
+    func pinRouteUpstream(routeID: String, nodeID: String?) async {
+        guard routeProxy.isRunning else { return }
+        if let updated = await routeProxy.pinNode(routeID: routeID, nodeID: nodeID) {
+            routeRuntimeStatus = updated
+            statusMessage = nodeID == nil ? "已恢复路由自动优先级。" : "已热切上游节点，下一轮请求立即生效（无需重启终端）。"
+            isStatusError = false
+        }
+    }
+
+    func resetRouteCooldowns(routeID: String?) async {
+        guard routeProxy.isRunning else { return }
+        if let updated = await routeProxy.resetCooldowns(routeID: routeID) {
+            routeRuntimeStatus = updated
+            statusMessage = "已重置路由冷却状态。"
+            isStatusError = false
+        }
     }
 
     var selectedTerminal: TerminalSession? {
@@ -1689,6 +1794,10 @@ final class ManagerModel: ObservableObject {
             defaultGateway = state.gateway
             gateway = state.gateway
             profiles = state.profiles
+            routes = state.routes ?? []
+            if !routes.isEmpty {
+                Task { try? await ensureRouteProxyRunning() }
+            }
             let gateways = Dictionary(profiles.map { ($0.id, $0.gateway ?? state.gateway) }, uniquingKeysWith: { first, _ in first })
             let scoped = ReasoningEffort.scoped(reasoningPreferences, gateways: gateways, protocols: agyProtocols)
             if scoped != reasoningPreferences {
@@ -1699,7 +1808,7 @@ final class ManagerModel: ObservableObject {
             Task { await refreshNavigator() }
 
             let last = state.last_launch
-            if let last, profiles.contains(where: { $0.id == last.profile_id }) {
+            if let last, profileOrRoute(id: last.profile_id) != nil {
                 if UserDefaults.standard.string(forKey: "client.kind") == nil {
                     activeClient = ClientKind(rawValue: last.client ?? "claude") ?? .claude
                 }
@@ -1932,6 +2041,7 @@ final class ManagerModel: ObservableObject {
         let data = try await backend.run(["gui-state"])
         let state = try JSONDecoder().decode(GatewayState.self, from: data)
         profiles = state.profiles
+        routes = state.routes ?? routes
         workspaces = state.workspaces
     }
 
@@ -2551,7 +2661,7 @@ final class ManagerModel: ObservableObject {
             launchOfficialCodex(directory: entry.workspace, history: entry)
             return
         }
-        let originalProfile = profiles.first { $0.id == entry.profile_id }
+        let originalProfile = profileOrRoute(id: entry.profile_id)
         guard let originalProfile else {
             setError("原调用配置已移除或无法识别。可在原项目从历史创建分支。")
             return
@@ -2644,6 +2754,19 @@ final class ManagerModel: ObservableObject {
     private func launchWorkbench(client: ClientKind, profile: KeyProfile, model: String, directory: String,
                                  targetGateway: String, mode: SessionMode, history: LocalHistoryEntry?,
                                  original: Bool = false, effort: String? = nil, chat: Bool = false) {
+        if profile.id.hasPrefix("route-"), !routeProxy.isRunning {
+            Task {
+                do {
+                    try await ensureRouteProxyRunning()
+                    launchWorkbench(client: client, profile: profile, model: model, directory: directory,
+                                    targetGateway: targetGateway, mode: mode, history: history,
+                                    original: original, effort: effort, chat: chat)
+                } catch {
+                    setError(error.localizedDescription)
+                }
+            }
+            return
+        }
         if client == .agy {
             launchPrivateAgy(original ? history : nil, forkFrom: original ? nil : history, targetProfile: profile,
                              targetModel: model, targetDirectory: directory, requestedEffort: effort)

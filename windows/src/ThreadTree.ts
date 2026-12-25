@@ -94,3 +94,48 @@ export function formatForkRoute(sourceProfile?: string, currentProfile?: string)
   if (!src || !dst || src === dst) return "";
   return `${src} → ${dst}`;
 }
+
+export function threadAssignmentKey(ref?: string, threadId?: string, tabId?: string): string | undefined {
+  if (ref) return `ref:${ref}`;
+  if (threadId) return `thread:${threadId}`;
+  if (tabId) return `tab:${tabId}`;
+  return undefined;
+}
+
+export function resolveAssignedWorkspace(
+  assignments: Record<string, string>,
+  ref?: string,
+  threadId?: string,
+  tabId?: string,
+): string | undefined {
+  if (ref && assignments[`ref:${ref}`]) return assignments[`ref:${ref}`];
+  if (threadId && assignments[`thread:${threadId}`]) return assignments[`thread:${threadId}`];
+  if (tabId && assignments[`tab:${tabId}`]) return assignments[`tab:${tabId}`];
+  return undefined;
+}
+
+export function reorderProjectPaths(
+  visible: string[],
+  savedOrder: string[],
+  source: string,
+  target: string,
+  normalize: (path: string) => string,
+): string[] {
+  const srcKey = normalize(source);
+  const dstKey = normalize(target);
+  if (!srcKey || !dstKey || srcKey === dstKey) return savedOrder;
+  const list: string[] = [];
+  const seen = new Set<string>();
+  for (const path of [...visible, ...savedOrder]) {
+    const key = normalize(path);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    list.push(path);
+  }
+  const from = list.findIndex(p => normalize(p) === srcKey);
+  const to = list.findIndex(p => normalize(p) === dstKey);
+  if (from < 0 || to < 0) return list;
+  const [moved] = list.splice(from, 1);
+  list.splice(to, 0, moved);
+  return list;
+}

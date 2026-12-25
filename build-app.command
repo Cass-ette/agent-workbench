@@ -21,7 +21,7 @@ python3 scripts/bundle-mac-python.py "$APP_PATH/Contents/Resources/Python"
 python3 scripts/bundle-relay.py macos
 cp scripts/run-python "$APP_PATH/Contents/Resources/Python/"
 cp backend/desktop_clients.py shared/desktop-clients.json "$APP_PATH/Contents/Resources/backend/"
-cp backend/agy_client.py backend/agy_history.py backend/workbench_backend.py backend/session_history.py backend/agent_reasoning.py "$APP_PATH/Contents/Resources/backend/"
+cp backend/agy_client.py backend/agy_history.py backend/workbench_backend.py backend/session_history.py backend/agent_reasoning.py backend/route_proxy.py "$APP_PATH/Contents/Resources/backend/"
 cp backend/chat_runtime.py backend/codex_live.py backend/tool_bridge.py backend/screen_mcp.py "$APP_PATH/Contents/Resources/backend/"
 cp backend/usage_records.py "$APP_PATH/Contents/Resources/backend/usage_records.py"
 cp backend/model_pricing.py backend/pricing_service.py backend/pricing_reference.json backend/deepseek_reference.json "$APP_PATH/Contents/Resources/backend/"

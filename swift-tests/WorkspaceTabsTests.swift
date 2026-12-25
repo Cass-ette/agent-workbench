@@ -265,4 +265,87 @@ final class WorkspaceTabsTests: XCTestCase {
         XCTAssertEqual(RelativeTimeLabel.format(timestamp: 1000, now: Date(timeIntervalSince1970: 1300)), "5m")
         XCTAssertEqual(RelativeTimeLabel.format(timestamp: 1000, now: Date(timeIntervalSince1970: 8200)), "2h")
     }
+
+    func testNavigatorSupportsHidingReorderingAndThreadProjectAssignment() {
+        let a = row("/work/alpha", ref: "ref-a", thread: "t-a")
+        let b = row("/work/beta", ref: "ref-b", thread: "t-b")
+        let c = row("/work/gamma", ref: "ref-c", thread: "t-c")
+
+        // Reorder projects via drag
+        let reordered = NavigatorProject.reorderProjects(
+            visible: ["/work/alpha", "/work/beta", "/work/gamma"],
+            savedOrder: [],
+            source: "/work/gamma",
+            target: "/work/alpha"
+        )
+        XCTAssertEqual(reordered, ["/work/gamma", "/work/alpha", "/work/beta"])
+
+        // Hide /work/beta and drag thread ref-b onto /work/alpha while preserving original workspace
+        let keyB = NavigatorProject.threadAssignmentKey(ref: b.history_ref, threadID: b.sessionID)!
+        let groups = NavigatorProject.groups(
+            pinned: [],
+            recent: ["/work/alpha", "/work/beta", "/work/gamma"],
+            tabs: [],
+            history: [a, b, c],
+            profiles: [],
+            query: "",
+            attention: nil,
+            customOrder: reordered,
+            hidden: ["/work/beta"],
+            assignments: [keyB: "/work/alpha"]
+        )
+        XCTAssertEqual(groups.map(\.id), ["/work/gamma", "/work/alpha"])
+        let alpha = groups.first { $0.id == "/work/alpha" }!
+        XCTAssertEqual(Set(alpha.history.map(\.history_ref)), Set(["ref-a", "ref-b"]))
+        XCTAssertEqual(alpha.history.first { $0.history_ref == "ref-b" }?.workspace, "/work/beta")
+    }
+
+    func testRouteSimulatorHandlesWhitelistAliasFailoverAndNeverRetries400() {
+        let route = RouteConfig(
+            id: "route-sim",
+            name: "Claude 主备",
+            protocolName: "anthropic",
+            rules: [
+                RouteRule(
+                    id: "r-haiku",
+                    label: "轻量",
+                    match_pattern: "claude-haiku-*",
+                    nodes: [RouteNode(id: "n-fast", profile_id: "p-fast", allowed_models: ["claude-haiku-4-5"])]
+                ),
+                RouteRule(
+                    id: "r-main",
+                    label: "主力",
+                    match_pattern: "*",
+                    nodes: [
+                        RouteNode(id: "n-1", profile_id: "p-1", allowed_models: ["claude-opus-4-6"]),
+                        RouteNode(id: "n-2", profile_id: "p-2", allowed_models: [], model_map: ["claude-opus-4-6": "anthropic/claude-opus-4.6"]),
+                    ]
+                ),
+            ]
+        )
+        let names = ["p-fast": "极速", "p-1": "主力中转", "p-2": "备用 API"]
+
+        // 402 on n-1 -> fails over to n-2 with alias rewrite
+        let sim402 = RouteSimulator.simulate(route: route, requestedModel: "claude-opus-4-6", faults: ["n-1": .http(402)], profileNames: names)
+        XCTAssertEqual(sim402.matchedRuleID, "r-main")
+        XCTAssertEqual(sim402.finalNodeID, "n-2")
+        XCTAssertEqual(sim402.finalModel, "anthropic/claude-opus-4.6")
+        XCTAssertEqual(sim402.step(for: "n-1")?.status, .tripped)
+        XCTAssertEqual(sim402.step(for: "n-1")?.cooldownSec, 1800)
+
+        // 400 on n-1 -> stops immediately without failing over
+        let sim400 = RouteSimulator.simulate(route: route, requestedModel: "claude-opus-4-6", faults: ["n-1": .http(400)], profileNames: names)
+        XCTAssertNil(sim400.finalNodeID)
+        XCTAssertEqual(sim400.step(for: "n-1")?.status, .errorStop)
+
+        // Non-whitelisted model skips n-1 and lands directly on n-2
+        let simSkip = RouteSimulator.simulate(route: route, requestedModel: "claude-sonnet-4-6", faults: [:], profileNames: names)
+        XCTAssertEqual(simSkip.step(for: "n-1")?.status, .skippedModel)
+        XCTAssertEqual(simSkip.finalNodeID, "n-2")
+
+        // Haiku matches dedicated rule
+        let simHaiku = RouteSimulator.simulate(route: route, requestedModel: "claude-haiku-4-5", faults: [:], profileNames: names)
+        XCTAssertEqual(simHaiku.matchedRuleID, "r-haiku")
+        XCTAssertEqual(simHaiku.finalNodeID, "n-fast")
+    }
 }

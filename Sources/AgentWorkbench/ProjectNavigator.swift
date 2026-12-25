@@ -25,8 +25,38 @@ struct NavigatorProject: Identifiable {
     var name: String { URL(fileURLWithPath: id).lastPathComponent }
     var parentName: String { URL(fileURLWithPath: id).deletingLastPathComponent().lastPathComponent }
 
+    static func threadAssignmentKey(ref: String?, threadID: String?, tabID: UUID? = nil) -> String? {
+        if let ref, !ref.isEmpty { return "ref:\(ref)" }
+        if let threadID, !threadID.isEmpty { return "thread:\(threadID)" }
+        if let tabID { return "tab:\(tabID.uuidString)" }
+        return nil
+    }
+
+    static func assignedWorkspace(ref: String?, threadID: String?, tabID: UUID? = nil,
+                                  assignments: [String: String]) -> String? {
+        if let ref, !ref.isEmpty, let target = assignments["ref:\(ref)"], !target.isEmpty { return target }
+        if let threadID, !threadID.isEmpty, let target = assignments["thread:\(threadID)"], !target.isEmpty { return target }
+        if let tabID, let target = assignments["tab:\(tabID.uuidString)"], !target.isEmpty { return target }
+        return nil
+    }
+
+    static func reorderProjects(visible: [String], savedOrder: [String], source: String, target: String) -> [String] {
+        guard source != target else { return savedOrder }
+        var list: [String] = []
+        var seen = Set<String>()
+        for path in visible + savedOrder where !path.isEmpty && seen.insert(path).inserted {
+            list.append(path)
+        }
+        guard let from = list.firstIndex(of: source), let to = list.firstIndex(of: target) else { return list }
+        let item = list.remove(at: from)
+        list.insert(item, at: to)
+        return list
+    }
+
     static func groups(pinned: [String], recent: [String], tabs: [WorkspaceTab], history: [LocalHistoryEntry],
-                       profiles: [KeyProfile], query: String, attention: Set<UUID>?) -> [Self] {
+                       profiles: [KeyProfile], query: String, attention: Set<UUID>?,
+                       customOrder: [String] = [], hidden: Set<String> = [],
+                       assignments: [String: String] = [:]) -> [Self] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         func matches(_ values: String...) -> Bool {
             term.isEmpty || values.contains { $0.localizedCaseInsensitiveContains(term) }
@@ -36,10 +66,12 @@ struct NavigatorProject: Identifiable {
         let byRef = Dictionary(grouping: active, by: \.history_ref)
         let byThread = Dictionary(grouping: active, by: \.sessionID)
         var projects: [String: NavigatorProject] = [:]
-        var order: [String] = []
+        var discovered: [String] = []
         func include(_ path: String) {
-            guard !path.isEmpty, projects[path] == nil else { return }
-            order.append(path)
+            guard !path.isEmpty else { return }
+            if attention == nil && hidden.contains(path) { return }
+            guard projects[path] == nil else { return }
+            discovered.append(path)
             projects[path] = Self(id: path)
         }
         var open = Set<String>()
@@ -47,23 +79,37 @@ struct NavigatorProject: Identifiable {
             let rows = tab.reference.flatMap { byRef[$0] } ?? tab.thread.flatMap { byThread[$0] } ?? []
             let entry = tab.resolve(rows)
             if let entry { open.insert(entry.id) }
+            let targetPath: String = {
+                if tab.sshHost != nil { return tab.projectKey }
+                if let assigned = assignedWorkspace(ref: tab.reference ?? entry?.history_ref,
+                                                    threadID: tab.thread ?? entry?.sessionID,
+                                                    tabID: tab.id, assignments: assignments) {
+                    return assigned
+                }
+                return tab.projectKey
+            }()
             guard attention?.contains(tab.id) != false,
-                  matches(tab.projectKey, tab.client.title, tab.model, tab.title ?? "", labels[tab.profileID] ?? entry?.profile_name ?? "",
+                  matches(targetPath, tab.projectKey, tab.client.title, tab.model, tab.title ?? "",
+                          labels[tab.profileID] ?? entry?.profile_name ?? "",
                           entry?.title ?? "", entry?.project_path ?? "", entry?.fork_source_title ?? "") else { continue }
-            include(tab.projectKey)
-            projects[tab.projectKey]?.tabs.append(tab)
+            include(targetPath)
+            projects[targetPath]?.tabs.append(tab)
         }
         if attention == nil {
-            for path in pinned + recent where matches(path) { include(path) }
+            for path in pinned + customOrder + recent where matches(path) { include(path) }
             for row in active where !open.contains(row.id) {
-                guard matches(row.workspace, row.title, row.clientKind.title, row.model, row.profile_name,
+                let targetPath = assignedWorkspace(ref: row.history_ref, threadID: row.sessionID,
+                                                   assignments: assignments) ?? row.workspace
+                guard matches(targetPath, row.workspace, row.title, row.clientKind.title, row.model, row.profile_name,
                               labels[row.profile_id] ?? "", row.project_path ?? "", row.fork_source_title ?? "") else { continue }
-                include(row.workspace)
-                projects[row.workspace]?.history.append(row)
+                include(targetPath)
+                projects[targetPath]?.history.append(row)
             }
         }
         var seen = Set<String>()
-        return (pinned + order).compactMap { seen.insert($0).inserted ? projects[$0] : nil }
+        return (pinned + customOrder + discovered).compactMap { path in
+            seen.insert(path).inserted ? projects[path] : nil
+        }
     }
 
     /// Build a clean, non-redundant thread list for a project, nesting forked branches directly
@@ -191,17 +237,67 @@ struct ProjectNavigator: View {
     @ObservedObject var model: ManagerModel
     @Environment(\.workbenchPalette) private var palette
     @AppStorage("navigator.pinned") private var pins = Data()
+    @AppStorage("navigator.projectOrder") private var orderData = Data()
+    @AppStorage("navigator.hiddenProjects") private var hiddenData = Data()
+    @AppStorage("navigator.threadProjects") private var assignmentData = Data()
     @State private var query = ""
     @State private var attentionOnly = false
     @State private var expandedAll = Set<String>()
     @State private var collapsed = Set<String>()
+    @State private var showHiddenList = false
     @State private var hoveredProject: String?
     @State private var hoveredRow: String?
+    @State private var dropTargetedProject: String?
+    @State private var draggingKind: String? // "project" or "thread"
     @FocusState private var searching: Bool
 
     private let defaultVisibleThreads = 5
 
     private var pinned: [String] { (try? JSONDecoder().decode([String].self, from: pins)) ?? [] }
+    private var projectOrder: [String] { (try? JSONDecoder().decode([String].self, from: orderData)) ?? [] }
+    private var hiddenProjects: [String] { (try? JSONDecoder().decode([String].self, from: hiddenData)) ?? [] }
+    private var threadAssignments: [String: String] { (try? JSONDecoder().decode([String: String].self, from: assignmentData)) ?? [:] }
+
+    private func savePinned(_ next: [String]) {
+        if let data = try? JSONEncoder().encode(next) { pins = data }
+    }
+    private func saveOrder(_ next: [String]) {
+        if let data = try? JSONEncoder().encode(next) { orderData = data }
+    }
+    private func saveHidden(_ next: [String]) {
+        if let data = try? JSONEncoder().encode(next) { hiddenData = data }
+    }
+    private func saveAssignments(_ next: [String: String]) {
+        if let data = try? JSONEncoder().encode(next) { assignmentData = data }
+    }
+    private func hideProject(_ path: String) {
+        var next = hiddenProjects
+        if !next.contains(path) { next.append(path) }
+        saveHidden(next)
+        if pinned.contains(path) { savePinned(pinned.filter { $0 != path }) }
+    }
+    private func unhideProject(_ path: String) {
+        saveHidden(hiddenProjects.filter { $0 != path })
+        collapsed.remove(path)
+    }
+    private func assignThread(key: String, naturalWorkspace: String?, to targetPath: String) {
+        var next = threadAssignments
+        if let naturalWorkspace, naturalWorkspace == targetPath {
+            next.removeValue(forKey: key)
+        } else {
+            next[key] = targetPath
+        }
+        saveAssignments(next)
+        unhideProject(targetPath)
+    }
+    private func resetThreadAssignment(ref: String?, threadID: String?, tabID: UUID?) {
+        var next = threadAssignments
+        if let ref, !ref.isEmpty { next.removeValue(forKey: "ref:\(ref)") }
+        if let threadID, !threadID.isEmpty { next.removeValue(forKey: "thread:\(threadID)") }
+        if let tabID { next.removeValue(forKey: "tab:\(tabID.uuidString)") }
+        saveAssignments(next)
+    }
+
     private var attention: Set<UUID> {
         Set(model.terminalSessions.compactMap { session in
             let activity = model.activity(session)
@@ -211,7 +307,9 @@ struct ProjectNavigator: View {
     private var groups: [NavigatorProject] {
         NavigatorProject.groups(pinned: pinned, recent: [model.workspace] + model.workspaces,
                                 tabs: model.tabLayout.tabs, history: model.navigatorRows, profiles: model.profiles,
-                                query: query, attention: attentionOnly ? attention : nil)
+                                query: query, attention: attentionOnly ? attention : nil,
+                                customOrder: projectOrder, hidden: Set(hiddenProjects),
+                                assignments: threadAssignments)
     }
 
     var body: some View {
@@ -267,12 +365,12 @@ struct ProjectNavigator: View {
                             let nodes = project.threadTree(sessions: model.terminalSessions, allHistory: model.navigatorRows)
                             let disambiguate = (nameCounts[project.name.lowercased()] ?? 0) > 1
                             let isCollapsed = collapsed.contains(project.id) && query.isEmpty && !attentionOnly
-                            folder(project, threadCount: nodes.count, disambiguate: disambiguate, isCollapsed: isCollapsed)
+                            folder(project, visiblePaths: projects.map(\.id), threadCount: nodes.count, disambiguate: disambiguate, isCollapsed: isCollapsed)
                             if !isCollapsed {
                                 let showAll = !query.isEmpty || attentionOnly || expandedAll.contains(project.id)
                                 let visibleNodes = showAll ? nodes : Array(nodes.prefix(defaultVisibleThreads))
                                 ForEach(visibleNodes) { node in
-                                    threadRow(node)
+                                    threadRow(node, projectID: project.id)
                                 }
                                 if !showAll && nodes.count > defaultVisibleThreads {
                                     Button { expandedAll.insert(project.id) } label: {
@@ -293,6 +391,9 @@ struct ProjectNavigator: View {
                                 }
                             }
                         }
+                        if !hiddenProjects.isEmpty && !attentionOnly {
+                            hiddenProjectsSection
+                        }
                     }.padding(.horizontal, 6).padding(.bottom, 10)
                 }
                 .onChange(of: model.selectedTerminalID) { _, id in
@@ -301,19 +402,106 @@ struct ProjectNavigator: View {
                         proxy.scrollTo("tab:\(id.uuidString)")
                     }
                 }
+                .onChange(of: model.workspace) { oldPath, newPath in
+                    if oldPath != newPath && !newPath.isEmpty && hiddenProjects.contains(newPath) {
+                        unhideProject(newPath)
+                    }
+                }
             }
         }
     }
 
-    private func folder(_ project: NavigatorProject, threadCount: Int, disambiguate: Bool, isCollapsed: Bool) -> some View {
+    private var hiddenProjectsSection: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Button { showHiddenList.toggle() } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: showHiddenList ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                        Image(systemName: "eye.slash").font(.system(size: 10))
+                        Text("已隐藏 \(hiddenProjects.count) 个项目").font(.caption2)
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                if showHiddenList {
+                    Button("全部显示") { saveHidden([]); showHiddenList = false }
+                        .buttonStyle(.plain).font(.caption2).foregroundStyle(palette.color("accent"))
+                }
+            }
+            .padding(.horizontal, 8).padding(.top, 8)
+            if showHiddenList {
+                ForEach(hiddenProjects, id: \.self) { path in
+                    HStack(spacing: 6) {
+                        Text(URL(fileURLWithPath: path).lastPathComponent)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Button { unhideProject(path) } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "eye").font(.system(size: 10))
+                                Text("显示").font(.caption2)
+                            }
+                            .foregroundStyle(palette.color("accent"))
+                        }
+                        .buttonStyle(.plain)
+                        .help("恢复显示 \(path)")
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 3)
+                }
+            }
+        }
+    }
+
+    private func handleDrop(items: [String], onto targetPath: String, visiblePaths: [String]) -> Bool {
+        defer { draggingKind = nil; dropTargetedProject = nil }
+        guard let payload = items.first else { return false }
+        if payload.hasPrefix("project:") {
+            let sourcePath = String(payload.dropFirst("project:".count))
+            guard !sourcePath.isEmpty, sourcePath != targetPath else { return false }
+            let sourcePinned = pinned.contains(sourcePath)
+            let targetPinned = pinned.contains(targetPath)
+            var nextPinned = pinned
+            if sourcePinned && targetPinned {
+                nextPinned = NavigatorProject.reorderProjects(visible: visiblePaths.filter { pinned.contains($0) },
+                                                              savedOrder: nextPinned, source: sourcePath, target: targetPath)
+            } else if sourcePinned && !targetPinned {
+                nextPinned.removeAll { $0 == sourcePath }
+            } else if !sourcePinned && targetPinned {
+                if let idx = nextPinned.firstIndex(of: targetPath) {
+                    nextPinned.insert(sourcePath, at: idx)
+                } else {
+                    nextPinned.append(sourcePath)
+                }
+            }
+            savePinned(nextPinned)
+            saveOrder(NavigatorProject.reorderProjects(visible: visiblePaths, savedOrder: projectOrder,
+                                                       source: sourcePath, target: targetPath))
+            return true
+        }
+        if payload.hasPrefix("thread:") {
+            let body = String(payload.dropFirst("thread:".count))
+            let parts = body.split(separator: "\u{1F}", maxSplits: 1, omittingEmptySubsequences: false)
+            let key = String(parts[0])
+            let natural = parts.count > 1 ? String(parts[1]) : nil
+            guard !key.isEmpty else { return false }
+            assignThread(key: key, naturalWorkspace: natural, to: targetPath)
+            return true
+        }
+        return false
+    }
+
+    private func folder(_ project: NavigatorProject, visiblePaths: [String], threadCount: Int, disambiguate: Bool, isCollapsed: Bool) -> some View {
         let path = project.id
         let isSSH = project.tabs.first?.sshHost != nil
         let isPinned = pinned.contains(path)
         let isCurrent = !isSSH && model.workspace == path
         let isHovered = hoveredProject == path
+        let isDropTarget = dropTargetedProject == path
         let label = project.tabs.first?.sshHost.map { "SSH · \($0)" }
             ?? (disambiguate && !project.parentName.isEmpty ? "\(project.name) · \(project.parentName)" : project.name)
-        return HStack(spacing: 4) {
+        let row = HStack(spacing: 4) {
             Button {
                 if isSSH, let tab = project.tabs.first {
                     model.selectTab(tab.id)
@@ -334,10 +522,10 @@ struct ProjectNavigator: View {
                         .opacity(threadCount == 0 ? 0.25 : 0.8)
                     Image(systemName: isCurrent ? "folder.fill" : "folder")
                         .font(.system(size: 12))
-                        .foregroundStyle(palette.color(isCurrent ? "accent" : "muted"))
+                        .foregroundStyle(palette.color(isCurrent || isDropTarget ? "accent" : "muted"))
                     Text(label)
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(palette.color(isCurrent ? "text" : "muted"))
+                        .foregroundStyle(palette.color(isCurrent || isDropTarget ? "text" : "muted"))
                         .lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 4)
                     if isCollapsed && threadCount > 0 {
@@ -347,7 +535,7 @@ struct ProjectNavigator: View {
                 .padding(.vertical, 5).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(isSSH ? "远端任务 \(path)" : "\(path)\n点击切换目录或展开/收起对话")
+            .help(isSSH ? "远端任务 \(path)" : "\(path)\n点击切换目录或展开/收起；可拖动调整项目顺序，或将对话拖入归属此项目")
 
             if !isSSH {
                 if isHovered || isCurrent {
@@ -365,8 +553,7 @@ struct ProjectNavigator: View {
                 }
                 if isPinned || isHovered {
                     Button {
-                        let next = isPinned ? pinned.filter { $0 != path } : [path] + pinned
-                        if let data = try? JSONEncoder().encode(next) { pins = data }
+                        savePinned(isPinned ? pinned.filter { $0 != path } : [path] + pinned)
                     } label: {
                         Image(systemName: isPinned ? "pin.fill" : "pin").font(.system(size: 10))
                             .foregroundStyle(palette.color(isPinned ? "accent" : "overlay1")).frame(width: 18, height: 20)
@@ -374,10 +561,59 @@ struct ProjectNavigator: View {
                     .buttonStyle(.plain)
                     .help(isPinned ? "取消置顶" : "置顶项目")
                 }
+                if isHovered {
+                    Button { hideProject(path) } label: {
+                        Image(systemName: "eye.slash").font(.system(size: 10))
+                            .foregroundStyle(palette.color("overlay1")).frame(width: 18, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .help("从侧栏隐藏项目（不删除本地历史）")
+                }
             }
         }
         .padding(.horizontal, 6).padding(.top, 6)
+        .background(isDropTarget ? palette.color("accent").opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 7))
+        .overlay {
+            if isDropTarget {
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(palette.color("accent"), style: StrokeStyle(lineWidth: 1.2, dash: draggingKind == "thread" ? [4, 2] : []))
+            }
+        }
         .onHover { hovering in hoveredProject = hovering ? path : (hoveredProject == path ? nil : hoveredProject) }
+        .contextMenu {
+            if !isSSH {
+                Button("在 \(project.name) 中新建对话") {
+                    model.setWorkspace(path); collapsed.remove(path); model.requestLaunch()
+                }.disabled(!model.canLaunch)
+                Button(isPinned ? "取消置顶" : "置顶项目") {
+                    savePinned(isPinned ? pinned.filter { $0 != path } : [path] + pinned)
+                }
+                Divider()
+                Button("从侧栏隐藏项目") { hideProject(path) }
+            }
+        }
+
+        return Group {
+            if isSSH {
+                row
+            } else {
+                row
+                    .draggable("project:\(path)") {
+                        HStack(spacing: 5) {
+                            Image(systemName: "folder.fill")
+                            Text(label).font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(palette.color("surface0"), in: RoundedRectangle(cornerRadius: 6))
+                        .onAppear { draggingKind = "project" }
+                    }
+                    .dropDestination(for: String.self) { items, _ in
+                        handleDrop(items: items, onto: path, visiblePaths: visiblePaths)
+                    } isTargeted: { targeted in
+                        dropTargetedProject = targeted ? path : (dropTargetedProject == path ? nil : dropTargetedProject)
+                    }
+            }
+        }
     }
 
     private func dotColor(_ kind: SessionStatusDotKind) -> Color {
@@ -397,16 +633,16 @@ struct ProjectNavigator: View {
     }
 
     @ViewBuilder
-    private func threadRow(_ node: NavigatorThreadNode) -> some View {
+    private func threadRow(_ node: NavigatorThreadNode, projectID: String) -> some View {
         switch node.kind {
         case .tab(let tab):
-            tabThreadRow(tab, node: node).id(node.id)
+            tabThreadRow(tab, node: node, projectID: projectID).id(node.id)
         case .history(let entry):
-            historyThreadRow(entry, node: node).id(node.id)
+            historyThreadRow(entry, node: node, projectID: projectID).id(node.id)
         }
     }
 
-    private func tabThreadRow(_ tab: WorkspaceTab, node: NavigatorThreadNode) -> some View {
+    private func tabThreadRow(_ tab: WorkspaceTab, node: NavigatorThreadNode, projectID: String) -> some View {
         let session = model.terminalSessions.first { $0.id == tab.id }
         let matchedEntry = session == nil ? tab.resolve(model.navigatorRows) : nil
         let activity = session.map(model.activity)
@@ -434,17 +670,23 @@ struct ProjectNavigator: View {
             if session != nil && session?.isRunning == false { return "已结束 · \(profile)" }
             return nil
         }()
+        let isReassigned = tab.sshHost == nil && projectID != tab.workspace
+        let assignKey = NavigatorProject.threadAssignmentKey(
+            ref: tab.reference ?? matchedEntry?.history_ref,
+            threadID: tab.thread ?? session?.threadID ?? matchedEntry?.sessionID,
+            tabID: tab.id
+        )
         let tooltip: String = {
             var lines = [title, "\(tab.client.title) · \(profile) · \(tab.model)"]
             if let src = node.forkSourceTitle, !src.isEmpty {
                 let via = routeTag.map { "（\($0)）" } ?? ""
                 lines.append("分支自「\(src)」\(via)")
             }
-            lines.append(tab.workspace)
+            lines.append(isReassigned ? "原始目录：\(tab.workspace)" : tab.workspace)
             return lines.joined(separator: "\n")
         }()
 
-        return Button { model.selectTab(tab.id) } label: {
+        let button = Button { model.selectTab(tab.id) } label: {
             rowLayout(
                 depth: node.depth,
                 nested: node.nestedUnderParent,
@@ -467,25 +709,47 @@ struct ProjectNavigator: View {
             if node.isFork {
                 Button("跳转到源对话") { model.jumpToForkSource(ref: node.forkSourceRef, sessionID: node.forkSourceID) }
             }
+            if isReassigned {
+                Button("恢复默认目录归属") {
+                    resetThreadAssignment(ref: tab.reference ?? matchedEntry?.history_ref,
+                                          threadID: tab.thread ?? session?.threadID ?? matchedEntry?.sessionID,
+                                          tabID: tab.id)
+                }
+            }
             Button("关闭标签", role: .destructive) { model.closeTab(tab.id) }
+        }
+
+        return Group {
+            if tab.sshHost == nil, let assignKey {
+                button.draggable("thread:\(assignKey)\u{1F}\(tab.workspace)") {
+                    Text(title).font(.caption).lineLimit(1)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(palette.color("surface0"), in: RoundedRectangle(cornerRadius: 6))
+                        .onAppear { draggingKind = "thread" }
+                }
+            } else {
+                button
+            }
         }
     }
 
-    private func historyThreadRow(_ entry: LocalHistoryEntry, node: NavigatorThreadNode) -> some View {
+    private func historyThreadRow(_ entry: LocalHistoryEntry, node: NavigatorThreadNode, projectID: String) -> some View {
         let profile = entry.isGlobal ? "系统全局" : entry.profile_name
         let routeTag = node.isFork ? forkRouteTag(sourceProfile: node.forkSourceProfile, currentProfile: profile) : nil
         let subtitle: String? = routeTag ?? (entry.project_path?.isEmpty == false ? entry.project_path : nil)
+        let isReassigned = projectID != entry.workspace
+        let assignKey = NavigatorProject.threadAssignmentKey(ref: entry.history_ref, threadID: entry.sessionID)
         let tooltip: String = {
             var lines = [entry.title, "\(entry.clientKind.title) · \(profile) · \(entry.model)"]
             if let src = node.forkSourceTitle, !src.isEmpty {
                 let via = routeTag.map { "（\($0)）" } ?? ""
                 lines.append("分支自「\(src)」\(via)")
             }
-            lines.append(entry.workspace)
+            lines.append(isReassigned ? "原始目录：\(entry.workspace)" : entry.workspace)
             return lines.joined(separator: "\n")
         }()
 
-        return Button { model.openNavigatorEntry(entry) } label: {
+        let button = Button { model.openNavigatorEntry(entry) } label: {
             rowLayout(
                 depth: node.depth,
                 nested: node.nestedUnderParent,
@@ -506,6 +770,24 @@ struct ProjectNavigator: View {
             Button("换 API 继续（分支）…") { model.openForkForHistory(entry) }
             if node.isFork {
                 Button("跳转到源对话") { model.jumpToForkSource(ref: node.forkSourceRef, sessionID: node.forkSourceID) }
+            }
+            if isReassigned {
+                Button("恢复默认目录归属") {
+                    resetThreadAssignment(ref: entry.history_ref, threadID: entry.sessionID, tabID: nil)
+                }
+            }
+        }
+
+        return Group {
+            if let assignKey {
+                button.draggable("thread:\(assignKey)\u{1F}\(entry.workspace)") {
+                    Text(entry.title).font(.caption).lineLimit(1)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(palette.color("surface0"), in: RoundedRectangle(cornerRadius: 6))
+                        .onAppear { draggingKind = "thread" }
+                }
+            } else {
+                button
             }
         }
     }

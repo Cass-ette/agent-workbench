@@ -17,6 +17,7 @@ import {
   FolderOpen,
   GitBranch,
   KeyRound,
+  Layers,
   List,
   Maximize2,
   MessageSquare,
@@ -25,6 +26,7 @@ import {
   RefreshCw,
   Search,
   Settings2,
+  SlidersHorizontal,
   Square,
   TerminalSquare,
   Trash2,
@@ -47,6 +49,8 @@ import { bookmark, historyScope as tabScopeOf, insertRestored, matchesTab, readS
 import { reorderSessions, tabDropTarget } from "./SessionOrder";
 import { ConversationPane, phaseLabel, sessionDotKind, useSessionActivity } from "./SessionActivity";
 import { SwitchApiForkDialog, type ForkTarget } from "./SwitchApiForkDialog";
+import { RouteComposer } from "./RouteComposer";
+import { formatDuration as formatRouteDuration, type RouteConfig, type RouteRuntimeStatus } from "./RouteModel";
 import { DiffDrawer, useGitStatus } from "./DiffDrawer";
 import { CommandPalette } from "./CommandPalette";
 import { dropInChat } from "./ChatAttachments";
@@ -252,6 +256,11 @@ function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [forkSource, setForkSource] = useState<LocalConversation | null>(null);
   const [resolvingFork, setResolvingFork] = useState(false);
+  const [routes, setRoutes] = useState<RouteConfig[]>([]);
+  const [routeComposerOpen, setRouteComposerOpen] = useState(false);
+  const [editingRouteId, setEditingRouteId] = useState<string | undefined>(undefined);
+  const [routeStatus, setRouteStatus] = useState<RouteRuntimeStatus>({ active: {}, pins: {}, cooldowns: {}, events: [] });
+  const [routePopoverOpen, setRoutePopoverOpen] = useState(false);
   const [historyVersion, setHistoryVersion] = useState(0);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -264,10 +273,12 @@ function App() {
   const addedCatalog = useRef<{ id: string; reload: number; catalog: ModelCatalog } | null>(null);
   const pendingExits = useRef(new Map<string, number>());
 
-  const selectedProfile = useMemo(
-    () => config.profiles.find((profile) => profile.id === config.selected_profile_id),
-    [config.profiles, config.selected_profile_id],
-  );
+  const selectedProfile = useMemo(() => {
+    const direct = config.profiles.find((profile) => profile.id === config.selected_profile_id);
+    if (direct) return direct;
+    const route = routes.find((r) => r.id === config.selected_profile_id);
+    return route ? { id: route.id, name: route.name, gateway: `route://${route.id}` } : undefined;
+  }, [config.profiles, config.selected_profile_id, routes]);
   const activeSession = sessions.find((session) => session.id === selectedSessionId);
   const gitWorkspace = activeSession && !activeSession.sshHost ? activeSession.workspace : config.workspace;
   const git = useGitStatus(gitWorkspace, loaded && !!gitWorkspace && !activeSession?.sshHost);
@@ -533,10 +544,28 @@ function App() {
       .finally(() => {
         if (!cancelled) setLoaded(true);
       });
+    invoke<RouteConfig[]>("list_routes")
+      .then((items) => { if (!cancelled && Array.isArray(items)) setRoutes(items); })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    if (!loaded || !isTauri()) return;
+    const hasRunningRoute = sessions.some(s => s.exitCode === null && s.profileId?.startsWith("route-"));
+    if (!hasRunningRoute) return;
+    let cancelled = false;
+    const poll = () => {
+      invoke<RouteRuntimeStatus>("route_runtime_status")
+        .then(status => { if (!cancelled && status) setRouteStatus(status); })
+        .catch(() => undefined);
+    };
+    poll();
+    const timer = window.setInterval(poll, 3000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [loaded, sessions]);
 
   useEffect(() => {
     if (!isTauri() || !loaded) return;
@@ -1217,6 +1246,10 @@ function App() {
             <div>
               <h2>调用配置</h2>
             </div>
+            <button type="button" className="sidebar-route-btn" title="积木式编排多个 API 的模型白名单、优先级与自动回退"
+              onClick={() => { setEditingRouteId(undefined); setRouteComposerOpen(true); }}>
+              <Layers size={12} />编排
+            </button>
             <button className="icon-button sidebar-add" title="添加调用配置" onClick={() => setShowProfileDialog(true)}>
               <Plus size={16} />
             </button>
@@ -1239,6 +1272,26 @@ function App() {
                 </button>
               </div>
             ))}
+            {routes.length > 0 && <div className="route-subhead">路由方案</div>}
+            {routes.map((route) => {
+              const virtualProfile: KeyProfile = { id: route.id, name: route.name, gateway: `route://${route.id}` };
+              const nodeCount = route.rules.reduce((sum, r) => sum + r.nodes.length, 0);
+              return (
+                <div key={route.id} className={`profile-row ${launchScope === "workbench" && route.id === config.selected_profile_id ? "selected" : ""}`}>
+                  <button className="profile-select" onClick={() => selectProfile(virtualProfile)}>
+                    <span className="profile-indicator"><Layers size={14} /></span>
+                    <span className="profile-copy">
+                      <strong>{route.name}</strong>
+                      <small>本地路由 · {nodeCount} 节点</small>
+                    </span>
+                    {launchScope === "workbench" && route.id === config.selected_profile_id && <Check size={14} className="profile-check" />}
+                  </button>
+                  <button className="icon-button" title={`编辑路由积木 ${route.name}`} onClick={() => { setEditingRouteId(route.id); setRouteComposerOpen(true); }}>
+                    <SlidersHorizontal size={13} />
+                  </button>
+                </div>
+              );
+            })}
             {!config.profiles.length && (
               <button className="empty-profile" onClick={() => setShowProfileDialog(true)}>
                 <KeyRound size={17} />
@@ -1413,9 +1466,97 @@ function App() {
                   <List size={14} /><span>运行列表</span>{sessions.length}
                   {activity.unread.size > 0 && <b className="unread-count" title="新回复">{activity.unread.size}</b>}
                 </button>
-                {activeSession && <small className="session-meta-pill" title={`${activeSession.workspace} · ${activeSession.profileName} · ${activeSession.model}`}>
-                  {activeSession.profileName}{activeSession.model ? ` · ${activeSession.model}` : ""}{activeSession.permissions && ` · ${activeSession.permissions}`}
-                </small>}
+                {activeSession && (() => {
+                  const activeRoute = activeSession.profileId?.startsWith("route-")
+                    ? routes.find(r => r.id === activeSession.profileId)
+                    : undefined;
+                  if (!activeRoute) {
+                    return <small className="session-meta-pill" title={`${activeSession.workspace} · ${activeSession.profileName} · ${activeSession.model}`}>
+                      {activeSession.profileName}{activeSession.model ? ` · ${activeSession.model}` : ""}{activeSession.permissions && ` · ${activeSession.permissions}`}
+                    </small>;
+                  }
+                  const ev = routeStatus.active[activeRoute.id];
+                  const pinnedNodeId = routeStatus.pins[activeRoute.id];
+                  const cds = routeStatus.cooldowns[activeRoute.id] ?? {};
+                  const failedOver = !!(ev?.failovers?.length);
+                  const pillText = ev
+                    ? (ev.failovers.length
+                      ? `${ev.failovers[0].profile_name}(${ev.failovers[0].reason}) ↪ ${ev.profile_name}`
+                      : `${ev.profile_name} · ${activeSession.model}`)
+                    : `路由 · ${activeRoute.name}`;
+                  return (
+                    <div className="route-status-wrap">
+                      <button type="button" className={`route-status-pill ${failedOver ? "failover" : ""}`}
+                        title="点击查看实时路由状态或运行中热切换上游（无需重启终端）"
+                        onClick={() => {
+                          setRoutePopoverOpen(o => !o);
+                          invoke<RouteRuntimeStatus>("route_runtime_status", { routeId: activeRoute.id })
+                            .then(st => { if (st) setRouteStatus(st); }).catch(() => undefined);
+                        }}>
+                        <span className="route-status-dot" />
+                        <span>{pillText}</span>
+                        <ChevronDown size={11} />
+                      </button>
+                      {routePopoverOpen && (
+                        <div className="route-popover" role="dialog" aria-label="路由实时控制">
+                          <div className="route-popover-head">
+                            <strong>{activeRoute.name}</strong>
+                            <button type="button" className="rc-link-btn" onClick={() => {
+                              setRoutePopoverOpen(false);
+                              setEditingRouteId(activeRoute.id);
+                              setRouteComposerOpen(true);
+                            }}>编辑积木…</button>
+                          </div>
+                          <p className="route-popover-note">点击任意上游即可在运行中热切换，下一轮请求立即生效，不中断当前终端。</p>
+                          {activeRoute.rules.flatMap(r => r.nodes).map(node => {
+                            const pname = config.profiles.find(p => p.id === node.profile_id)?.name ?? node.profile_id;
+                            const isPinned = pinnedNodeId === node.id;
+                            const isHit = ev?.node_id === node.id;
+                            const cd = cds[node.id];
+                            return (
+                              <div key={node.id} className="route-popover-node">
+                                <div>
+                                  <strong>{pname}</strong>
+                                  {cd ? <small className="cooling">冷却中 {formatRouteDuration(cd.remaining_sec)}（{cd.reason}）</small>
+                                    : isPinned ? <small className="pinned">已手动锁定此上游</small>
+                                    : isHit ? <small>当前命中 · TTFB {ev.ttfb_ms}ms</small>
+                                    : <small>待命</small>}
+                                </div>
+                                <button type="button" className="secondary-button" onClick={() => {
+                                  invoke<RouteRuntimeStatus>("pin_route_upstream", {
+                                    routeId: activeRoute.id,
+                                    nodeId: isPinned ? null : node.id,
+                                  }).then(st => {
+                                    if (st) setRouteStatus(st);
+                                    setNotice(isPinned ? "已恢复自动优先。" : `已热切到 ${pname}，下一轮请求立即生效。`);
+                                  }).catch(cause => setError(errorMessage(cause)));
+                                }}>
+                                  {isPinned ? "取消锁定" : "热切到此"}
+                                </button>
+                              </div>
+                            );
+                          })}
+                          {(pinnedNodeId || Object.keys(cds).length > 0) && (
+                            <div className="route-popover-foot">
+                              {pinnedNodeId && (
+                                <button type="button" className="rc-link-btn" onClick={() => {
+                                  invoke<RouteRuntimeStatus>("pin_route_upstream", { routeId: activeRoute.id, nodeId: null })
+                                    .then(st => { if (st) setRouteStatus(st); }).catch(() => undefined);
+                                }}>恢复自动优先</button>
+                              )}
+                              {Object.keys(cds).length > 0 && (
+                                <button type="button" className="rc-link-btn" onClick={() => {
+                                  invoke<RouteRuntimeStatus>("reset_route_cooldowns", { routeId: activeRoute.id })
+                                    .then(st => { if (st) setRouteStatus(st); }).catch(() => undefined);
+                                }}>清除冷却</button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
               <div className="terminal-toolbar-actions">
                 {activeSession && !terminalFullscreen &&
@@ -1730,6 +1871,32 @@ function App() {
           busy={isStarting}
           onClose={() => setForkSource(null)}
           onConfirm={(target) => forkWithTarget(forkSource, target)}
+        />
+      )}
+      {routeComposerOpen && (
+        <RouteComposer
+          routes={routes}
+          profiles={config.profiles}
+          initialRouteId={editingRouteId}
+          defaultProtocol={config.client === "codex" ? "openai_responses" : config.client === "agy" ? "openai_chat" : "anthropic"}
+          onClose={() => setRouteComposerOpen(false)}
+          onSave={async (draft) => {
+            const saved = await invoke<RouteConfig>("save_route", { route: draft });
+            setRoutes(prev => prev.some(r => r.id === saved.id)
+              ? prev.map(r => r.id === saved.id ? saved : r)
+              : [...prev, saved]);
+            await selectProfile({ id: saved.id, name: saved.name, gateway: `route://${saved.id}` });
+            setNotice(`已保存并选中路由方案「${saved.name}」。`);
+            return saved;
+          }}
+          onDelete={async (routeId) => {
+            await invoke("delete_route", { routeId });
+            setRoutes(prev => prev.filter(r => r.id !== routeId));
+            if (config.selected_profile_id === routeId && config.profiles[0]) {
+              await selectProfile(config.profiles[0]);
+            }
+            setNotice("已删除路由方案。");
+          }}
         />
       )}
       {showSSHConnection && <SSHConnection close={() => setShowSSHConnection(false)} />}

@@ -99,6 +99,9 @@ struct ManagerView: View {
         .sheet(item: $model.forkTargetEntry) { entry in
             SwitchApiForkSheet(model: model, source: entry)
         }
+        .sheet(isPresented: $model.isRouteComposerPresented) {
+            RouteComposerSheet(model: model)
+        }
         .confirmationDialog("从历史创建分支？", isPresented: $model.isRestoreConfirmationPresented,
                             titleVisibility: .visible) {
             Button("创建分支并启动") { model.launchConfirmed() }
@@ -174,12 +177,23 @@ struct ManagerView: View {
 
     private var profilesSection: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
+            HStack(spacing: 8) {
                 Text("调用配置")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
                 #if !WORKBENCH_LOCAL_UPDATE_TEST
+                Button {
+                    model.openRouteComposer()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "square.stack.3d.up").font(.system(size: 11))
+                        Text("编排").font(.system(size: 11))
+                    }
+                    .foregroundStyle(palette.color("accent"))
+                }
+                .buttonStyle(.borderless)
+                .help("积木式编排多个 API 的模型白名单、优先级与自动回退")
                 Button {
                     isAddProfilePresented = true
                 } label: {
@@ -252,6 +266,45 @@ struct ManagerView: View {
                                         profilePendingDeletion = profile
                                         isProfileDeleteConfirmationPresented = true
                                     }.disabled(model.isDeletingProfile)
+                                }
+                            }
+                        }
+                        if !model.routes.isEmpty {
+                            HStack {
+                                Text("路由方案")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 2)
+                            ForEach(model.routes) { route in
+                                let selected = route.id == model.selectedProfileID && model.launchScope == .workbench
+                                HStack(spacing: 6) {
+                                    Button {
+                                        model.launchScope = .workbench
+                                        Task { await model.selectProfile(route.asVirtualProfile) }
+                                    } label: {
+                                        HStack(spacing: 7) {
+                                            Image(systemName: selected ? "checkmark.circle.fill" : "square.stack.3d.up")
+                                                .foregroundStyle(selected ? palette.color("accent") : palette.color("green"))
+                                            Text(route.name).lineLimit(1)
+                                            Spacer(minLength: 4)
+                                            Text("\(route.totalNodeCount)节点")
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                        }.contentShape(Rectangle())
+                                    }.buttonStyle(.plain)
+                                    .help("路由方案「\(route.name)」 · \(route.routeProtocol.title) · \(route.totalNodeCount) 个节点")
+                                    Button { model.openRouteComposer(editing: route.id) } label: {
+                                        Image(systemName: "slider.horizontal.3").frame(width: 22, height: 24).contentShape(Rectangle())
+                                    }.buttonStyle(.borderless).help("编辑路由积木「\(route.name)」")
+                                }
+                                .padding(.horizontal, 8).frame(height: 30)
+                                .background(selected ? palette.color("accent").opacity(0.13) : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: 6))
+                                .contextMenu {
+                                    Button("编辑积木编排…") { model.openRouteComposer(editing: route.id) }
+                                    Button("删除路由方案", role: .destructive) { Task { await model.deleteRoute(route.id) } }
                                 }
                             }
                         }

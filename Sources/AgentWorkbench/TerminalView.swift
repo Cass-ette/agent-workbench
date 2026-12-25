@@ -291,6 +291,7 @@ struct TerminalPanel: View {
     @Binding var isDiffPresented: Bool
     let onRefreshGit: () -> Void
     @State private var renameTarget: TerminalSession?
+    @State private var routePopoverSessionID: UUID?
     @State private var mountedConversations: Set<UUID> = []
 
     private func dotColor(_ kind: SessionStatusDotKind) -> SwiftUI.Color {
@@ -344,14 +345,18 @@ struct TerminalPanel: View {
                 }
                 Spacer()
                 if let session = activeSession {
-                    Text("\(session.profileName) · \(session.model)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 7).padding(.vertical, 2)
-                        .background(palette.color("surface0").opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help("\(session.profileName) · \(session.permissions) · \(session.workspace)")
+                    if session.profileID.hasPrefix("route-"), let route = model.routes.first(where: { $0.id == session.profileID }) {
+                        routeStatusPill(session: session, route: route)
+                    } else {
+                        Text("\(session.profileName) · \(session.model)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(palette.color("surface0").opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help("\(session.profileName) · \(session.permissions) · \(session.workspace)")
+                    }
                 } else {
                     Text("每个标签运行独立进程")
                         .font(.system(size: 11, design: .monospaced))
@@ -563,6 +568,102 @@ struct TerminalPanel: View {
         .background(Color(nsColor: NSColor(hex: style.effectiveSettings(for: palette).background)))
         .sheet(item: $renameTarget) { session in
             TerminalRenameSheet(model: model, session: session)
+        }
+    }
+
+    @ViewBuilder
+    private func routeStatusPill(session: TerminalSession, route: RouteConfig) -> some View {
+        let activeEvent = model.routeRuntimeStatus.active[route.id]
+        let pinnedNodeID = model.routeRuntimeStatus.pins[route.id]
+        let cooldowns = model.routeRuntimeStatus.cooldowns[route.id] ?? [:]
+        let failedOver = !(activeEvent?.failovers.isEmpty ?? true)
+        let pillColor = failedOver ? palette.color("peach") : palette.color("green")
+        let label: String = {
+            if let ev = activeEvent {
+                if let firstHop = ev.failovers.first {
+                    return "\(firstHop.profile_name)(\(firstHop.reason)) ↪ \(ev.profile_name)"
+                }
+                return "\(ev.profile_name) · \(session.model)"
+            }
+            return "路由 · \(route.name)"
+        }()
+        Button {
+            routePopoverSessionID = routePopoverSessionID == session.id ? nil : session.id
+            Task { await model.refreshRouteRuntimeStatus(routeID: route.id) }
+        } label: {
+            HStack(spacing: 5) {
+                Circle().fill(pillColor).frame(width: 6, height: 6)
+                Text(label).lineLimit(1).truncationMode(.middle)
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+            }
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(failedOver ? palette.color("peach") : .secondary)
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(pillColor.opacity(failedOver ? 0.14 : 0.08), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(pillColor.opacity(0.35), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .help("点击查看实时路由状态或运行中热切换上游（无需重启终端）")
+        .popover(isPresented: Binding(
+            get: { routePopoverSessionID == session.id },
+            set: { if !$0 { routePopoverSessionID = nil } }
+        )) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(route.name).font(.system(size: 12.5, weight: .semibold))
+                    Spacer()
+                    Button("编辑积木…") {
+                        routePopoverSessionID = nil
+                        model.openRouteComposer(editing: route.id)
+                    }.buttonStyle(.borderless).font(.caption)
+                }
+                Text("点击任意上游即可在运行中热切换，下一轮请求立即生效，不中断当前终端。")
+                    .font(.caption2).foregroundStyle(.secondary)
+                Divider()
+                ForEach(route.rules.flatMap(\.nodes)) { node in
+                    let pname = model.profiles.first { $0.id == node.profile_id }?.name ?? node.profile_id
+                    let isPinned = pinnedNodeID == node.id
+                    let isActive = activeEvent?.node_id == node.id
+                    let cd = cooldowns[node.id]
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(cd != nil ? palette.color("peach") : (isActive || isPinned ? palette.color("green") : palette.color("overlay0")))
+                            .frame(width: 7, height: 7)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(pname).font(.system(size: 12, weight: isPinned || isActive ? .semibold : .regular))
+                            if let cd {
+                                Text("冷却中 \(RouteSimulator.formatDuration(cd.remaining_sec))（\(cd.reason)）")
+                                    .font(.caption2).foregroundStyle(palette.color("peach"))
+                            } else if isPinned {
+                                Text("已手动锁定此上游").font(.caption2).foregroundStyle(palette.color("accent"))
+                            } else if isActive, let ttfb = activeEvent?.ttfb_ms {
+                                Text("当前命中 · TTFB \(ttfb)ms").font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Button(isPinned ? "取消锁定" : "热切到此") {
+                            Task { await model.pinRouteUpstream(routeID: route.id, nodeID: isPinned ? nil : node.id) }
+                        }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                    }
+                }
+                if !cooldowns.isEmpty || pinnedNodeID != nil {
+                    Divider()
+                    HStack {
+                        if pinnedNodeID != nil {
+                            Button("恢复自动优先") { Task { await model.pinRouteUpstream(routeID: route.id, nodeID: nil) } }
+                                .buttonStyle(.borderless).font(.caption)
+                        }
+                        Spacer()
+                        if !cooldowns.isEmpty {
+                            Button("清除冷却") { Task { await model.resetRouteCooldowns(routeID: route.id) } }
+                                .buttonStyle(.borderless).font(.caption)
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .frame(width: 300)
         }
     }
 }

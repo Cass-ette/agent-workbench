@@ -1642,4 +1642,66 @@ describe("工作会话配置", () => {
     await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(2));
     expect(screen.getAllByRole("tab")[1].getAttribute("aria-selected")).toBe("true");
   });
+
+  it("侧栏支持隐藏与恢复项目、拖动排序项目，以及拖动对话归属到目标项目而不改写原恢复目录", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const alpha = "C:\\work\\alpha";
+    const beta = "C:\\work\\beta";
+    const rows = [
+      { id: "t-a", history_ref: "ref-a", client: "codex", title: "Alpha 对话", workspace: alpha, model: "m", profile_id: "fixture-profile", profile_name: "测试配置", scope: "workbench", updated_at: 20 },
+      { id: "t-b", history_ref: "ref-b", client: "codex", title: "Beta 对话", workspace: beta, model: "m", profile_id: "fixture-profile", profile_name: "测试配置", scope: "workbench", updated_at: 10 },
+    ];
+    const normal = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (cmd: string, args: unknown) => {
+      if (cmd === "list_all_history") return rows;
+      if (cmd === "start_terminal") return { id: "tab-resumed", title: "Beta 对话", workspace: beta, history_ref: "ref-b", thread_id: "t-b" };
+      return normal(cmd, args);
+    });
+
+    await openApp();
+    const nav = within(screen.getByRole("navigation", { name: "项目导航" }));
+    expect(await nav.findByText("Alpha 对话")).toBeTruthy();
+    expect(await nav.findByText("Beta 对话")).toBeTruthy();
+
+    // 1) Drag Beta thread onto Alpha project -> Beta thread moves under Alpha group
+    const betaThreadRow = nav.getByText("Beta 对话").closest(".thread-row")!;
+    const alphaGroup = nav.getByTitle(alpha).closest(".project-group")!;
+    fireEvent.dragStart(betaThreadRow);
+    fireEvent.dragOver(alphaGroup);
+    fireEvent.drop(alphaGroup);
+
+    await waitFor(() => {
+      expect(within(alphaGroup as HTMLElement).getByText("Beta 对话")).toBeTruthy();
+    });
+
+    // Opening the moved thread still resumes using its original workspace (beta)
+    fireEvent.click(within(alphaGroup as HTMLElement).getByText("Beta 对话"));
+    await screen.findByRole("tab", { selected: true });
+    expect(invoke.mock.calls.find(([cmd]) => cmd === "start_terminal")?.[1].request).toMatchObject({
+      workspace: beta,
+      history_ref: "ref-b",
+      history_action: "original",
+    });
+
+    // 2) Drag project alpha onto beta -> order changes and persists in projectOrder
+    const beforeTitles = Array.from(document.querySelectorAll(".workspace-nav .project-group .workspace-choice")).map(el => el.getAttribute("title"));
+    const first = beforeTitles.indexOf(beta) < beforeTitles.indexOf(alpha) ? beta : alpha;
+    const second = first === beta ? alpha : beta;
+    const secondActions = nav.getByTitle(second).closest(".project-actions")!;
+    const firstGroup = nav.getByTitle(first).closest(".project-group")!;
+    fireEvent.dragStart(secondActions);
+    fireEvent.dragOver(firstGroup);
+    fireEvent.drop(firstGroup);
+    await waitFor(() => {
+      const titles = Array.from(document.querySelectorAll(".workspace-nav .project-group .workspace-choice")).map(el => el.getAttribute("title"));
+      expect(titles.indexOf(second)).toBeLessThan(titles.indexOf(first));
+    });
+
+    // 3) Hide project beta -> removed from main list, restorable from 已隐藏 1 个项目
+    fireEvent.click(nav.getByTitle(`从侧栏隐藏项目 ${beta}`));
+    await waitFor(() => expect(nav.queryByTitle(beta)).toBeNull());
+    fireEvent.click(nav.getByRole("button", { name: /已隐藏 1 个项目/ }));
+    fireEvent.click(nav.getByTitle(`恢复显示 ${beta}`));
+    await waitFor(() => expect(nav.getByTitle(beta)).toBeTruthy());
+  });
 });

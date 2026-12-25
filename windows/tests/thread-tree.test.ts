@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { formatForkRoute, formatRelativeTime, orderProjectThreads } from "../src/ThreadTree";
+import {
+  formatForkRoute,
+  formatRelativeTime,
+  orderProjectThreads,
+  reorderProjectPaths,
+  resolveAssignedWorkspace,
+  threadAssignmentKey,
+} from "../src/ThreadTree";
 
 describe("ThreadTree", () => {
   it("nests forked threads under their parent in the same project and caps depth at 2", () => {
@@ -33,5 +40,14 @@ describe("ThreadTree", () => {
     expect(formatForkRoute("GLM", "Claude")).toBe("GLM → Claude");
     expect(formatForkRoute("GLM", "GLM")).toBe("");
     expect(formatForkRoute("", "Claude")).toBe("");
+  });
+
+  it("reorders projects cleanly and resolves thread-to-project assignments with priority", () => {
+    const norm = (p: string) => p.toLowerCase();
+    expect(reorderProjectPaths(["C:\\a", "C:\\b", "C:\\c"], [], "C:\\c", "C:\\a", norm)).toEqual(["C:\\c", "C:\\a", "C:\\b"]);
+    expect(threadAssignmentKey("ref-1", "t-1")).toBe("ref:ref-1");
+    expect(threadAssignmentKey(undefined, "t-1")).toBe("thread:t-1");
+    expect(resolveAssignedWorkspace({ "ref:ref-1": "C:\\target" }, "ref-1", "t-1")).toBe("C:\\target");
+    expect(resolveAssignedWorkspace({ "thread:t-1": "C:\\target" }, undefined, "t-1")).toBe("C:\\target");
   });
 });

@@ -1,50 +1,50 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.49 测试版（Pre-release）\n\n## 工作台 2.0 测试版（Pre-release）· 极速换 API 注入上下文、终端↔图形秒切与通用 Git 审阅\n\n- 本测试版（Pre-release）可下载安装，供三端实测验证；未授权前不作为正式版发布。\n- **一键换 API 继续（上下文注入 / 分支）**：macOS 与 Windows 支持在运行中会话单行头或历史列表一键选择另一套 API 配置 / 模型，确认目标网关与模型后分支继续，原对话完整保留，且不改变侧栏当前默认配置。\n- **终端 ↔ 图形对话秒切**：单行任务头提供「终端 | 对话」分段切换与快捷键（macOS `⌘⇧M` / Windows `Ctrl+Shift+M`），所有会话支持折叠/展开新任务配置栏；后台进入「待审批 / 失败 / 新回复」时发送系统原生通知。\n- **通用右侧 Git Diff 抽屉与 Worktree 隔离**：任务头显示分支与未提交改动计数（`⌘⇧D` / `Ctrl+Shift+D`），跨 Claude / Codex / Antigravity 审阅 Diff、单文件撤销确认、创建与安全移除并行 Worktree。\n- **全局命令面板与图形对话增强**：支持 `⌘K` / `Ctrl+K` 全局命令面板；图形对话支持结构化本轮操作时间线与 `@文件` 路径补全。\n- **项目导航、多标签恢复、SSH 路径与 Android 体验**：常驻项目树、置顶与需处理筛选、安全标签恢复、无公网域名双路径 SSH 与手机审批验证、Android 窄屏/平板键盘避让与首屏精简。\n\n升级保留配置、Key、历史和运行环境。建议等任务结束后覆盖升级。Mac 未经 Apple 公证，Windows 未做商业代码签名。\n\n\n源码提交：4527e6220063447ee56ab10c550d6fca3b382172",
+  "notes": "1.2.0-beta.50 测试版（Pre-release）\n\n## 工作台 2.0 测试版（Pre-release）· 极速换 API 注入上下文、终端↔图形秒切与通用 Git 审阅\n\n- 本测试版（Pre-release）可下载安装，供三端实测验证；未授权前不作为正式版发布。\n- **一键换 API 继续（上下文注入 / 分支）**：macOS 与 Windows 支持在运行中会话单行头或历史列表一键选择另一套 API 配置 / 模型，确认目标网关与模型后分支继续，原对话完整保留，且不改变侧栏当前默认配置。\n- **终端 ↔ 图形对话秒切**：单行任务头提供「终端 | 对话」分段切换与快捷键（macOS `⌘⇧M` / Windows `Ctrl+Shift+M`），所有会话支持折叠/展开新任务配置栏；后台进入「待审批 / 失败 / 新回复」时发送系统原生通知。\n- **通用右侧 Git Diff 抽屉与 Worktree 隔离**：任务头显示分支与未提交改动计数（`⌘⇧D` / `Ctrl+Shift+D`），跨 Claude / Codex / Antigravity 审阅 Diff、单文件撤销确认、创建与安全移除并行 Worktree。\n- **全局命令面板与图形对话增强**：支持 `⌘K` / `Ctrl+K` 全局命令面板；图形对话支持结构化本轮操作时间线与 `@文件` 路径补全。\n- **AI 自动会话标题优先与修复**：修复 macOS / Android 侧栏把 `# AGENTS.md instructions for ...` 截成 `for /Users/...` 作为标题的问题；三端优先读取 Codex（`session_index.jsonl` / `state_*.sqlite`）与 Claude（`custom-title` / `ai-title` / `summary`）原生 AI 概括标题，并同步到运行中与待恢复标签；用户手动重命名始终最高优先。\n- **项目导航、多标签恢复、SSH 路径与 Android 体验**：常驻项目树、置顶与需处理筛选、安全标签恢复、无公网域名双路径 SSH 与手机审批验证、Android 窄屏/平板键盘避让与首屏精简。\n\n升级保留配置、Key、历史和运行环境。建议等任务结束后覆盖升级。Mac 未经 Apple 公证，Windows 未做商业代码签名。\n\n\n源码提交：62d48a5da92fbcc8ee558995df1ee1992c2d5b66",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51782462287-1/Agent-Workbench-macos-universal-1.2.0-beta.49.zip",
-      "size": 135378091,
-      "sha256": "ca3150c8722f2f5da519c08cdb1a98df7d4e8ce46b7961ad6becc49708e65570",
-      "release_version": "1.2.0-beta.49"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51791230949-1/Agent-Workbench-macos-universal-1.2.0-beta.50.zip",
+      "size": 135385564,
+      "sha256": "f6004f6a7a0785cb4c0aeec63ebfe526d713e71da449e51d6fb0551deafabd1b",
+      "release_version": "1.2.0-beta.50"
     },
     {
       "platform": "windows",
       "arch": "x64",
       "channel": "preview",
-      "version": "0.1.110",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51782462287-1/Agent-Workbench-windows-x64-1.2.0-beta.49-setup.exe",
-      "size": 28169494,
-      "sha256": "4604488b4d142409a67cef2675c395e4678cefd3918bc3d9956c5ce5bc2d8f3e",
-      "release_version": "1.2.0-beta.49"
+      "version": "0.1.111",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51791230949-1/Agent-Workbench-windows-x64-1.2.0-beta.50-setup.exe",
+      "size": 28185602,
+      "sha256": "0d656ff8dd467a9f6a01f3711eadc26b10757c84b22d23d4354d8fec5885f9bc",
+      "release_version": "1.2.0-beta.50"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.157",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51782462287-1/Agent-Workbench-android-universal-1.2.0-beta.49.apk",
-      "size": 10549583,
-      "sha256": "3b2b3707541c40f3017f74e6e7848d1f5526339119eccf7584fe82d87aabca88",
-      "build": 159,
+      "version": "0.1.158",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51791230949-1/Agent-Workbench-android-universal-1.2.0-beta.50.apk",
+      "size": 10550891,
+      "sha256": "50815d43fc970d3af7030d82e6e4c35d2085be9ad4e036f6d12ed5456d88f140",
+      "build": 160,
       "signing": "development",
-      "release_version": "1.2.0-beta.49"
+      "release_version": "1.2.0-beta.50"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.157",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51782462287-1/Agent-Workbench-android-universal-1.2.0-beta.49.apk",
-      "size": 10549583,
-      "sha256": "3b2b3707541c40f3017f74e6e7848d1f5526339119eccf7584fe82d87aabca88",
-      "build": 159,
+      "version": "0.1.158",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51791230949-1/Agent-Workbench-android-universal-1.2.0-beta.50.apk",
+      "size": 10550891,
+      "sha256": "50815d43fc970d3af7030d82e6e4c35d2085be9ad4e036f6d12ed5456d88f140",
+      "build": 160,
       "signing": "release",
-      "release_version": "1.2.0-beta.49"
+      "release_version": "1.2.0-beta.50"
     }
   ]
 }

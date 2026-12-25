@@ -212,7 +212,7 @@ describe("Codex 官方账号", () => {
 });
 
 describe("工作会话配置", () => {
-  it("点击项目切换到已有终端，新建入口只准备目录", async () => {
+  it("点击未选中项目直接折叠而不切换当前目录，点击对话才切换终端，新建入口只准备目录", async () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
     const normal = invoke.getMockImplementation()!;
     invoke.mockImplementation(async (cmd: string, args: { request?: { workspace: string } }) => {
@@ -227,9 +227,23 @@ describe("工作会话配置", () => {
     fireEvent.change(directory, { target: { value: "D:/demo" } });
     fireEvent.click(screen.getByRole("button", { name: "启动" }));
     await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(2));
-    fireEvent.click(screen.getByTitle(first));
+
+    // Clicking an unselected folder collapses it directly without switching tab or directory
+    const firstFolder = screen.getByTitle(first);
+    expect(firstFolder.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(firstFolder);
+    expect(firstFolder.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getAllByRole("tab")[1].getAttribute("aria-selected")).toBe("true");
+    expect(directory.value).toBe("D:/demo");
+
+    // Clicking again expands it, then clicking its thread switches to tab 0
+    fireEvent.click(firstFolder);
+    expect(firstFolder.getAttribute("aria-expanded")).toBe("true");
+    const firstGroup = firstFolder.closest(".project-group") as HTMLElement;
+    fireEvent.click(within(firstGroup).getByRole("button", { name: /Claude Code/ }));
     expect(screen.getAllByRole("tab")[0].getAttribute("aria-selected")).toBe("true");
     expect(directory.value).toBe(first);
+
     fireEvent.click(screen.getByTitle("在 D:/demo 新建任务"));
     expect(directory.value).toBe("D:/demo");
     expect(invoke.mock.calls.filter(([cmd]) => cmd === "start_terminal")).toHaveLength(2);

@@ -426,16 +426,15 @@ export function ProjectNavigator({ workspace, sessions, selected, pending, profi
               if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
             }}
             onDragEnd={() => { setDragItem(null); setDropTargetKey(""); }}>
-            <button className="workspace-choice" title={path} aria-pressed={isCurrent} onClick={() => {
-              if (isCurrent && !needle && !onlyAttention) {
+            <button className="workspace-choice" title={path} aria-pressed={isCurrent} aria-expanded={!isCollapsed} onClick={() => {
+              if (!needle && !onlyAttention && tree.length > 0) {
                 setCollapsed(prev => {
                   const next = new Set(prev);
                   if (next.has(key)) next.delete(key); else next.add(key);
                   return next;
                 });
               } else {
-                const target = live.find(t => t.id === selected && t.exitCode === null) ?? live.find(t => t.exitCode === null);
-                if (target) select(target.id); else prepare(path);
+                prepare(path);
                 setCollapsed(prev => { const next = new Set(prev); next.delete(key); return next; });
               }
             }}>

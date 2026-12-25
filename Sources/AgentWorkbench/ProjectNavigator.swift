@@ -505,13 +505,10 @@ struct ProjectNavigator: View {
             Button {
                 if isSSH, let tab = project.tabs.first {
                     model.selectTab(tab.id)
+                } else if threadCount > 0 {
+                    if isCollapsed { collapsed.remove(path) } else { collapsed.insert(path) }
                 } else {
-                    if isCurrent {
-                        if isCollapsed { collapsed.remove(path) } else { collapsed.insert(path) }
-                    } else {
-                        model.setWorkspace(path)
-                        collapsed.remove(path)
-                    }
+                    model.setWorkspace(path)
                 }
             } label: {
                 HStack(spacing: 5) {
@@ -535,7 +532,7 @@ struct ProjectNavigator: View {
                 .padding(.vertical, 5).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(isSSH ? "远端任务 \(path)" : "\(path)\n点击切换目录或展开/收起；可拖动调整项目顺序，或将对话拖入归属此项目")
+            .help(isSSH ? "远端任务 \(path)" : "\(path)\n点击展开/收起对话；可拖动调整项目顺序，或将对话拖入归属此项目")
 
             if !isSSH {
                 if isHovered || isCurrent {
@@ -582,6 +579,9 @@ struct ProjectNavigator: View {
         .onHover { hovering in hoveredProject = hovering ? path : (hoveredProject == path ? nil : hoveredProject) }
         .contextMenu {
             if !isSSH {
+                Button("切换到此目录") {
+                    model.setWorkspace(path); collapsed.remove(path)
+                }
                 Button("在 \(project.name) 中新建对话") {
                     model.setWorkspace(path); collapsed.remove(path); model.requestLaunch()
                 }.disabled(!model.canLaunch)

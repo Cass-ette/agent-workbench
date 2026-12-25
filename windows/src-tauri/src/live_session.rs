@@ -89,6 +89,11 @@ impl Conversation {
 }
 
 impl View {
+    pub(super) fn bookmark_thread(&self) -> Option<String> {
+        let projection = self.projection.try_lock().ok()?;
+        projection.as_ref().map(|(conversation, _)| conversation.id.clone())
+    }
+
     pub(super) fn remote(
         &self,
         tab: &str,
@@ -496,6 +501,8 @@ mod tests {
         let mut row = json!({"running":true});
         view.annotate(&mut row);
         assert_eq!(row["reply_id"], page["reply_id"]);
+        assert!(row.get("thread_id").is_none());
+        assert_eq!(view.bookmark_thread().as_deref(), Some("private-rollout"));
         let unchanged = view.remote("one", revision, false).unwrap();
         assert_eq!(unchanged["unchanged"], true);
         assert!(unchanged.get("messages").is_none());

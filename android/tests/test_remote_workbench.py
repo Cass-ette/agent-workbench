@@ -41,6 +41,9 @@ class RemoteWorkbenchTests(unittest.TestCase):
                 self.calls.append(body)
                 return {"can_write": True, "control_state": "controlled", "after": 25, "data": "YQ=="}
         original, replacement = Connection(), Connection()
+        locked = R.RemoteSession(original, {"id": "desktop"})
+        self.assertFalse(locked.snapshot(0, read_only=True)["can_write"])
+        self.assertTrue(original.calls.pop()["read_only"])
         session = R.RemoteSession(original, {"id": "desktop"}, read_only=True)
         self.assertFalse(session.snapshot(0)["can_write"])
         session.connection = replacement

@@ -229,6 +229,10 @@ private struct RemovedProfile: Decodable {
 private struct GatewayUpdateResponse: Decodable {
     let gateway: String
     let model_catalog_url: String?
+    let name: String?
+    let models: [String]?
+    let catalog_notice: String?
+    let effort_levels: [String: [String]]?
 }
 
 enum SessionMode: String, CaseIterable, Identifiable {
@@ -255,7 +259,7 @@ enum SessionMode: String, CaseIterable, Identifiable {
     }
 }
 
-enum ClientKind: String, CaseIterable, Identifiable {
+enum ClientKind: String, CaseIterable, Identifiable, Codable {
     case claude
     case codex
     case agy
@@ -362,8 +366,13 @@ final class TerminalSession: ObservableObject, Identifiable {
     let gateway: String
     let effortOptions: EffortOptions
     let isGlobal: Bool
+    let sshHost: String?
     let sourceHistoryRef: String?
     private(set) var namedHistoryRef: String?
+    private(set) var bookmarkTitle: String?
+    var threadID: String?
+    var observedReference: String?
+    var chatBinding: AnyCancellable?
     let forkSourceRef: String?
     let openedAt = Date()
     private(set) var customTitle: String?
@@ -378,7 +387,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     init(client: ClientKind, profile: KeyProfile?, model: String, workspace: String,
          sessionMode: SessionMode, gateway: String, launchSpec: TerminalLaunchSpec,
          isGlobal: Bool = false, sourceHistoryRef: String? = nil, forkSourceRef: String? = nil, customTitle: String? = nil, permissions: String = "系统 CLI 权限",
-         interactiveChat: Bool = false, effortOptions: EffortOptions? = nil) {
+         interactiveChat: Bool = false, sshHost: String? = nil, effortOptions: EffortOptions? = nil) {
         self.effortOptions = effortOptions ?? EffortOptions(client: client, gateway: gateway, model: model)
         id = launchSpec.id
         self.client = client
@@ -389,6 +398,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         self.sessionMode = sessionMode
         self.gateway = gateway
         self.isGlobal = isGlobal
+        self.sshHost = sshHost
         self.sourceHistoryRef = sourceHistoryRef
         self.namedHistoryRef = sourceHistoryRef
         self.forkSourceRef = forkSourceRef
@@ -400,15 +410,20 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     func setTitle(_ title: String, reference: String?) {
         customTitle = title
+        bookmarkTitle = title
         if let reference { namedHistoryRef = reference }
     }
 
-    var title: String { customTitle ?? "\(client.title) · \(isGlobal ? "系统全局" : model)" + (chat == nil ? "" : " · 对话") }
+    var title: String { customTitle ?? "\(client.title) · \(sshHost ?? (isGlobal ? "系统全局" : model))" + (chat == nil ? "" : " · 对话") }
     var workspaceName: String { URL(fileURLWithPath: workspace).lastPathComponent }
 
     func owns(_ entry: LocalHistoryEntry) -> Bool {
-        guard isRunning else { return false }
+        guard isRunning, sshHost == nil else { return false }
         if sourceHistoryRef == entry.history_ref { return true }
+        if client.rawValue == entry.client, isGlobal == entry.isGlobal, profileID == entry.profile_id {
+            if let reference = sourceHistoryRef ?? observedReference { return reference == entry.history_ref }
+            if threadID == entry.sessionID, workspace == entry.workspace { return true }
+        }
         return chat?.snapshot.thread_id == entry.sessionID && !entry.sessionID.isEmpty &&
             client == entry.clientKind && profileID == entry.profile_id && !entry.isGlobal
     }
@@ -454,6 +469,11 @@ final class TerminalSession: ObservableObject, Identifiable {
 struct BackendClient: Sendable {
     let scriptURL: URL
     let pythonPath: String
+
+    init(scriptURL: URL, pythonPath: String) {
+        self.scriptURL = scriptURL
+        self.pythonPath = pythonPath
+    }
 
     init() throws {
         let bundled = Bundle.main.resourceURL?.appendingPathComponent("backend/workbench_backend.py")
@@ -719,6 +739,7 @@ final class ManagerModel: ObservableObject {
         }
     }
     @Published private var agyProtocols = UserDefaults.standard.dictionary(forKey: "agy.protocols") as? [String: String] ?? [:]
+    func agyProtocol(for profileID: String) -> String? { agyProtocols[profileID] }
     var agyProtocol: String {
         get { agyProtocols[selectedProfileID] ?? "openai" }
         set {
@@ -763,6 +784,8 @@ final class ManagerModel: ObservableObject {
     @Published var isLoadingModels = false
     @Published var isModelPickerPresented = false
     @Published var isGatewaySettingsPresented = false
+    @Published private(set) var editingProfile: KeyProfile?
+    @Published var profileNameDraft = ""
     @Published var isTerminalAppearancePresented = false
     @Published var gatewayDraft = "http://127.0.0.1:8081"
     @Published var modelCatalogURLDraft = ""
@@ -775,7 +798,9 @@ final class ManagerModel: ObservableObject {
     @Published var isDeletingProfile = false
     @Published var isRestoreConfirmationPresented = false
     @Published private(set) var isFindingRecentSession = false
-    @Published var isHistoryPresented = false
+    @Published var isHistoryPresented = false {
+        didSet { if !isHistoryPresented { pickingTab = nil } }
+    }
     @Published var isLoadingHistory = false
     @Published var historySessions: [LocalHistoryEntry] = []
     @Published var historyProjects: [HistoryProject] = []
@@ -815,12 +840,24 @@ final class ManagerModel: ObservableObject {
     @Published var statusMessage = "正在读取本机配置…"
     @Published var isStatusError = false
     @Published var terminalSessions: [TerminalSession] = []
+    @Published private(set) var tabLayout = WorkspaceTabs()
+    @Published private(set) var restoringTabID: UUID?
+    @Published private(set) var navigatorRows: [LocalHistoryEntry] = []
+    @Published private(set) var navigatorNotice = ""
+    private var navigatorRequest: UUID?
+    private var scheduledRefresh: Task<Void, Never>?
+    private var layoutURL: URL?
+    private var pickingTab: WorkspaceTab?
+    private var lastReferenceScan = Date.distantPast
     @Published private(set) var selectedTerminalID: UUID?
     @Published private(set) var conversationTabs: Set<UUID> = []
     @Published private(set) var interactiveTabs: Set<UUID> = []
     @Published private(set) var checkingTerminal: Set<UUID> = []
     private var terminalHandoffs: [UUID: TerminalSession] = [:]
     @Published private(set) var activities: [UUID: SessionActivity] = [:]
+    @Published var forkTargetEntry: LocalHistoryEntry?
+    @Published var isResolvingFork = false
+    private let notifier = SessionNotifier()
     private let transcriptMonitor = TranscriptMonitor()
     private var refreshingActivities = false
     @Published var usage = UsageSnapshot.empty
@@ -833,6 +870,12 @@ final class ManagerModel: ObservableObject {
     let terminalStyle: SharedTerminalStyle
     @Published private(set) var remoteEnabled = false
     let remoteControl = RemoteControl()
+    let sshBridge = SSHBridge()
+    @Published var sshSetupPresented = false
+    @Published var sshAlias = ""
+    @Published var sshProject = "~"
+    @Published var sshClient: ClientKind = .codex
+    private var sshBookmarkID: UUID?
     private var remoteServer: RemoteHTTPServer?
     private let remoteDiscovery = RemoteDiscoveryPublisher()
     @Published private(set) var remoteDiscoveryMessage = ""
@@ -840,6 +883,7 @@ final class ManagerModel: ObservableObject {
 
     func setRemoteEnabled(_ enabled: Bool) {
         if !enabled {
+            sshBridge.stop()
             for session in terminalSessions { session.control.replay.release() }
             remoteDiscovery.stop(); remoteDiscoveryMessage = ""
             remoteServer?.stop(); remoteServer = nil; remoteEnabled = false
@@ -903,7 +947,11 @@ final class ManagerModel: ObservableObject {
             if op != "ping" {
                 guard let clientID = request["client_id"] as? String, UUID(uuidString: clientID) != nil else { throw RemoteWorkbenchError.invalid("控制端标识无效") }
             }
-            let value = try await remoteOperation(request, op: op, relay: relay)
+            var value = try await remoteOperation(request, op: op, relay: relay)
+            if !relay, op == "state", let phone = remoteControl.status?.phone, var state = value as? [String: Any] {
+                state["phone_auth"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(phone))
+                value = state
+            }
             response = ["ok": true, "value": value]
         } catch { response = ["ok": false, "error": error.localizedDescription] }
         return (try? JSONSerialization.data(withJSONObject: response)) ?? Data("{\"ok\":false,\"error\":\"响应无法编码\"}".utf8)
@@ -912,6 +960,10 @@ final class ManagerModel: ObservableObject {
     private func remoteOperation(_ request: [String: Any], op: String, relay: Bool) async throws -> Any {
         func text(_ key: String) -> String { request[key] as? String ?? "" }
         if op == "ping" { return ["schema": 1] }
+        if op == "phone-auth", !relay {
+            try remoteControl.forwardPhoneRequest(request)
+            return ["submitted": true]
+        }
         guard let backend else { throw RemoteWorkbenchError.invalid("电脑工作台正在读取配置") }
         if op == "state" {
             return ["schema": 1, "platform": "macos", "clients": ClientKind.allCases.map(\.rawValue), "capabilities": ["sessions", "observe", "conversation", "conversation-send", "conversation-file-v1", "chat-v1", "chat-attachments-v1", "launch", "system-cli", "official-codex", "history", "history-archive", "history-projects", "history-project-archive", "reasoning-effort", "models", "attachments"],
@@ -919,7 +971,7 @@ final class ManagerModel: ObservableObject {
                     "workspace": workspace, "workspaces": workspaces, "client": activeClient.rawValue, "agy_protocols": agyProtocols.filter { profiles.map(\.id).contains($0.key) },
                     "profile_id": selectedProfileID, "model": selectedModel,
                     "permissions": Dictionary(uniqueKeysWithValues: ClientKind.allCases.map { ($0.rawValue, agentPermissions?.mode(for: $0).rawValue ?? "unreviewed") }),
-                    "sessions": terminalSessions.map(remoteSessionRow)] as [String: Any]
+                    "sessions": terminalSessions.filter { $0.sshHost == nil }.map(remoteSessionRow)] as [String: Any]
         }
         if op == "models" {
             guard profiles.contains(where: { $0.id == text("profile_id") }) else { throw RemoteWorkbenchError.invalid("电脑调用配置不存在") }
@@ -1032,7 +1084,7 @@ final class ManagerModel: ObservableObject {
             }) else { throw RemoteWorkbenchError.invalid(isStatusError ? statusMessage : "电脑未能启动所选会话，请检查电脑工作台提示") }
             return remoteSessionRow(session)
         }
-        guard let id = UUID(uuidString: text("session_id")), let session = terminalSessions.first(where: { $0.id == id }) else { throw RemoteWorkbenchError.invalid("电脑会话已结束或不存在，请刷新") }
+        guard let id = UUID(uuidString: text("session_id")), let session = terminalSessions.first(where: { $0.id == id && $0.sshHost == nil }) else { throw RemoteWorkbenchError.invalid("电脑会话已结束或不存在，请刷新") }
         let clientID = text("client_id")
         if op == "conversation-file" {
             guard session.isRunning, session.client == .codex,
@@ -1104,7 +1156,9 @@ final class ManagerModel: ObservableObject {
 
     init(modelDefaults: UserDefaults = .standard,
          modelLoader: (@Sendable (String) async throws -> ModelResponse)? = nil,
+         backend: BackendClient? = nil,
          terminalStyle: SharedTerminalStyle? = nil) {
+        self.backend = backend
         self.terminalStyle = terminalStyle ?? SharedTerminalStyle()
         modelCatalog = ModelCatalogCache(defaults: modelDefaults)
         reasoningDefaults = modelDefaults
@@ -1112,22 +1166,185 @@ final class ManagerModel: ObservableObject {
         self.modelLoader = modelLoader
         activeClient = ClientKind(rawValue: UserDefaults.standard.string(forKey: "client.kind") ?? "") ?? .claude
         launchScope = LaunchScope.restore(from: modelDefaults, client: activeClient)
+        notifier.configure { [weak self] id in self?.selectTab(id) }
     }
 
     var selectedProfile: KeyProfile? {
         profiles.first { $0.id == selectedProfileID }
     }
 
+    func profileName(for tab: WorkspaceTab) -> String {
+        if let host = tab.sshHost { return "SSH · \(host)" }
+        if tab.isGlobal { return "系统 CLI" }
+        if tab.profileID == OfficialCodex.profile.id { return OfficialCodex.profile.name }
+        return profiles.first { $0.id == tab.profileID }?.name ?? "原配置不可用"
+    }
+
     var selectedTerminal: TerminalSession? {
         terminalSessions.first { $0.id == selectedTerminalID }
     }
 
+    func restoreTabLayout(at url: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".config/agent-workbench/workspace-tabs-v1.json")) {
+        guard layoutURL == nil, terminalSessions.isEmpty else { return }
+        do {
+            tabLayout = try WorkspaceTabs.read(url)
+            layoutURL = url
+        } catch {
+            setError("上次的标签记录无法读取，已保留原文件。")
+        }
+    }
+
+    private func liveBookmark(_ session: TerminalSession) -> WorkspaceTab {
+        if let thread = session.chat?.snapshot.thread_id ?? activity(session).transcript?.id, !thread.isEmpty {
+            session.threadID = thread
+            if let target = activity(session).watch?.target, target.id == thread {
+                session.observedReference = target.history_ref
+            }
+        }
+        return WorkspaceTab(id: session.id, client: session.client, workspace: session.workspace,
+                            profileID: session.profileID, model: session.model, isGlobal: session.isGlobal,
+                            title: session.bookmarkTitle, reference: session.sourceHistoryRef ?? session.observedReference ?? session.namedHistoryRef,
+                            thread: session.threadID, conversation: session.chat != nil || conversationTabs.contains(session.id),
+                            sshHost: session.sshHost)
+    }
+
+    // Persist small, changed snapshots at the time of the action, not on quit.
+    // A sleeping tab never gets a TerminalSession, remote lease or PTY.
+    private func checkpointTabs(_ edit: (inout WorkspaceTabs) -> Void = { _ in }) {
+        var next = tabLayout
+        for session in terminalSessions {
+            let bookmark = liveBookmark(session)
+            if let index = next.tabs.firstIndex(where: { $0.id == session.id }) { next.tabs[index] = bookmark }
+            else { next.tabs.append(bookmark) }
+        }
+        edit(&next)
+        if let selectedTerminalID { next.selected = selectedTerminalID }
+        if !next.tabs.contains(where: { $0.id == next.selected }) { next.selected = next.tabs.first?.id }
+        guard next != tabLayout else { return }
+        tabLayout = next
+        if let layoutURL {
+            do { try next.write(layoutURL) }
+            catch { setError("未能保存当前标签，请检查本机目录权限。") }
+        }
+    }
+
+    private func addTerminal(_ session: TerminalSession, original: LocalHistoryEntry? = nil, replacing oldID: UUID? = nil,
+                             select: Bool = true) {
+        if let chat = session.chat {
+            session.chatBinding = chat.$snapshot.map(\.thread_id).filter { !$0.isEmpty }.removeDuplicates()
+                .sink { [weak self] _ in
+                    // @Published delivers before the snapshot property has been updated.
+                    Task { @MainActor in self?.checkpointTabs() }
+                }
+        }
+        if let original {
+            session.threadID = original.sessionID
+            if original.custom_title == true { session.setTitle(original.title, reference: original.history_ref) }
+        }
+        let liveIDs = Set(terminalSessions.map(\.id))
+        let slot = tabLayout.tabs.first { tab in
+            if let oldID { return tab.id == oldID }
+            guard let original, !liveIDs.contains(tab.id) else { return false }
+            return tab.matches(original)
+        }
+        if let slot {
+            if let title = slot.title, original?.custom_title != true {
+                session.setTitle(title, reference: original?.history_ref)
+            }
+            if slot.conversation && session.client == .codex && session.chat == nil && oldID == nil {
+                conversationTabs.insert(session.id)
+            }
+        }
+        if let oldID, let index = terminalSessions.firstIndex(where: { $0.id == oldID }) {
+            terminalSessions[index] = session
+        } else {
+            terminalSessions.append(session)
+        }
+        if select { selectTerminal(session.id, checkpoint: false) }
+        checkpointTabs { layout in
+            if let slot {
+                layout.move(session.id, relativeTo: slot.id, after: false)
+                layout.tabs.removeAll { $0.id == slot.id }
+            }
+        }
+    }
+
+    func closeTab(_ id: UUID) {
+        if restoringTabID == id { restoringTabID = nil }
+        if let session = terminalSessions.first(where: { $0.id == id }) { closeSession(session) }
+        else { checkpointTabs { $0.tabs.removeAll { $0.id == id } } }
+    }
+
+    func selectTab(_ id: UUID) {
+        guard restoringTabID != id else { return }
+        restoringTabID = nil
+        if terminalSessions.contains(where: { $0.id == id }) {
+            selectTerminal(id)
+            return
+        }
+        guard let tab = tabLayout.tabs.first(where: { $0.id == id }) else { return }
+        if tab.sshHost != nil { showSSHSetup(tab); return }
+        guard !isLoading, !installingApplicationUpdate, !isLoadingHistory else {
+            setError("工作台正在准备，请稍后点击标签。")
+            return
+        }
+        restoringTabID = id
+        Task { await resumeTab(tab) }
+    }
+
+    private func resumeTab(_ tab: WorkspaceTab) async {
+        defer { if restoringTabID == tab.id { restoringTabID = nil } }
+        do {
+            guard let backend else { throw BackendError(message: "本机后端尚未就绪。") }
+            guard tab.isGlobal || tab.profileID == OfficialCodex.profile.id || profiles.contains(where: { $0.id == tab.profileID }) else {
+                throw BackendError(message: "原调用配置已移除。标签已保留，可在历史中创建分支。")
+            }
+            let action = tab.isGlobal || tab.client == .agy ? "history-list-global" : "history-list"
+            var arguments = [action, "--workspace", tab.workspace]
+            if let thread = tab.thread { arguments += ["--session-id", thread] }
+            if let ref = tab.reference { arguments += ["--history-ref", ref] }
+            let rows = try await readDesktopHistory(arguments, client: tab.client)
+            guard restoringTabID == tab.id else { return }
+            guard tab.hasIdentity else {
+                // An interrupted launch may never have written a native history.
+                pickingTab = tab
+                historyScope = "pickTab"
+                historySessions = rows.filter { $0.isGlobal == tab.isGlobal && $0.profile_id == tab.profileID }
+                historyError = historySessions.isEmpty ? "此标签尚无可识别的历史。可选择项目目录后新建会话。" : ""
+                isHistoryPresented = true
+                return
+            }
+            guard let entry = tab.resolve(rows) else {
+                throw BackendError(message: "未找到唯一的原会话。请检查项目目录、历史归档和原配置，标签已保留。")
+            }
+            if !tab.isGlobal, tab.client != .agy {
+                let command = OfficialCodex.owns(entry) ? "codex-official-launch" : "history-resume-original"
+                _ = try await backend.run([command, "--check-resume", "--client", entry.client, "--workspace", entry.workspace,
+                                           "--history-ref", entry.history_ref, "--session-id", entry.sessionID])
+            }
+            guard restoringTabID == tab.id, !installingApplicationUpdate else { return }
+            restoreOriginal(entry)
+            if selectedTerminal?.owns(entry) == true, tabLayout.tabs.contains(where: { $0.id == tab.id }) {
+                closeTab(tab.id)
+            }
+        } catch {
+            if restoringTabID == tab.id { setError(error.localizedDescription) }
+        }
+    }
+
     func selectTerminal(_ id: UUID?) {
+        selectTerminal(id, checkpoint: true)
+    }
+
+    private func selectTerminal(_ id: UUID?, checkpoint: Bool) {
+        restoringTabID = nil
         if let id { markViewed(id) }
         guard selectedTerminalID != id else { return }
         selectedTerminal?.control.setSelected(false)
         selectedTerminalID = id
         if let id { selectedTerminal?.control.setSelected(!conversationTabs.contains(id) || interactiveTabs.contains(id)) }
+        if checkpoint { checkpointTabs() }
     }
 
     func showConversation(_ visible: Bool, for session: TerminalSession) {
@@ -1137,6 +1354,7 @@ final class ManagerModel: ObservableObject {
         if visible { conversationTabs.insert(session.id) }
         else { conversationTabs.remove(session.id) }
         markViewed(session.id)
+        checkpointTabs()
     }
 
     func showInteraction(_ visible: Bool, for session: TerminalSession) {
@@ -1241,24 +1459,55 @@ final class ManagerModel: ObservableObject {
             item.output = session.control.replay.lastOutputAt
             next[session.id] = item
         }
+        let appActive = NSApp?.isActive == true
+        for session in terminalSessions {
+            let previous = activities[session.id] ?? SessionActivity()
+            let current = next[session.id] ?? previous
+            let isForeground = selectedTerminalID == session.id && appActive
+            if let event = SessionAlertEvent.detect(previous: previous, current: current,
+                                                    running: session.isRunning, isForeground: isForeground) {
+                let label = session.customTitle ?? (session.workspace as NSString).lastPathComponent
+                notifier.post(sessionID: session.id, label: label, event: event)
+            }
+        }
         if next != activities { activities = next }
+        checkpointTabs()
+        if Date().timeIntervalSince(lastReferenceScan) >= 6 {
+            lastReferenceScan = Date()
+            await bindUnidentifiedTerminals()
+        }
+    }
+
+    private func bindUnidentifiedTerminals() async {
+        guard let backend else { return }
+        for client in [ClientKind.claude, .agy] {
+            let pending = terminalSessions.compactMap { session -> (TerminalSession, Int32)? in
+                guard session.isRunning, session.sshHost == nil, session.client == client, !liveBookmark(session).hasIdentity,
+                      let pid = session.control.existingView?.process.shellPid, pid > 1 else { return nil }
+                return (session, pid)
+            }
+            guard !pending.isEmpty,
+                  let data = try? await backend.run(["terminal-tab-refs-stdin", "--client", client.rawValue],
+                                                    stdin: JSONEncoder().encode(pending.map(\.1))),
+                  let refs = try? JSONDecoder().decode([String: String].self, from: data) else { continue }
+            for (session, pid) in pending where session.isRunning && session.control.existingView?.process.shellPid == pid {
+                if let ref = refs[String(pid)], ref != session.forkSourceRef { session.observedReference = ref }
+            }
+            checkpointTabs()
+        }
     }
 
     func moveTerminal(_ id: UUID, to targetIndex: Int) {
         guard let sourceIndex = terminalSessions.firstIndex(where: { $0.id == id }) else { return }
         let destination = max(0, min(targetIndex, terminalSessions.count - 1))
         guard sourceIndex != destination else { return }
-        let session = terminalSessions.remove(at: sourceIndex)
-        terminalSessions.insert(session, at: destination)
+        moveTerminal(id, relativeTo: terminalSessions[destination].id, after: sourceIndex < destination)
     }
 
     func moveTerminal(_ id: UUID, relativeTo target: UUID, after: Bool) {
-        guard id != target, let session = terminalSessions.first(where: { $0.id == id }),
-              terminalSessions.contains(where: { $0.id == target }) else { return }
-        var next = terminalSessions.filter { $0.id != id }
-        guard let index = next.firstIndex(where: { $0.id == target }) else { return }
-        next.insert(session, at: index + (after ? 1 : 0))
-        terminalSessions = next
+        checkpointTabs { $0.move(id, relativeTo: target, after: after) }
+        let live = Dictionary(uniqueKeysWithValues: terminalSessions.map { ($0.id, $0) })
+        terminalSessions = tabLayout.tabs.compactMap { live[$0.id] }
     }
 
     var agentRunning: Bool { terminalSessions.contains(where: \.isRunning) }
@@ -1312,11 +1561,13 @@ final class ManagerModel: ObservableObject {
         UserDefaults.standard.set(Array(favorites).sorted(), forKey: "models.favorite")
     }
 
-    func showGatewaySettings() {
-        gatewayDraft = gateway
-        modelCatalogURLDraft = selectedProfile?.model_catalog_url ?? ""
+    func showGatewaySettings(for profile: KeyProfile? = nil) {
+        editingProfile = profile ?? selectedProfile
+        profileNameDraft = editingProfile?.name ?? ""
+        gatewayDraft = editingProfile?.gateway ?? defaultGateway
+        modelCatalogURLDraft = editingProfile?.model_catalog_url ?? ""
         sharedModelCatalogDraft = modelCatalogURLDraft.isEmpty
-        readModelsOnSave = true
+        readModelsOnSave = false
         gatewaySettingsError = ""
         isGatewaySettingsPresented = true
     }
@@ -1325,43 +1576,63 @@ final class ManagerModel: ObservableObject {
         isTerminalAppearancePresented = true
     }
 
-    func saveGateway() async {
-        guard let backend else { return }
+    func saveGateway(replacement: String? = nil) async {
+        guard let backend, !isSavingGateway else { return }
         isSavingGateway = true
         gatewaySettingsError = ""
         defer { isSavingGateway = false }
         do {
-            let oldCatalogURL = selectedProfile?.model_catalog_url ?? ""
-            let payload = try JSONSerialization.data(withJSONObject: ["url": gatewayDraft,
-                "model_catalog_url": sharedModelCatalogDraft ? "" : modelCatalogURLDraft, "read_models": readModelsOnSave])
-            let profileID = selectedProfile?.id
+            let profileID = editingProfile?.id
+            let oldCatalogURL = editingProfile?.model_catalog_url ?? ""
+            var fields: [String: Any] = ["url": gatewayDraft, "name": profileNameDraft,
+                "model_catalog_url": sharedModelCatalogDraft ? "" : modelCatalogURLDraft, "read_models": readModelsOnSave]
             let action: [String]
-            if let profileID, profileID != "free" {
+            if let replacement, let profileID {
+                fields["key"] = replacement
+                fields["url"] = editingProfile?.gateway ?? defaultGateway
+                fields["model_catalog_url"] = oldCatalogURL
+                action = ["replace-profile-key-stdin", "--profile-id", profileID]
+            } else if let profileID, profileID != "free" {
                 action = ["set-profile-gateway-stdin", "--profile-id", profileID]
             } else {
                 action = ["set-gateway-stdin"]
             }
-            let data = try await backend.run(action, stdin: payload)
+            let data = try await backend.run(action, stdin: JSONSerialization.data(withJSONObject: fields))
             let saved = try JSONDecoder().decode(GatewayUpdateResponse.self, from: data)
             let value = saved.gateway
-            let gatewayChanged = gateway != value
-            gateway = value
             if profileID == nil || profileID == "free" { defaultGateway = value }
             if let profileID, let index = profiles.firstIndex(where: { $0.id == profileID }) {
-                profiles[index] = KeyProfile(id: profiles[index].id, name: profiles[index].name, gateway: value, model_catalog_url: saved.model_catalog_url)
+                profiles[index] = KeyProfile(id: profileID, name: saved.name ?? profiles[index].name,
+                                             gateway: value, model_catalog_url: saved.model_catalog_url)
             }
-            if gatewayChanged || oldCatalogURL != (saved.model_catalog_url ?? "") {
-                modelRequestID = nil
-                let cached = modelCatalog.entry(profile: selectedProfileID, gateway: value, catalogURL: saved.model_catalog_url ?? "")
-                models = cached.models
-                if !cached.selected.isEmpty { selectedModel = cached.selected }
-                modelLoadError = ""
+            let catalog = saved.model_catalog_url ?? ""
+            let cached = modelCatalog.entry(profile: profileID ?? "", gateway: value, catalogURL: catalog)
+            let fetched = saved.models ?? []
+            let newModels = fetched.isEmpty ? (replacement == nil ? cached.models : []) : fetched
+            if let profileID {
+                modelCatalog.remember(profile: profileID, gateway: value, catalogURL: catalog,
+                                      selected: cached.selected, models: newModels, effortLevels: saved.effort_levels ?? [:])
+            }
+            if profileID == selectedProfile?.id {
+                let changed = gateway != value || oldCatalogURL != catalog
+                gateway = value
+                if changed || replacement != nil || readModelsOnSave {
+                    modelRequestID = nil
+                    isLoadingModels = false
+                    models = newModels
+                    if changed { selectedModel = cached.selected }
+                    if selectedModel.isEmpty { selectedModel = newModels.first ?? "" }
+                    modelLoadError = readModelsOnSave ? saved.catalog_notice ?? "" : ""
+                    isUsingCachedModels = !readModelsOnSave && !models.isEmpty
+                    resetPricing()
+                }
             }
             isGatewaySettingsPresented = false
-            statusMessage = "连接设置已保存；已运行终端保留原配置。"
+            statusMessage = replacement == nil ? "配置已保存；已运行终端保留原配置。" : "已更换 Key；已运行终端仍使用原 Key。"
             isStatusError = false
-            resetPricing()
-            if readModelsOnSave && !selectedProfileID.isEmpty { await loadModels(for: selectedProfileID) }
+            if readModelsOnSave && profileID == "free" && selectedProfileID == "free" && replacement == nil {
+                await loadModels(for: selectedProfileID)
+            }
         } catch {
             gatewaySettingsError = error.localizedDescription
             setError(error.localizedDescription)
@@ -1384,6 +1655,7 @@ final class ManagerModel: ObservableObject {
                 reasoningDefaults.set(scoped, forKey: "reasoning.preferences")
             }
             workspaces = state.workspaces
+            Task { await refreshNavigator() }
 
             let last = state.last_launch
             if let last, profiles.contains(where: { $0.id == last.profile_id }) {
@@ -1637,7 +1909,11 @@ final class ManagerModel: ObservableObject {
     }
 
     func setWorkspace(_ path: String) {
-        guard FileManager.default.fileExists(atPath: path) else { return }
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &directory), directory.boolValue else {
+            setError("项目目录不存在或无法访问，未更改新任务目录。")
+            return
+        }
         let next = URL(fileURLWithPath: path).standardizedFileURL.path
         if let selectedHistory,
            URL(fileURLWithPath: selectedHistory.workspace).standardizedFileURL.path != next {
@@ -1652,6 +1928,26 @@ final class ManagerModel: ObservableObject {
         workspaces.removeAll { $0 == path }
         workspaces.insert(path, at: 0)
         workspaces = Array(workspaces.prefix(12))
+    }
+
+    func refreshNavigator() async {
+        guard let backend else { return }
+        let request = UUID()
+        navigatorRequest = request
+        do {
+            let data = try await backend.run(["project-navigator-stdin"], stdin: agyHistoryCatalog())
+            let response = try JSONDecoder().decode(HistoryListResponse.self, from: data)
+            guard request == navigatorRequest else { return }
+            navigatorRows = response.sessions
+            navigatorNotice = response.warnings?.joined(separator: " ") ?? ""
+        } catch {
+            if request == navigatorRequest { navigatorNotice = "项目历史读取失败，点刷新重试。" }
+        }
+    }
+
+    func openNavigatorEntry(_ entry: LocalHistoryEntry) {
+        if let tab = tabLayout.tabs.first(where: { $0.matches(entry) }) { selectTab(tab.id) }
+        else { restoreOriginal(entry) }
     }
 
     private func screenToolReady(for client: ClientKind) -> Bool {
@@ -1753,8 +2049,7 @@ final class ManagerModel: ObservableObject {
                                      customTitle: history?.title, permissions: permissions.label(for: .codex),
                                      interactiveChat: chat)
         if chat && !startChat(session) { return }
-        terminalSessions.append(session)
-        selectTerminal(session.id)
+        addTerminal(session, original: history)
         reasoningDefaults.set(directory, forKey: "codex.official.workspace")
         statusMessage = history == nil ? "正在使用官方账号启动 Codex。" : "正在使用官方账号恢复原会话。"
         isStatusError = false
@@ -2026,6 +2321,7 @@ final class ManagerModel: ObservableObject {
         for session in terminalSessions where session.namedHistoryRef == reference {
             session.setTitle(title, reference: reference)
         }
+        checkpointTabs()
     }
 
     func renameTerminal(_ session: TerminalSession, title: String, reference: String?) async throws {
@@ -2039,6 +2335,7 @@ final class ManagerModel: ObservableObject {
             try await saveHistoryTitle(reference: target, title: clean)
         }
         session.setTitle(clean, reference: target)
+        checkpointTabs()
         if target == nil && session.isRunning { syncNameWhenHistoryAppears(session, title: clean) }
         statusMessage = target == nil ? "标签已命名，等待关联历史记录。" : "标签和历史会话名称已更新。"
         isStatusError = false
@@ -2120,8 +2417,20 @@ final class ManagerModel: ObservableObject {
 
     func chooseHistory(_ entry: LocalHistoryEntry) {
         guard historyScope == "workspace" else {
-            isHistoryPresented = false
+            if let tab = pickingTab {
+                guard entry.client == tab.client.rawValue, entry.profile_id == tab.profileID, entry.isGlobal == tab.isGlobal,
+                      historySessions.contains(entry), !entry.isArchived else { return }
+                checkpointTabs { layout in
+                    guard let index = layout.tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+                    layout.tabs[index].reference = entry.history_ref
+                    layout.tabs[index].thread = entry.sessionID
+                }
+                isHistoryPresented = false
+                selectTab(tab.id)
+                return
+            }
             restoreOriginal(entry)
+            isHistoryPresented = false
             return
         }
         activeClient = entry.clientKind
@@ -2172,6 +2481,73 @@ final class ManagerModel: ObservableObject {
                         targetGateway: entry.gateway, mode: .resume, history: entry, original: true, effort: reasoningEffort)
     }
 
+    func loadModelsForFork(profileID: String) async throws -> [String] {
+        guard let profile = profiles.first(where: { $0.id == profileID }) else {
+            throw BackendError(message: "找不到目标调用配置。")
+        }
+        let targetGateway = profile.gateway ?? defaultGateway
+        let catalogURL = profile.model_catalog_url ?? ""
+        if let modelLoader {
+            let response = try await modelLoader(profileID)
+            let fetched = Array(Set(response.models.filter { !$0.isEmpty })).sorted()
+            return fetched.isEmpty ? modelCatalog.entry(profile: profileID, gateway: targetGateway, catalogURL: catalogURL).models : fetched
+        }
+        guard let backend else { throw BackendError(message: "本机后端尚未就绪。") }
+        let data = try await backend.run(["profile-models", "--profile-id", profileID])
+        let response = try JSONDecoder().decode(ModelResponse.self, from: data)
+        let fetched = Array(Set(response.models.filter { !$0.isEmpty })).sorted()
+        let cached = modelCatalog.entry(profile: profileID, gateway: targetGateway, catalogURL: catalogURL)
+        let merged = fetched.isEmpty ? cached.models : fetched
+        if !fetched.isEmpty {
+            modelCatalog.remember(profile: profileID, gateway: targetGateway, catalogURL: catalogURL,
+                                  selected: cached.selected, models: fetched, effortLevels: response.effort_levels ?? [:])
+        }
+        return merged
+    }
+
+    func openForkForSession(_ session: TerminalSession) async {
+        guard !isResolvingFork, session.sshHost == nil else { return }
+        guard !profiles.isEmpty else {
+            setError("请先在左侧添加至少一个调用配置，再换 API 注入上下文。")
+            return
+        }
+        isResolvingFork = true
+        defer { isResolvingFork = false }
+        let tab = liveBookmark(session)
+        guard tab.hasIdentity else {
+            statusMessage = "当前会话尚未保存唯一历史记录，请先完成一轮对话后再换 API 注入上下文。"
+            isStatusError = false
+            return
+        }
+        do {
+            let rows = try await readDesktopHistory(["history-list-global", "--workspace", session.workspace], client: session.client)
+            guard let entry = tab.resolve(rows) else {
+                statusMessage = "未能唯一确认当前会话的历史记录，请先完成一轮对话后重试。"
+                isStatusError = false
+                return
+            }
+            forkTargetEntry = entry
+        } catch {
+            setError(error.localizedDescription)
+        }
+    }
+
+    func launchFork(from entry: LocalHistoryEntry, profile: KeyProfile, model targetModel: String, agyProtocol requestedProtocol: String? = nil) {
+        guard !installingApplicationUpdate else { return }
+        let cleanModel = targetModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanModel.isEmpty else { setError("请选择或输入目标模型。"); return }
+        guard screenToolReady(for: entry.clientKind), ensureAgentPermissions() else { return }
+        let targetGateway = profile.gateway ?? defaultGateway
+        if entry.clientKind == .agy {
+            launchPrivateAgy(forkFrom: entry, targetProfile: profile, targetModel: cleanModel,
+                             targetDirectory: entry.workspace, requestedProtocol: requestedProtocol)
+        } else {
+            launchWorkbench(client: entry.clientKind, profile: profile, model: cleanModel,
+                            directory: entry.workspace, targetGateway: targetGateway,
+                            mode: .resume, history: entry, original: false)
+        }
+    }
+
     func launchConfirmed(chat: Bool = false) {
         guard !installingApplicationUpdate, let selectedProfile else { return }
         let mode = pendingSessionMode
@@ -2216,6 +2592,8 @@ final class ManagerModel: ObservableObject {
                                  "--session-id", history.sessionID, "--client", history.client]
             if !original { backendArguments.append("--fork-history") }
         }
+        let thread = client == .claude && mode == .new ? UUID().uuidString.lowercased() : nil
+        if let thread { backendArguments += ["--session-id", thread] }
         let backendCommand = ([backend.pythonPath] + backendArguments).map(shellQuote).joined(separator: " ")
         let inheritedPath = ProcessInfo.processInfo.environment["PATH"] ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         let terminalPath = "\(NSHomeDirectory())/.local/bin:\(inheritedPath)"
@@ -2239,8 +2617,8 @@ final class ManagerModel: ObservableObject {
                                       forkSourceRef: original ? nil : history?.history_ref, customTitle: original ? history?.title : nil,
                                       permissions: permissions.label(for: client), interactiveChat: chat, effortOptions: options)
         if chat && !startChat(session) { return }
-        terminalSessions.append(session)
-        selectTerminal(session.id)
+        session.threadID = thread
+        addTerminal(session, original: original ? history : nil)
         if let history {
             statusMessage = original ? "正在用原配置恢复「\(history.title)」。" : "正在从「\(history.title)」创建分支。"
         } else {
@@ -2251,7 +2629,8 @@ final class ManagerModel: ObservableObject {
 
     private func launchPrivateAgy(_ entry: LocalHistoryEntry? = nil, forkFrom sourceEntry: LocalHistoryEntry? = nil,
                                   targetProfile: KeyProfile? = nil, targetModel: String? = nil,
-                                  targetDirectory: String? = nil, requestedEffort: String? = nil) {
+                                  targetDirectory: String? = nil, requestedEffort: String? = nil,
+                                  requestedProtocol: String? = nil) {
         guard !installingApplicationUpdate else { return }
         guard screenToolReady(for: .agy) else { return }
         guard ensureAgentPermissions(), let permissions = agentPermissions?.mode(for: .agy) else { return }
@@ -2264,7 +2643,7 @@ final class ManagerModel: ObservableObject {
             return
         }
         guard AntigravityCLI.executable != nil else { setError("请到「更新与客户端」安装 Antigravity。"); return }
-        let protocolName = entry?.agy_protocol ?? agyProtocols[profile.id] ?? "openai"
+        let protocolName = entry?.agy_protocol ?? requestedProtocol ?? agyProtocols[profile.id] ?? "openai"
         guard ["openai", "genai"].contains(protocolName) else { setError("无法确认原网关协议。"); return }
         var args = [backend.scriptURL.path, "agy-launch", "--profile-id", profile.id, "--model", model,
                     "--workspace", directory, "--agy-protocol", protocolName, "--gateway-url", targetGateway,
@@ -2286,9 +2665,30 @@ final class ManagerModel: ObservableObject {
                                       sourceHistoryRef: entry?.history_ref, forkSourceRef: sourceEntry?.history_ref,
                                       customTitle: entry?.title, permissions: permissions.label(for: .agy),
                                       effortOptions: effortOptions(.agy, profile, targetGateway, model))
-        terminalSessions.append(session)
-        selectTerminal(session.id)
+        addTerminal(session, original: entry)
         statusMessage = "正在使用「\(profile.name)」启动 Antigravity。"
+        isStatusError = false
+    }
+
+    func showSSHSetup(_ tab: WorkspaceTab? = nil) {
+        sshBookmarkID = tab?.id
+        sshAlias = tab?.sshHost ?? reasoningDefaults.string(forKey: "ssh.lastHost") ?? ""
+        sshProject = tab?.workspace ?? reasoningDefaults.string(forKey: "ssh.lastProject") ?? "~"
+        sshClient = tab?.client ?? activeClient
+        sshSetupPresented = true
+    }
+
+    func launchSSH() {
+        guard !installingApplicationUpdate, let spec = SSHHost.launch(sshAlias, project: sshProject, client: sshClient) else { return }
+        let profile = KeyProfile(id: "ssh:\(sshAlias)", name: "SSH · \(sshAlias)", gateway: nil)
+        let session = TerminalSession(client: sshClient, profile: profile, model: "远端配置", workspace: sshProject,
+                                      sessionMode: .new, gateway: "", launchSpec: spec,
+                                      permissions: "远端系统 CLI", sshHost: sshAlias)
+        reasoningDefaults.set(sshAlias, forKey: "ssh.lastHost")
+        reasoningDefaults.set(sshProject, forKey: "ssh.lastProject")
+        addTerminal(session, replacing: sshBookmarkID)
+        sshSetupPresented = false
+        statusMessage = "正在连接 \(sshAlias)，请在终端核对主机身份。"
         isStatusError = false
     }
 
@@ -2305,6 +2705,8 @@ final class ManagerModel: ObservableObject {
             FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil
         } ?? "/bin/zsh"
         var command = [client.rawValue]
+        let thread = client == .claude && history == nil ? UUID().uuidString.lowercased() : nil
+        if let thread { command += ["--session-id", thread] }
         if client == .agy {
             guard let executable = AntigravityCLI.systemExecutable else { setError("系统 CLI 模式需要系统安装的 agy，请改用工作台配置或安装系统版。"); return }
             command = [executable]
@@ -2334,8 +2736,8 @@ final class ManagerModel: ObservableObject {
         let session = TerminalSession(client: client, profile: nil, model: "系统配置",
                                       workspace: directory, sessionMode: history == nil ? .new : .resume,
                                       gateway: "系统环境", launchSpec: launch, isGlobal: true, sourceHistoryRef: history?.history_ref, customTitle: history?.title)
-        terminalSessions.append(session)
-        selectTerminal(session.id)
+        session.threadID = thread
+        addTerminal(session, original: history)
         statusMessage = history.map { "正在用系统 CLI 恢复「\($0.title)」。" } ?? "已用系统配置启动 \(client.title)。"
         isStatusError = false
     }
@@ -2345,21 +2747,21 @@ final class ManagerModel: ObservableObject {
         pendingTerminalNames.removeValue(forKey: sessionID)?.cancel()
         session.processDidExit(exitCode)
         if let terminal = terminalHandoffs.removeValue(forKey: sessionID) {
-            guard exitCode == 0, !installingApplicationUpdate,
-                  let index = terminalSessions.firstIndex(where: { $0 === session }) else {
+            guard exitCode == 0, !installingApplicationUpdate else {
                 setError("未确认图形进程正常退出，未启动新终端。可从历史记录恢复原会话。")
                 return
             }
             let selected = selectedTerminalID == sessionID
             session.control.setSelected(false)
             activities[sessionID] = nil
-            terminalSessions[index] = terminal
-            if selected { selectTerminal(terminal.id) }
+            terminal.threadID = session.threadID ?? session.chat?.snapshot.thread_id
+            addTerminal(terminal, replacing: session.id, select: selected)
             statusMessage = "正在用原会话打开终端。点「对话」可切回图形视图。"
             isStatusError = false
             return
         }
         activities[sessionID]?.remote = false
+        checkpointTabs()
         Task { await refreshUsage() }
         if let exitCode, exitCode != 0 {
             setError("\(session.client.title) 已退出，状态码 \(exitCode)。")
@@ -2373,13 +2775,19 @@ final class ManagerModel: ObservableObject {
         pendingTerminalNames.removeValue(forKey: session.id)?.cancel()
         if session.isRunning { session.stop() }
         if selectedTerminalID == session.id {
-            selectTerminal(terminalSessions.last(where: { $0.id != session.id })?.id)
+            selectTerminal(terminalSessions.last(where: { $0.id != session.id })?.id, checkpoint: false)
         }
         terminalSessions.removeAll { $0.id == session.id }
         activities[session.id] = nil
         conversationTabs.remove(session.id)
         interactiveTabs.remove(session.id)
         terminalHandoffs[session.id] = nil
+        checkpointTabs { $0.tabs.removeAll { $0.id == session.id } }
+        scheduledRefresh?.cancel()
+        scheduledRefresh = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+            await self?.refreshNavigator()
+        }
     }
 
     private func setError(_ message: String) {

@@ -2,6 +2,17 @@ import XCTest
 @testable import AgentWorkbench
 
 final class ChatSessionTests: XCTestCase {
+    func testReadingPositionSurvivesTemporaryEmptyLayoutAndFollowsOnlyAtEnd() {
+        let position = ChatReadingPosition()
+        XCTAssertEqual(position.target(maximum: 500), 500)
+        position.record(180, maximum: 500)
+        position.record(0, maximum: 0)
+        XCTAssertEqual(position.target(maximum: 0), 0)
+        XCTAssertEqual(position.target(maximum: 800), 180)
+        position.record(800, maximum: 800)
+        XCTAssertEqual(position.target(maximum: 900), 900)
+    }
+
     func testLocalResumeCommandOnlyQuotesLauncherAndOpaqueIdentifiers() throws {
         let id = UUID().uuidString.lowercased()
         let entry = LocalHistoryEntry(sessionID: id, history_ref: String(repeating: "a", count: 32), client: "codex",
@@ -151,6 +162,8 @@ final class ChatSessionTests: XCTestCase {
         } catch {}
         let claimed = try await chat.remote(["action": "claim"], sessionID: id, client: phone)
         XCTAssertEqual(claimed["can_write"] as? Bool, true)
+        let viewer = try await chat.remote(["action": "state", "read_only": true], sessionID: id, client: phone)
+        XCTAssertEqual(viewer["can_write"] as? Bool, false)
         chat.draft = "本地草稿"
         _ = try await chat.remote(send, sessionID: id, client: phone)
         try await wait { chat.snapshot.phase == .approval }
@@ -208,5 +221,24 @@ final class ChatSessionTests: XCTestCase {
         try await wait { exit != nil }
         XCTAssertEqual(exit, 0)
         XCTAssertTrue(chat.snapshot.closed)
+    }
+
+    func testActivityClassificationAndAtFileMention() {
+        let items = [
+            ChatActivityItem.classify("执行 swift test"),
+            ChatActivityItem.classify("修改 Sources/AgentWorkbench/ChatPane.swift"),
+            ChatActivityItem.classify("读取 README.md"),
+            ChatActivityItem.classify("grep -rn Foo Sources/"),
+            ChatActivityItem.classify("其他步骤"),
+        ]
+        XCTAssertEqual(items.map(\.kind), [.command, .edit, .read, .search, .other])
+        XCTAssertEqual(ChatActivityItem.summary(of: items), "编辑 1 · 命令 1 · 读取 1 · 搜索 1")
+
+        XCTAssertNil(ChatAtMention.extract(from: "email user@example.com"))
+        XCTAssertNil(ChatAtMention.extract(from: "hello world"))
+        let mention = ChatAtMention.extract(from: "查看 @Sources/Chat")
+        XCTAssertEqual(mention?.query, "Sources/Chat")
+        XCTAssertEqual(mention?.applying(path: "Sources/AgentWorkbench/ChatPane.swift", to: "查看 @Sources/Chat"),
+                       "查看 @Sources/AgentWorkbench/ChatPane.swift ")
     }
 }

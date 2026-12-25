@@ -715,6 +715,7 @@ pub(super) fn resume_chat_in_terminal(
             thread_id,
             revision,
         }),
+        None,
     )
 }
 
@@ -761,7 +762,8 @@ pub(super) fn action(
         .ok_or(CLOSED)?;
     let mut chat = session.inner.lock().map_err(|_| CLOSED)?;
     chat.action(request, client)?;
-    Ok(chat.snapshot(id, client))
+    let viewer = request["action"] == "state" && request["read_only"] == true;
+    Ok(chat.snapshot(id, if viewer && client.is_some() { Some("") } else { client }))
 }
 
 // Start the workbench in helper mode. The helper waits for job assignment
@@ -1140,6 +1142,7 @@ mod tests {
         );
         let state = chat.snapshot("tab", phone);
         assert_eq!(state["can_write"], true);
+        assert_eq!(chat.snapshot("tab", Some(""))["can_write"], false);
         assert_eq!(state["phase"], "approval");
         let approve =
             json!({"action":"decision","allow":true,"request_id":state["approval"]["id"]});

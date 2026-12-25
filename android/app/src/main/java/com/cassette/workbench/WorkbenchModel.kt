@@ -59,6 +59,50 @@ data class UsageSummary(
 private fun JSONObject.longOrNull(name: String): Long? =
     if (!has(name) || isNull(name)) null else optLong(name).takeIf { it >= 0 }
 
+internal enum class SetupStage { Install, Permission, Connect, Ready }
+
+internal fun setupStage(installed: Boolean, permitted: Boolean, connected: Boolean) = when {
+    !installed -> SetupStage.Install
+    !permitted -> SetupStage.Permission
+    !connected -> SetupStage.Connect
+    else -> SetupStage.Ready
+}
+
+internal enum class TaskAction { Environment, Profile, Model, Directory, Confirm, Start }
+
+internal fun needsLocalAgentReview(local: Boolean, shell: Boolean, reviewed: Boolean) =
+    local && !shell && !reviewed
+
+internal fun localTaskAction(ready: Boolean, hasProfile: Boolean, options: TaskOptions) = when {
+    !ready -> TaskAction.Environment
+    !hasProfile -> TaskAction.Profile
+    options.model.isBlank() -> TaskAction.Model
+    options.workspace.isBlank() -> TaskAction.Directory
+    options.mode != "new" -> TaskAction.Confirm
+    else -> TaskAction.Start
+}
+
+internal fun restoredTab(ids: List<String>, saved: String) = saved.takeIf { it in ids } ?: ids.firstOrNull().orEmpty()
+
+internal data class TaskProject(val host: String, val environment: String, val path: String) {
+    fun canPrepare(local: Boolean, current: String) = local && host.isBlank() && path.isNotBlank() &&
+        environment in setOf("debian", "vm") && environment == current
+}
+
+internal fun TerminalSession.projectKey(): TaskProject {
+    val host = remoteTarget.ifBlank { sshTargetId }.ifBlank {
+        if (client == "ssh" || client == "ssh-login") "SSH" else ""
+    }
+    val environment = when {
+        host.isNotBlank() -> "remote"
+        client == "debian-shell" -> "debian"
+        client == "vm-shell" -> "vm"
+        client == "shell" -> "termux"
+        else -> localEnvironment
+    }
+    return TaskProject(host, environment, workspace)
+}
+
 data class TerminalSession(
     val id: String, val title: String, val workspace: String, val client: String,
     val output: List<OutputChunk> = emptyList(), val after: Long = 0,
@@ -76,6 +120,7 @@ data class TerminalSession(
     val conversationNotice: String = "",
     val confirmConversationDraft: Boolean = false,
     val localConversation: Boolean = false,
+    val localEnvironment: String = "",
     val effortOptions: EffortOptions = ReasoningEffort.options(client, "", ""),
 ) {
     val canWrite get() = !isChat && input.canWrite
@@ -108,6 +153,51 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     private var forceRemoteReconnect = false
     private var remoteAutoRetry = false
     @Volatile private var remoteConnectionEpoch = 0
+    internal var verification: DeviceVerification? = null
+    private var verificationEpoch = 0
+    internal var phoneFeedback by mutableStateOf(""); private set
+    private var pendingSubmission: PhoneSubmission? = null
+    internal var phoneWorking by mutableStateOf(false); private set
+    private var phoneOperation = 0
+
+    private fun lockRemoteInput() {
+        sessions = sessions.map { tab ->
+            if (tab.remoteTarget.isEmpty()) tab else {
+                if (tab.isChat) chats[tab.id] = chat(tab.id).disconnected("")
+                tab.copy(input = tab.input.locked())
+            }
+        }
+    }
+
+    private fun invalidateRemote() {
+        verificationEpoch++
+        phoneOperation++
+        phoneWorking = false; phoneFeedback = ""; pendingSubmission = null
+        remoteConnectionEpoch++
+        lockRemoteInput()
+    }
+
+    // A system credential screen can stop the activity without changing the SSH connection.
+    private fun verifyRemote(title: String, detail: String, signature: java.security.Signature? = null,
+                             proceed: () -> Unit) {
+        val target = sshTarget ?: return
+        val login = remoteLoginId
+        val version = verificationEpoch
+        val selected = selectedSession
+        val prompt = verification ?: return
+        if (!foreground || !connected || target.id != remoteTarget || remoteWorkbench == null || busy) return
+        prompt.request(title, "${target.name} · $detail", signature) { failure ->
+            if (failure != null) { error = failure; return@request }
+            if (!foreground || !connected || target != sshTarget || target.id != remoteTarget ||
+                login != remoteLoginId || version != verificationEpoch || selected != selectedSession ||
+                remoteWorkbench == null || busy) {
+                error = "连接或会话已变化，操作已取消。"
+                return@request
+            }
+            error = ""
+            proceed()
+        }
+    }
     private var remoteOpeningEpoch = 0
     // Local, memory-only read positions. Two computers may use the same session ID.
     private val remoteReads = mutableStateMapOf<Pair<String, String>, String>()
@@ -427,6 +517,12 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
 
     internal var newLocalChat by mutableStateOf(false)
     internal var newRemoteChat by mutableStateOf(false)
+    private val readingPositions = mutableMapOf<String, TranscriptPosition>()
+    internal fun readingPosition(id: String, thread: String): TranscriptPosition {
+        val saved = readingPositions[id]
+        if (saved?.thread == thread) return saved
+        return TranscriptPosition(thread).also { readingPositions[id] = it }
+    }
     private val chats = mutableStateMapOf<String, ChatTab>()
 
     internal fun chat(id: String) = chats[id] ?: ChatTab()
@@ -446,6 +542,10 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
 
     private fun chatRequest(tab: TerminalSession, action: ChatAction, active: () -> Boolean = { false }): JSONObject {
         val body = action.body(tab.remoteId)
+        if (action == ChatAction.State && tab.remoteTarget.isNotEmpty()) {
+            val current = chat(tab.id)
+            if (!current.synced || current.snapshot?.canWrite != true) body.put("read_only", true)
+        }
         if (action is ChatAction.Terminal) {
             check(tab.remoteTarget.isEmpty() && tab.remoteId.isEmpty())
             val original = profiles.firstOrNull { it.id == action.profile } ?: error("原配置不存在，请保留当前对话")
@@ -458,6 +558,16 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     }
 
     internal fun actOnChat(id: String, action: ChatAction, queued: Boolean = false) {
+        if (action == ChatAction.Claim) {
+            val tab = sessions.firstOrNull { it.id == id && it.isChat && it.remoteTarget == sshTarget?.id } ?: return
+            if (queued || selectedSession != id || !chat(id).accepts(action, true)) return
+            verifyRemote("接管电脑对话", tab.title) {
+                if (sessions.any { it.id == id && it.remoteId == tab.remoteId }) performChatAction(id, action)
+            }
+        } else performChatAction(id, action, queued)
+    }
+
+    private fun performChatAction(id: String, action: ChatAction, queued: Boolean = false) {
         val tab = sessions.firstOrNull { it.id == id && it.isChat } ?: return
         val remote = tab.remoteTarget.isNotEmpty()
         val previous = chat(id)
@@ -491,7 +601,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 chats[id] = if (!foreground || remote && epoch != remoteConnectionEpoch) {
                     current.disconnected("正在重新同步")
                 } else try {
-                    val received = current.receive(result.getOrThrow())
+                    val received = if (remote) current.receiveRemote(result.getOrThrow()) else current.receive(result.getOrThrow())
                     if (received.snapshot?.terminal == true && !remote) {
                         // Same bridge and session ID. No second tab, no input replay.
                         sessions = sessions.map { if (it == tab) it.copy(isChat = false, localConversation = true,
@@ -531,7 +641,8 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 bridgePort = termux.currentPort, remoteTarget = target, remoteId = id, isChat = true)
         if (tab !in sessions) { sessions = sessions + tab; saveSessions() }
         showRemoteTab(tab.id)
-        if (claim) actOnChat(tab.id, ChatAction.Claim)
+        // A new chat was already authorized at launch. Restored chats stay read-only.
+        if (claim) performChatAction(tab.id, ChatAction.Claim)
     }
 
     private var networkSignature = ""
@@ -540,31 +651,110 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     private fun remoteRequest(target: String, body: JSONObject): JSONObject =
         termux.request("/remote/$target/rpc", "POST", body, 70000)
 
+    internal fun enrollPhone(phone: PhoneAuth) {
+        val target = sshTarget ?: return
+        if (phoneWorking || !phone.stillPending(remoteWorkbench?.phoneAuth, null)) return
+        phoneFeedback = ""
+        verifyRemote("申请绑定手机验证器", phone.origin) {
+            submitPhone(target, phone, null) {
+                phone.body("enroll").put("key", PhoneKey(target, phone).enrollmentKey())
+            }
+        }
+    }
+
+    internal fun answerLogin(phone: PhoneAuth, request: BrowserRequest, decision: LoginDecision) {
+        val target = sshTarget ?: return
+        val enrolled = phone.enrolled ?: return
+        if (!foreground || busy || phoneWorking || !phone.stillPending(remoteWorkbench?.phoneAuth, request)) return
+        val epoch = remoteConnectionEpoch
+        val operation = ++phoneOperation
+        phoneWorking = true; phoneFeedback = ""
+        worker.execute {
+            val result = runCatching { PhoneKey(target, phone).signer(enrolled) }
+            main.post {
+                if (operation != phoneOperation) return@post
+                phoneWorking = false
+                if (!foreground || epoch != remoteConnectionEpoch || target != sshTarget ||
+                    !phone.stillPending(remoteWorkbench?.phoneAuth, request)) return@post
+                val signer = result.getOrNull() ?: run {
+                    phoneFeedback = "此手机无法使用绑定密钥。请在电脑解除绑定后重新申请。"
+                    return@post
+                }
+                verifyRemote("新浏览器：${decision.label}", "${phone.origin} · ${request.id}", signer) {
+                    submitPhone(target, phone, PendingAnswer(request, decision)) {
+                        phone.signedAnswer(request, decision, signer)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun submitPhone(target: SshTarget, phone: PhoneAuth, answer: PendingAnswer?, body: () -> JSONObject) {
+        val epoch = remoteConnectionEpoch
+        fun valid() = connected && foreground && epoch == remoteConnectionEpoch && target == sshTarget &&
+            phone.stillPending(remoteWorkbench?.phoneAuth, answer?.request)
+        if (!valid() || phoneWorking) { phoneFeedback = "请求已变化，请重新核对。"; return }
+        val operation = ++phoneOperation
+        phoneWorking = true
+        phoneFeedback = "正在提交到电脑…"
+        worker.execute {
+            val submitted = runCatching {
+                val value = body()
+                valid() && remoteRequest(target.id, value).opt("submitted") == true
+            }.getOrDefault(false)
+            main.post {
+                if (operation != phoneOperation) return@post
+                if (!submitted || epoch != remoteConnectionEpoch) {
+                    phoneWorking = false
+                    phoneFeedback = "未确认提交结果，请在电脑核对。不会自动重试。"
+                    return@post
+                }
+                pendingSubmission = PhoneSubmission(phone.origin, phone.hostId, answer)
+                phoneFeedback = "已提交，等待电脑确认…"
+                refreshRemote()
+                main.postDelayed({
+                    if (operation == phoneOperation && phoneWorking) {
+                        phoneWorking = false; pendingSubmission = null
+                        phoneFeedback = "电脑未确认结果，请核对绑定或设备列表。不会自动重试。"
+                    }
+                }, 12_000)
+            }
+        }
+    }
+
     private fun sshBody(target: SshTarget) = JSONObject().put("host", target.host).put("user", target.user)
         .put("port", target.port).put("id", target.id).put("platform", target.platform)
+        .put("config_port", target.configPort).put("jump", target.jump).put("route", target.route)
         .put("host_key", target.hostKey).put("remember", target.remember)
 
     fun connectRemote() {
         val target = sshTarget ?: run { error = "请先在运行环境中添加并选择电脑"; return }
+        if (target.platform.isBlank()) { error = "手动 SSH 主机请使用服务器启动或普通 SSH"; return }
         if (busy) { notice = "正在准备连接，请等待当前操作完成"; return }
         remoteWantedId = target.id
         remoteAutoRetry = true
-        if (!connected) { connectInternal(false) { connectRemote() }; return }
+        if (!connected) { connectInternal(false) { if (sshTarget == target && foreground) connectRemote() }; return }
         val replaceConnection = forceRemoteReconnect
         forceRemoteReconnect = false
         if (!replaceConnection && remoteWorkbench != null && remoteTarget == target.id) { refreshRemote(); return }
         if (!replaceConnection && remoteConnecting && remoteLoginId.isNotEmpty() && sessions.any { it.id == remoteLoginId && it.exitCode == null }) {
             selectedSession = remoteLoginId; notice = "电脑登录终端已打开，请在终端完成登录"; return
         }
-        if (target.platform.isBlank()) { error = "手动 SSH 主机请先使用普通 SSH；工作台接续需要电脑生成的连接码"; return }
         busy = true; error = ""; remoteMessage = "正在准备 ${target.name} 的 SSH 登录…"
-        val epoch = ++remoteConnectionEpoch
+        invalidateRemote()
+        val epoch = remoteConnectionEpoch
         remoteOpeningEpoch = epoch
         remoteRetryAt = SystemClock.elapsedRealtime() + 30000
         worker.execute {
             try {
                 if (!termux.supportsRuntime()) {
-                    main.post { remoteOpeningEpoch = 0; busy = false; connectInternal(false) { connectRemote() } }; return@execute
+                    main.post {
+                        remoteOpeningEpoch = 0; busy = false
+                        if (remoteConnectionEpoch == epoch && sshTarget == target) {
+                            forceRemoteReconnect = replaceConnection
+                            connectInternal(false) { if (sshTarget == target && foreground) connectRemote() }
+                        }
+                    }; return@execute
                 }
                 val resolved = resolveRemoteAddress(target, epoch)
                 check(remoteConnectionEpoch == epoch && foreground && sshTarget?.id == target.id) { "连接已取消" }
@@ -596,6 +786,9 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun resolveRemoteAddress(target: SshTarget, epoch: Int): SshTarget {
+        // No LAN lookup or fallback for a jump route. The inner SSH client
+        // verifies the pinned computer key before it can prompt for a password.
+        if (target.jump.isNotEmpty()) return target
         fun verify(host: String, port: Int): JSONObject = termux.request("/remote/verify-address", "POST",
             JSONObject().put("ssh", sshBody(target)).put("host", host).put("port", port), 14000)
         val current = verify(target.host, target.port)
@@ -647,7 +840,14 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                             remoteScope = "workbench"
                         }
                     }
+                    if (remoteWorkbench != null && (result == null || remoteLoginId != loginId)) invalidateRemote()
                     remoteTarget = target.id; remoteWorkbench = result
+                    val phone = result?.phoneAuth
+                    val submission = pendingSubmission
+                    if (phone != null && submission != null && submission.confirmedBy(phone)) {
+                        phoneFeedback = submission.answer?.let { "电脑已确认：${it.decision.label} · ${it.request.id}" }.orEmpty()
+                        pendingSubmission = null; phoneWorking = false
+                    }
                     remoteLoginId = loginId
                     remoteConnecting = status.optString("phase") == "connecting"
                     remoteAutoRetry = result != null || status.optBoolean("retryable") || status.optString("phase") == "idle"
@@ -659,7 +859,10 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                         (status.optBoolean("retryable") || status.optString("phase") == "idle") &&
                         SystemClock.elapsedRealtime() >= remoteRetryAt) connectRemote()
                 }
-            } catch (cause: Exception) { main.post { if (remoteConnectionEpoch == epoch && sshTarget?.id == target.id) { remoteWorkbench = null; remoteConnecting = false; remoteMessage = safeError(cause) } } }
+            } catch (cause: Exception) { main.post { if (remoteConnectionEpoch == epoch && sshTarget?.id == target.id) {
+                if (remoteWorkbench != null) invalidateRemote()
+                remoteWorkbench = null; remoteConnecting = false; remoteMessage = safeError(cause)
+            } } }
             finally { main.post { remoteRefreshing = false } }
         }
     }
@@ -758,12 +961,20 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         }
         if (chat) body.put("chat", true).put("mode", "new")
         if (source != null) body.put("history_ref", source.reference)
+        verifyRemote(if (action.isEmpty()) "在电脑上启动任务" else "在电脑上接续任务",
+            "${clientLabel(body.getString("client"))} · ${body.optString("workspace")}") {
+            launchVerified(target, body, action, chat, remote)
+        }
+    }
+
+    private fun launchVerified(target: String, body: JSONObject, action: String, chat: Boolean, remote: RemoteWorkbench) {
         val epoch = remoteConnectionEpoch
         val effortOptions = if (action in listOf("", "fork") && body.has("profile_id"))
             remoteOptions(body.getString("client"), body.getString("profile_id"), body.optString("model")) else null
         busy = true; error = ""
         worker.execute {
             try {
+                check(foreground && epoch == remoteConnectionEpoch && target == sshTarget?.id) { "连接已切换，未启动任务" }
                 val value = remoteRequest(target, body)
                 // Restoring history may resolve to an already open desktop chat.
                 // Observe that session without taking its owner's input lease.
@@ -796,7 +1007,19 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
 
     fun attachRemote(id: String, computer: String? = null, observe: Boolean = false) {
         val target = computer ?: sshTarget?.id ?: return
-        if (busy) return
+        if (busy || target != sshTarget?.id || !foreground) return
+        val task = remoteWorkbench?.tasks?.firstOrNull { it.id == id && it.running && !it.chat } ?: return
+        if (observe) {
+            if (remoteWorkbench?.capabilities?.contains("observe") == true) attachVerified(target, id, true)
+            return
+        }
+        verifyRemote("接管电脑终端", task.title) {
+            if (remoteWorkbench?.tasks?.any { it.id == id && it.running && !it.chat } == true) attachVerified(target, id, false)
+            else error = "电脑任务已变化，请刷新后重试。"
+        }
+    }
+
+    private fun attachVerified(target: String, id: String, observe: Boolean) {
         val epoch = remoteConnectionEpoch
         busy = true; error = ""
         worker.execute {
@@ -903,7 +1126,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
             if (addresses.isEmpty()) return@post
             val signature = "${network.networkHandle}:${addresses.joinToString(",")}"
             if (networkSignature.isNotEmpty() && networkSignature != signature) {
-                remoteConnectionEpoch++
+                invalidateRemote()
                 computerDiscovery.cancel()
                 forceRemoteReconnect = true
                 remoteRetryAt = 0L
@@ -912,7 +1135,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         } }
         override fun onLost(network: Network) { main.post {
             if (networkSignature.startsWith("${network.networkHandle}:")) {
-                remoteConnectionEpoch++; computerDiscovery.cancel(); forceRemoteReconnect = true
+                invalidateRemote(); computerDiscovery.cancel(); forceRemoteReconnect = true
             }
         } }
     }
@@ -929,7 +1152,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     var profiles by mutableStateOf(store.profiles()); private set
     var sshTargets by mutableStateOf(store.sshTargets()); private set
     var options by mutableStateOf(store.options()); private set
-    var showAgentPermissions by mutableStateOf(!options.permissionsReviewed)
+    var showAgentPermissions by mutableStateOf(false)
     var showTools by mutableStateOf(false)
     var toolsBusy by mutableStateOf(false); private set
     var toolsMessage by mutableStateOf(""); private set
@@ -1019,7 +1242,13 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     val canManageHistoryProjects get() = localExecution || remoteWorkbench?.capabilities?.contains("history-projects") == true
     var selectedHistory by mutableStateOf<LocalConversation?>(null); private set
     var sessions by mutableStateOf(emptyList<TerminalSession>()); private set
-    var selectedSession by mutableStateOf("")
+    private var activeTabId by mutableStateOf("")
+    var selectedSession: String
+        get() = activeTabId
+        set(value) {
+            activeTabId = value
+            store.activeTab = value
+        }
     var busy by mutableStateOf(false); private set
     var loadingModels by mutableStateOf(false); private set
     var connected by mutableStateOf(false); private set
@@ -1055,18 +1284,18 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     val localExecution get() = options.executionId == "local"
     val executionName get() = if (localExecution) {
         if (!localAgentSupported) "手机本地 · Shell" else "手机本地 · " + if (runtimeEnvironment == "vm") "Linux VM" else "Debian"
-    } else sshTarget?.name ?: "请选择电脑"
+    } else sshTarget?.label ?: "请选择电脑"
 
     init {
         scopeEfforts(profiles.associate { it.id to (it.gateway to store.agyProtocol(it.id)) })
         sessions = store.sessionRows().let { rows -> (0 until rows.length()).mapNotNull { index ->
             runCatching { rows.getJSONObject(index).let { TerminalSession(it.getString("id"), it.getString("title"), it.getString("workspace"), it.getString("client"), bridgePort = it.optInt("bridge_port", termux.currentPort), restoredOutputPending = true,
                 isChat = it.optBoolean("chat"), localConversation = it.optBoolean("conversation"),
+                localEnvironment = it.optString("local_environment"),
                 remoteTarget = it.optString("remote_target"), remoteId = it.optString("remote_id"), sshTargetId = it.optString("ssh_target_id"),
-                input = TerminalInputState(if (it.optString("remote_target").isEmpty()) RemoteControlState.Controlled else RemoteControlState.Checking,
-                    observing = it.optBoolean("observing", false))) } }.getOrNull()
+                input = if (it.optString("remote_target").isEmpty()) TerminalInputState() else TerminalInputState().locked()) } }.getOrNull()
         } }
-        selectedSession = sessions.firstOrNull()?.id.orEmpty()
+        selectedSession = restoredTab(sessions.map { it.id }, store.activeTab)
         if (!localExecution && sessions.any { it.client == "ssh-login" }) remoteWantedId = options.executionId
         runCatching { connectivity?.registerDefaultNetworkCallback(networkCallback) }
     }
@@ -1074,11 +1303,11 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     fun setForeground(value: Boolean) {
         if (foreground == value) return
         foreground = value
-        if (!value) chats.keys.toList().forEach { id -> chats[id] = chat(id).disconnected("") }
-        if (!value) sessions = sessions.map {
-            if (it.remoteTarget.isEmpty()) it else it.copy(input = it.input.copy(control = RemoteControlState.Checking, error = "", epoch = it.input.epoch + 1))
+        if (!value) {
+            sessions.filter { it.isChat && it.remoteTarget.isEmpty() }.forEach { chats[it.id] = chat(it.id).disconnected("") }
+            lockRemoteInput()
+            computerDiscovery.cancel(); remoteConnectionEpoch++
         }
-        if (!value) { computerDiscovery.cancel(); remoteConnectionEpoch++ }
         if (value) autoBootstrapAttempted = false
         connectionGeneration++
         needsProbe = true
@@ -1102,6 +1331,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun bridgeUnavailable() {
+        if (connected) invalidateRemote()
         connected = false
         needsProbe = true
         bridgeReconnecting = true
@@ -1393,8 +1623,8 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
             .onFailure { error = it.message ?: "无法保存电脑" }
     }
 
-    fun importSshConnection(code: String, remember: Boolean, done: () -> Unit) {
-        runCatching { saveComputer(SshTargetPolicy.connectionCode(code, remember), done) }
+    fun importSshConnection(code: String, remember: Boolean, jump: String, done: () -> Unit) {
+        runCatching { saveComputer(SshTargetPolicy.connectionCode(code, remember, jump), done) }
             .onFailure { error = it.message ?: "无法读取连接码" }
     }
 
@@ -1404,7 +1634,8 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         val next = sshTargets.filterNot { it.id == target.id } + target
         store.saveSshTargets(next)
         sshTargets = next
-        updateOptions(options.copy(executionId = target.id))
+        if (existing != null && existing.route != info.route) forceRemoteReconnect = true
+        selectExecutionLocation(target.id)
         message(if (target.platform.isEmpty()) "电脑已保存，首次连接请核对主机指纹" else "电脑已添加，可回工作区连接")
         done()
     }
@@ -1440,6 +1671,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         }.onFailure { error = "电脑配置删除失败" }
     }
     fun chooseProfile(id: String) {
+        if (id == options.profileId) return
         val next = profiles.firstOrNull { it.id == id } ?: return
         updateOptions(options.copy(profileId = id, model = next.models.firstOrNull { it == options.model } ?: next.models.firstOrNull().orEmpty()))
     }
@@ -1472,8 +1704,34 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateProfileConnection(id: String, address: String, modelCatalogUrl: String, validate: Boolean, allowInsecureLan: Boolean, done: () -> Unit) {
+    fun replaceProfileKey(profile: KeyProfile, key: String, done: () -> Unit) {
+        if (busy) return
+        error = ""
+        val value = key.trim()
+        if (value.isEmpty() || value.length > 4096 || value.any { it.isWhitespace() || it.isISOControl() }) {
+            error = "请填写完整调用 Key"; return
+        }
+        if (profiles.none { it.id == profile.id && it.gateway == profile.gateway }) {
+            error = "配置已更改，请重新打开后保存"; return
+        }
+        busy = true
+        worker.execute {
+            val saved = runCatching { store.saveSecret(profile.id, value) }.isSuccess
+            main.post {
+                busy = false
+                if (saved) {
+                    profiles = profiles.map { if (it.id == profile.id) it.copy(effortLevels = emptyMap()) else it }
+                    runCatching { store.saveProfiles(profiles) }.onFailure { error = "请刷新模型列表以更新推理档位" }
+                    notice = "调用 Key 已更换，已运行终端不受影响。"; done()
+                }
+                else error = "无法保存加密密钥"
+            }
+        }
+    }
+
+    fun updateProfileConnection(id: String, name: String, address: String, modelCatalogUrl: String, validate: Boolean, allowInsecureLan: Boolean, done: () -> Unit) {
         if(busy) return
+        if (name.isBlank() || name.trim().length > 80) { error = "请填写有效的配置名称"; return }
         val previous = profiles.find { it.id == id } ?: return
         busy = true; error = ""
         worker.execute {
@@ -1487,7 +1745,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                     try {
                         val current = profiles.find { it.id == id } ?: throw IllegalStateException("调用配置已删除")
                         check(current.gateway == previous.gateway && current.modelCatalogUrl == previous.modelCatalogUrl) { "连接设置已更改，请重新打开后保存" }
-                        val updated = current.copy(gateway = gateway, modelCatalogUrl = catalogUrl, models = catalog.models, allowInsecureLan = allowInsecureLan, effortLevels = catalog.efforts)
+                        val updated = current.copy(name = name.trim(), gateway = gateway, modelCatalogUrl = catalogUrl, models = catalog.models, allowInsecureLan = allowInsecureLan, effortLevels = catalog.efforts)
                         val next = profiles.map { if(it.id == id) updated else it }
                         store.saveProfiles(next); profiles = next
                         notice = "连接设置已保存；已运行终端保留原配置。" + catalogNotice
@@ -1512,8 +1770,8 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         profiles = profiles.map { if (it.id == next.id) next else it }; store.saveProfiles(profiles)
     }
 
-    fun refreshModels() {
-        val selected = profile ?: return
+    fun refreshModels(profileId: String = options.profileId) {
+        val selected = profiles.find { it.id == profileId } ?: return
         if (loadingModels) return
         loadingModels = true; error = ""
         worker.execute {
@@ -1587,7 +1845,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
 
     fun selectExecutionLocation(value: String) {
         if (remoteScope == "official") remoteScope = "workbench"
-        remoteWantedId = ""; remoteAutoRetry = false; remoteConnectionEpoch++; computerDiscovery.cancel()
+        remoteWantedId = ""; remoteAutoRetry = false; invalidateRemote(); computerDiscovery.cancel()
         remoteWorkbench = null; remoteMessage = ""; remoteCatalog = null; selectedHistory = null
         remoteConnecting = false; remoteLoginId = ""
         when (value) {
@@ -1598,7 +1856,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
             } else error = "此设备的 Termux 架构暂不支持完整 Linux VM；可使用 Debian Shell 或 SSH 电脑"
             else -> updateOptions(options.copy(executionId = value))
         }
-        if (!localExecution) refreshRemote()
+        if (sshTarget?.platform?.isNotEmpty() == true && !forceRemoteReconnect) refreshRemote()
     }
 
     fun controlVirtualMachine(action: String) {
@@ -1709,8 +1967,15 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun launch(shell: Boolean = false, shellKind: String = "termux", original: LocalConversation? = null, chat: Boolean = false, onOpened: () -> Unit = {}) {
-        if (localExecution && !shell && !options.permissionsReviewed) { showAgentPermissions = true; return }
+    fun launch(shell: Boolean = false, shellKind: String = "termux", original: LocalConversation? = null, chat: Boolean = false,
+               sshAgent: String? = null, sshProject: String = "~", onOpened: () -> Unit = {}) {
+        if (sshAgent != null && (sshAgent !in agentClients || sshTarget?.platform != "" || shell || chat ||
+                    !(sshProject == "~" || sshProject.startsWith("~/") || sshProject.startsWith("/")) ||
+                    sshProject.length > 1024 || sshProject.any { it.isISOControl() })) {
+            error = "请选择 SSH 服务器、客户端和远端目录（~、~/项目或绝对路径）"
+            return
+        }
+        if (needsLocalAgentReview(localExecution, shell, options.permissionsReviewed)) { showAgentPermissions = true; return }
         if (!connected || busy) { error = "请先在环境页连接 Termux"; return }
         if (original != null && (!localExecution || runtimeEnvironment != "debian")) return
         val snapshot = if (original == null) options else options.copy(
@@ -1764,7 +2029,13 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 // Upgrade only the endpoint for new tasks. Existing terminals
                 // retain their original bridge port and credential.
                 if (!termux.supportsRuntime()) {
-                    main.post { busy = false; connectInternal(false) { launch(shell, shellKind, original, chat, onOpened) } }
+                    main.post {
+                        busy = false
+                        connectInternal(false) {
+                            if (options.executionId == snapshot.executionId)
+                                launch(shell, shellKind, original, chat, sshAgent, sshProject, onOpened)
+                        }
+                    }
                     return@execute
                 }
                 val client = if (remote != null) "ssh" else if (shell) {
@@ -1778,9 +2049,10 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                     .put("environment", if (remote == null && !shell) selectedEnvironment else "debian")
                 if (source != null) body.put("history_ref", source.reference).put("history_id", source.id)
                     .put("history_action", if (original == null) "fork" else "original")
-                if (remote != null) body.put("ssh", JSONObject().put("host", remote.host).put("user", remote.user)
-                    .put("port", remote.port).put("id", remote.id).put("platform", remote.platform)
-                    .put("host_key", remote.hostKey).put("remember", remote.remember))
+                if (remote != null) {
+                    body.put("ssh", sshBody(remote))
+                    if (sshAgent != null) body.put("ssh_agent", sshAgent).put("ssh_project", sshProject)
+                }
                 else if (!shell && selected != null) body.put("profile_id", selected.id).put("model", snapshot.model)
                     .put("gateway", selected.gateway).put("key", store.secret(selected.id))
                     .put("agy_protocol", store.agyProtocol(selected.id))
@@ -1788,7 +2060,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 if (chat) body.put("chat", true)
                 val result = termux.request("/sessions", "POST", body, if (source != null || chat) 15000 else 4000)
                 if (chat) check(result.opt("chat") == true) { "桥接未确认图形会话，请在运行环境中重新连接" }
-                val title = if (remote != null) "SSH · ${remote.name}" else when (client) {
+                val title = if (remote != null) "SSH · ${remote.name}" + (sshAgent?.let { " · ${clientLabel(it)}" } ?: "") else when (client) {
                     "debian-shell" -> "Debian Shell"
                     "vm-shell" -> "Linux VM Shell"
                     "shell" -> "Termux Shell"
@@ -1802,8 +2074,11 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                             else -> "项目内写入 · 限制联网"
                         }
                 }
-                val terminal = TerminalSession(result.getString("id"), title, remote?.destination ?: snapshot.workspace, client, bridgePort = termux.currentPort, isChat = chat,
+                val terminal = TerminalSession(result.getString("id"), title,
+                    if (sshAgent != null) "${remote?.destination} · $sshProject" else remote?.destination ?: snapshot.workspace,
+                    client, bridgePort = termux.currentPort, isChat = chat, sshTargetId = remote?.id.orEmpty(),
                     effortOptions = effortOptions,
+                    localEnvironment = if (remote == null && !shell) selectedEnvironment else "",
                     localConversation = !chat && remote == null && client == "codex" && result.optBoolean("conversation"))
                 main.post {
                     if (original == null && source != null && selectedHistory == source) updateOptions(options.copy(mode = "new"))
@@ -1826,6 +2101,11 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         sendBytes(id, value.toByteArray(Charsets.UTF_8))
     }
     private fun writeTerminal(session: TerminalSession, value: ByteArray) {
+        if (session.remoteTarget.isNotEmpty()) {
+            check(foreground && session.remoteTarget == sshTarget?.id && sessions.any {
+                it.id == session.id && it.canWrite && it.input.epoch == session.input.epoch
+            }) { "输入权已变化，消息未发送" }
+        }
         termux.request("/sessions/${session.id}/input", "POST",
             JSONObject().put("data", Base64.encodeToString(value, Base64.NO_WRAP)), bridgePort = session.bridgePort)
     }
@@ -1883,7 +2163,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 sessions = sessions.filterNot { it.id == id }
                 if (selectedSession == id) selectedSession = sessions.lastOrNull()?.id.orEmpty()
                 if (closingSession.client == "ssh-login" && remoteLoginId == id) {
-                    remoteWantedId = ""; remoteAutoRetry = false; remoteConnectionEpoch++; computerDiscovery.cancel()
+                    remoteWantedId = ""; remoteAutoRetry = false; invalidateRemote(); computerDiscovery.cancel()
                     remoteLoginId = ""; remoteConnecting = false; remoteWorkbench = null; remoteTarget = ""
                     remoteMessage = "已断开电脑登录；电脑上的任务继续运行"
                 }
@@ -1895,8 +2175,9 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun saveSessions() {
+        readingPositions.keys.retainAll(sessions.map { it.id }.toSet())
         store.saveSessions(JSONArray(sessions.map { JSONObject().put("id", it.id).put("title", it.title).put("workspace", it.workspace).put("client", it.client).put("bridge_port", it.bridgePort)
-            .put("remote_target", it.remoteTarget).put("remote_id", it.remoteId).put("ssh_target_id", it.sshTargetId)
+            .put("remote_target", it.remoteTarget).put("remote_id", it.remoteId).put("ssh_target_id", it.sshTargetId).put("local_environment", it.localEnvironment)
             .put("observing", it.input.observing).put("chat", it.isChat).put("conversation", it.localConversation) }))
     }
     private fun poll() {
@@ -1904,7 +2185,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         if (!localExecution && connected && remoteWantedId == options.executionId &&
             (forceRemoteReconnect || (remoteAutoRetry && remoteWorkbench == null && !remoteConnecting)) &&
             SystemClock.elapsedRealtime() >= remoteRetryAt) { connectRemote(); return }
-        if (!localExecution && connected && SystemClock.elapsedRealtime() >= remotePollAt) {
+        if (sshTarget?.platform?.isNotEmpty() == true && !forceRemoteReconnect && connected && SystemClock.elapsedRealtime() >= remotePollAt) {
             remotePollAt = SystemClock.elapsedRealtime() + 2500; refreshRemote()
         }
         if (connected && !runtimePolling && SystemClock.elapsedRealtime() >= runtimePollAt) {
@@ -1944,7 +2225,8 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                         if (!foreground) break
                         if (session.bridgePort in unavailablePorts) continue
                         try {
-                            val data = termux.request("/sessions/${session.id}?after=${session.after}", bridgePort = session.bridgePort)
+                            val readOnly = if (session.remoteTarget.isNotEmpty() && !session.canWrite) "&read_only=1" else ""
+                            val data = termux.request("/sessions/${session.id}?after=${session.after}$readOnly", bridgePort = session.bridgePort)
                             // Validate legacy replies on the worker so an incomplete poll goes
                             // through the normal retry path instead of crashing the UI thread.
                             val after = data.getLong("after")
@@ -1957,9 +2239,10 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                                         val next = if (encoded.isBlank()) current.output else (current.output + OutputChunk(after, encoded, current.restoredOutputPending || current.remoteTarget.isNotEmpty())).takeLast(80)
                                         current.copy(after = after, output = next, restoredOutputPending = false,
                                             error = if (current.client == "ssh-login") data.optString("error") else current.error,
-                                            input = current.input.snapshot(data.optBoolean("can_write", current.remoteTarget.isEmpty()),
-                                                data.optString("control_state"), session.input.epoch,
-                                                if (current.remoteTarget.isNotEmpty()) System.currentTimeMillis() else null),
+                                            input = if (current.remoteTarget.isEmpty()) current.input.snapshot(
+                                                data.optBoolean("can_write", true), data.optString("control_state"), session.input.epoch)
+                                            else current.input.remoteSnapshot(data.opt("can_write") == true,
+                                                data.optString("control_state"), session.input.epoch, System.currentTimeMillis()),
                                             exitCode = exitCode)
                                     }
                                 }
@@ -1988,7 +2271,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                                     saveSessions()
                                     notice = "原终端进程已不存在；已移除失效标签，可以重新启动 Agent。"
                                 } else {
-                                    sessions = sessions.map { if (it.id == session.id && it.remoteTarget.isNotEmpty() && it.input.epoch == session.input.epoch) it.copy(input = it.input.copy(control = RemoteControlState.Unavailable, error = "")) else it }
+                                    sessions = sessions.map { if (it.id == session.id && it.remoteTarget.isNotEmpty() && it.input.epoch == session.input.epoch) it.copy(input = it.input.locked(RemoteControlState.Unavailable)) else it }
                                     // A legacy terminal can outlive its bridge. Keep other ports
                                     // polling and only let a failed health probe disconnect the app.
                                     terminalBridgeRetryAt[session.bridgePort] = SystemClock.elapsedRealtime() + 4000L

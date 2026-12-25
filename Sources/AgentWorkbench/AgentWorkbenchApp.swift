@@ -33,6 +33,7 @@ struct AgentWorkbenchApp: App {
                     model.refreshSystemPermissionStatus()
                 }
                 .task {
+                    model.restoreTabLayout()
                     await model.load()
                     model.restoreRemoteService()
                 }

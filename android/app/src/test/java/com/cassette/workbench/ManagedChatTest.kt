@@ -9,6 +9,28 @@ class ManagedChatTest {
     private val prompt = ChatAction.Send("你好\n下一行")
     private val ready = ChatTab(snapshot = idle, draft = prompt.text, synced = true)
 
+    @Test fun taskListPrioritizesConnectionAndApprovalWithoutShowingDraftText() {
+        val tab = TerminalSession("session", "demo", "/demo", "codex", isChat = true)
+        val approval = ready.copy(snapshot = idle.copy(phase = "approval", approval = ChatApproval("id", "cmd", "why")))
+        assertEquals("待审批", taskStatus(tab, approval, true, true))
+        assertEquals("未连接", taskStatus(tab, approval, false, true))
+        assertEquals("有草稿", taskStatus(tab, ready, true, false))
+        assertEquals("需我处理", taskStatus(tab, ready, true, true))
+        assertEquals("已结束", taskStatus(tab.copy(exitCode = 0), ready, false, false))
+        assertEquals("发送待确认", taskStatus(tab, ready.copy(pending = prompt), true, false))
+    }
+
+    @Test fun onlyAnExplicitClaimCanUnlockRemoteChatAfterDisconnect() {
+        val viewer = ready.disconnected("").begin(ChatAction.State).receiveRemote(idle)
+        assertFalse(viewer.writable)
+        assertFalse(viewer.begin(ChatAction.State).receiveRemote(idle).writable)
+        val claimed = viewer.begin(ChatAction.Claim).receiveRemote(idle)
+        assertTrue(claimed.writable)
+        assertFalse(claimed.begin(ChatAction.Release).receiveRemote(idle).writable)
+        assertFalse(claimed.begin(ChatAction.State).receiveRemote(idle.copy(canWrite = false)).writable)
+        assertTrue(ready.disconnected("").begin(ChatAction.State).receive(idle).writable)
+    }
+
     @Test fun launchIsExplicitlyCapabilityGated() {
         assertTrue(supportsChat("codex"))
         assertTrue(supportsChat("codex", host = listOf("chat-v1")))

@@ -325,11 +325,11 @@ class RemoteSession:
         self.exit_code = None
         self.read_only = read_only
 
-    def snapshot(self, after):
+    def snapshot(self, after, *, read_only=False):
         request = {"op": "output", "session_id": self.remote_id, "after": after}
         # A reconnected viewer can have the same client ID as an old writer.
         # Polling must neither renew that lease nor silently enable input.
-        if self.read_only:
+        if self.read_only or read_only:
             request["read_only"] = True
         value = self.connection.call(request)
         if request.get("read_only") or self.read_only:

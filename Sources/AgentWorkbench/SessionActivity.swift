@@ -1,6 +1,94 @@
+import AppKit
 import Darwin
 import Foundation
 import SwiftTerm
+import UserNotifications
+
+enum SessionStatusDotKind: Equatable {
+    case running, approval, unread, failed, ended
+}
+
+enum SessionAlertEvent: Equatable {
+    case awaitingApproval
+    case failed
+    case newReply(String)
+
+    var title: String {
+        switch self {
+        case .awaitingApproval: "Agent 等待审批"
+        case .failed: "Agent 本轮失败"
+        case .newReply: "Agent 有新回复"
+        }
+    }
+
+    static func detect(previous: SessionActivity, current: SessionActivity, running: Bool, isForeground: Bool) -> Self? {
+        guard !isForeground else { return nil }
+        if running && current.phase == .awaitingApproval && previous.phase != .awaitingApproval {
+            return .awaitingApproval
+        }
+        if running && current.phase == .failed && previous.phase != .failed {
+            return .failed
+        }
+        if current.unread && !previous.unread {
+            let token = current.transcript?.snapshot.messages.last(where: { $0.role == .assistant })?.id ?? "reply"
+            return .newReply(token)
+        }
+        return nil
+    }
+}
+
+@MainActor
+final class SessionNotifier: NSObject, UNUserNotificationCenterDelegate {
+    private var authorized = false
+    private var requested = false
+    private var onSelect: ((UUID) -> Void)?
+
+    private var canUseUserNotifications: Bool {
+        Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+    }
+
+    func configure(onSelect: @escaping (UUID) -> Void) {
+        self.onSelect = onSelect
+        guard canUseUserNotifications else { return }
+        UNUserNotificationCenter.current().delegate = self
+    }
+
+    func post(sessionID: UUID, label: String, event: SessionAlertEvent) {
+        guard canUseUserNotifications else { return }
+        let center = UNUserNotificationCenter.current()
+        if !requested {
+            requested = true
+            center.requestAuthorization(options: [.alert, .sound]) { [weak self] granted, _ in
+                Task { @MainActor [weak self] in
+                    self?.authorized = granted
+                    if granted { self?.deliver(sessionID: sessionID, label: label, event: event) }
+                }
+            }
+            return
+        }
+        if authorized { deliver(sessionID: sessionID, label: label, event: event) }
+    }
+
+    private func deliver(sessionID: UUID, label: String, event: SessionAlertEvent) {
+        let content = UNMutableNotificationContent()
+        content.title = event.title
+        content.body = label
+        content.userInfo = ["session_id": sessionID.uuidString]
+        let request = UNNotificationRequest(identifier: "workbench.\(sessionID.uuidString).\(event.title)",
+                                            content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request)
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            didReceive response: UNNotificationResponse) async {
+        guard let raw = response.notification.request.content.userInfo["session_id"] as? String,
+              let id = UUID(uuidString: raw) else { return }
+        await MainActor.run {
+            NSApp.activate(ignoringOtherApps: true)
+            self.onSelect?(id)
+        }
+    }
+}
 
 struct TranscriptRequest: Encodable {
     let instance: String
@@ -13,7 +101,7 @@ struct TranscriptRequest: Encodable {
     var checkInteraction: Bool?
 
     @MainActor init?(_ session: TerminalSession) {
-        guard session.isRunning, session.client == .codex, session.chat == nil,
+        guard session.isRunning, session.sshHost == nil, session.client == .codex, session.chat == nil,
               let pid = session.control.existingView?.process.shellPid, pid > 1 else { return nil }
         instance = session.id.uuidString
         self.pid = pid
@@ -28,6 +116,7 @@ struct TranscriptRequest: Encodable {
 struct TranscriptTarget: Decodable, Equatable, Sendable {
     let path: String
     let id: String
+    var history_ref: String?
     var live: Bool?
     var interaction: ConversationPhase?
 }
@@ -127,6 +216,15 @@ struct SessionActivity: Equatable {
         return transcript?.snapshot.phase ?? .unknown
     }
     var needsAttention: Bool { unread || phase == .awaitingApproval || phase == .awaitingReply }
+
+    func dotKind(running: Bool) -> SessionStatusDotKind {
+        guard running else { return unread ? .unread : .ended }
+        switch phase {
+        case .awaitingApproval, .awaitingReply: return .approval
+        case .failed: return .failed
+        default: return unread ? .unread : .running
+        }
+    }
 
     mutating func update(_ current: VerifiedTranscript?, openedAt: Date, viewed: Bool) {
         let previous = transcript

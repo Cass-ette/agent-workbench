@@ -135,6 +135,7 @@ class ProfileStore(context: Context) {
     fun saveSshTargets(targets: List<SshTarget>) {
         val rows = JSONArray(targets.map { JSONObject().put("id", it.id).put("name", it.name)
             .put("host", it.host).put("user", it.user).put("port", it.port)
+            .put("config_port", it.configPort).put("jump", it.jump).put("route", it.route)
             .put("platform", it.platform).put("host_key", it.hostKey).put("remember", it.remember) })
         check(prefs.edit().putString("ssh_targets", rows.toString()).commit()) { "无法保存电脑配置" }
     }
@@ -153,6 +154,10 @@ class ProfileStore(context: Context) {
     fun saveBootstrapOperation(id: String) { prefs.edit().putString("bootstrap_operation", id).remove("bootstrap_error").apply() }
     fun bootstrapError() = prefs.getString("bootstrap_error", "").orEmpty()
     fun saveBootstrapError(text: String) { prefs.edit().putString("bootstrap_error", text.take(1000)).apply() }
+    var activeTab: String
+        get() = prefs.getString("active_tab", null).orEmpty()
+        set(value) { prefs.edit().putString("active_tab", value).apply() }
+
     fun sessionRows(): JSONArray = try { JSONArray(prefs.getString("sessions", "[]")) } catch (_: Exception) { JSONArray() }
     fun saveSessions(rows: JSONArray) { prefs.edit().putString("sessions", rows.toString()).apply() }
 }

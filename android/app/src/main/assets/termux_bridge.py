@@ -91,6 +91,23 @@ def resolve_local_history(home, payload):
     return history.resolve_history(payload.get("history_ref"), payload.get("history_id"), payload.get("client"), codex, claude)
 
 
+def jump_proxy(executable, target):
+    alias, route = target.get("jump"), target.get("route")
+    if not alias and not route:
+        return None
+    if (target.get("platform") not in ("macos", "windows") or target.get("host") != "127.0.0.1"
+            or target.get("port") != 22 or not isinstance(alias, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}", alias)
+            or not isinstance(route, str) or str(uuid.UUID(route)) != route):
+        raise ValueError("SSH 中转信息无效")
+    # The outer connection is noninteractive and must already be trusted in
+    # Termux. Only the inner, desktop-key-pinned SSH client can prompt.
+    return shlex.join([executable, "-T", "-a", "-x", "-S", "none", "-o", "ControlMaster=no",
+                       "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                       "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10",
+                       "--", alias, "nc", "-U", f"/tmp/awb-{route}.sock"])
+
+
 def paired_ssh_arguments(executable, home, env, target, host, user, port, remote_command=None):
     """Use an app-owned identity only for computers added via a connection code."""
     from contextlib import suppress
@@ -109,6 +126,9 @@ def paired_ssh_arguments(executable, home, env, target, host, user, port, remote
             "-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null",
             "-o", "UserKnownHostsFile=" + str(known_hosts), "-o", "UpdateHostKeys=no", "-o", "ServerAliveInterval=30",
             "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1", "-p", str(port), "-l", user]
+    proxy = jump_proxy(executable, target)
+    if proxy:
+        args += ["-o", "ProxyCommand=" + proxy]
     password_args = args + ["-o", "PubkeyAuthentication=no", host]
     def launch(arguments):
         if remote_command is None:
@@ -280,10 +300,24 @@ def launch_spec(payload, home=None, bundle=None, conversation=None):
         executable = shutil.which("ssh", path=env["PATH"])
         if not executable:
             raise ValueError("请先在 Termux 安装 openssh")
-        args = [executable, "-tt", "-o", "StrictHostKeyChecking=ask", "-o", "ServerAliveInterval=30",
-                "-o", "ServerAliveCountMax=3", "-p", str(port)]
+        args = [executable, "-tt", "-a", "-x", "-o", "StrictHostKeyChecking=ask", "-o", "ServerAliveInterval=30",
+                "-o", "ServerAliveCountMax=3"]
+        if target.get("config_port") is not True:
+            args += ["-p", str(port)]
         if user: args += ["-l", user]
+        if "ssh_agent" in payload:
+            args += ["-S", "none", "-o", "ControlMaster=no", "-o", "ClearAllForwardings=yes"]
         args += [host]
+        if "ssh_agent" in payload:
+            agent, project = payload["ssh_agent"], payload.get("ssh_project")
+            if (target.get("platform") or agent not in ("codex", "claude", "agy") or not isinstance(project, str)
+                    or not (project == "~" or project.startswith(("~/", "/"))) or len(project.encode()) > 1024
+                    or re.search(r"[\x00-\x1f\x7f]", project)):
+                raise ValueError("请核对远端客户端与项目目录")
+            path = "." + project[1:] if project.startswith("~") else project
+            args += ["cd " + shlex.quote(path) + " && exec " + agent]
+            # Never fall through to a local shell after the remote task ends.
+            return args, env, str(workspace)
         ssh_command = paired_ssh_arguments(executable, home, env, target, host, user, port) if target.get("platform") else shlex.join(args)
         script = ssh_command + "; result=$?; printf '\\r\\n[SSH 已退出：%s；保留手机 Shell]\\r\\n' \"$result\"; exec " + shlex.quote(bash) + " -l"
         return [bash, "--noprofile", "--norc", "-c", script], env, str(workspace)
@@ -779,7 +813,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.command == "GET" and uri.path == "/health":
                 return self.reply(200, {"service": "agent-workbench-termux", "version": self.server.version,
-                                        "build": self.server.build, "capabilities": ["pty", "chat-v1", "ssh", "ssh-pairing", "ssh-address-verification", "remote-workbench", "remote-connection-state", "remote-observe", "debian-runtime", "debian-shell", "linux-vm", "vm-agent", "versioned-runtime", "agy-client", "usage", "history", "history-actions", "history-archive", "history-projects", "history-project-archive", "tool-bridge"]})
+                                        "build": self.server.build, "capabilities": ["pty", "chat-v1", "ssh", "ssh-pairing", "ssh-address-verification", "ssh-jump-agent-v1", "remote-workbench", "remote-connection-state", "remote-observe", "debian-runtime", "debian-shell", "linux-vm", "vm-agent", "versioned-runtime", "agy-client", "usage", "history", "history-actions", "history-archive", "history-projects", "history-project-archive", "tool-bridge"]})
             if self.command == "GET" and uri.path == "/usage":
                 return self.reply(200, usage_snapshot())
             if self.command == "GET" and uri.path == "/tools":
@@ -851,10 +885,11 @@ class Handler(BaseHTTPRequestHandler):
                 from remote_workbench import RemoteConnection, remote_command, verify_ssh_address
                 target = payload.get("ssh", {})
                 target_id = str(uuid.UUID(str(target.get("id"))))
-                verified = verify_ssh_address(target, target.get("host"), target.get("port", 22))
-                if not verified.get("verified"):
-                    raise ValueError("仅支持局域网内身份已核对的电脑，请确认两端连接同一 Wi-Fi 后重连")
-                target = {**target, "host": verified["host"]}
+                if not jump_proxy("ssh", target):
+                    verified = verify_ssh_address(target, target.get("host"), target.get("port", 22))
+                    if not verified.get("verified"):
+                        raise ValueError("仅支持局域网内身份已核对的电脑，请确认两端连接同一 Wi-Fi 后重连")
+                    target = {**target, "host": verified["host"]}
                 # Apply the exact same host/user validation as the ordinary SSH launcher.
                 launch_spec({"client": "ssh", "ssh": target}, bundle=self.server.bundle)
                 with self.server.guard:
@@ -862,7 +897,8 @@ class Handler(BaseHTTPRequestHandler):
                     # One computer gets one login tunnel.  Reuse a ready tunnel
                     # as well as a password prompt; replacing it created several
                     # identical "电脑登录" tabs on the tablet.
-                    if previous and previous.exit_code is None and not previous.stopped and not payload.get("replace_connection"):
+                    if (previous and previous.exit_code is None and not previous.stopped and not payload.get("replace_connection")
+                            and getattr(previous, "route", "") == target.get("route", "")):
                         return self.reply(200, {"id": previous.id})
                     if previous:
                         previous.stop()
@@ -875,6 +911,7 @@ class Handler(BaseHTTPRequestHandler):
                     command = paired_ssh_arguments(executable, Path.home(), env, target, target["host"], target["user"], target.get("port", 22),
                                                    remote_command(target["platform"], marker))
                     connection = RemoteConnection.open(command, target_id, marker)
+                    connection.route = target.get("route", "")
                     self.server.remotes[target_id] = connection
                     from remote_workbench import RemoteSession
                     for session in self.server.sessions.values():
@@ -1028,7 +1065,13 @@ class Handler(BaseHTTPRequestHandler):
                 from local_conversation import snapshot
                 return self.reply(200, snapshot(session, payload.get("if_revision")))
             if self.command == "GET" and not match.group(2):
-                return self.reply(200, session.snapshot(int(parse_qs(uri.query).get("after", [0])[0])))
+                query = parse_qs(uri.query)
+                after = int(query.get("after", [0])[0])
+                if query.get("read_only") == ["1"]:
+                    from remote_workbench import RemoteSession
+                    if isinstance(session, RemoteSession):
+                        return self.reply(200, session.snapshot(after, read_only=True))
+                return self.reply(200, session.snapshot(after))
             if self.command == "DELETE" and not match.group(2):
                 with self.server.guard:
                     for target_id, connection in list(self.server.remotes.items()):

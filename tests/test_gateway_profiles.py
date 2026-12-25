@@ -68,6 +68,95 @@ class GatewayProfileTests(unittest.TestCase):
         self.assertEqual(profiles[0]["gateway"], "https://default.example.test")
         self.assertEqual(profiles[0]["model_catalog_url"], "")
 
+    def test_rename_keeps_identity_even_if_old_name_is_reused(self):
+        saved = BACKEND.save_profile_key("First", "one-secret", "https://one.test", read_models=False)
+        profile_id = saved["id"]
+        key_path = BACKEND.KEY_DIR / (profile_id + ".key")
+        before = key_path.stat().st_mtime_ns
+        def rename(name):
+            request = {"name": name, "url": saved["gateway"], "read_models": False}
+            with patch("sys.stdin", io.StringIO(json.dumps(request))), patch("sys.stdout", io.StringIO()) as out:
+                BACKEND.set_profile_gateway_from_stdin(profile_id)
+                self.assertNotIn("one-secret", out.getvalue())
+        with patch.object(BACKEND, "fetch_models", side_effect=AssertionError("no network on rename")):
+            rename(" Renamed ")
+            another = BACKEND.save_profile_key("First", "new-secret", "https://two.test", read_models=False)
+            self.assertNotEqual(another["id"], profile_id)
+            with self.assertRaisesRegex(RuntimeError, "同名"):
+                rename("First")
+        profiles = {p["id"]: p for p in BACKEND.load_profiles()}
+        self.assertEqual(profiles[profile_id]["name"], "Renamed")
+        self.assertEqual(BACKEND.read_profile_key(profiles[profile_id]), "one-secret")
+        self.assertEqual(key_path.stat().st_mtime_ns, before)
+        self.assertEqual(BACKEND.read_profile_key(profiles[another["id"]]), "new-secret")
+
+    def test_replace_key_is_atomic_does_not_change_address_or_disclose_it(self):
+        saved = BACKEND.save_profile_key("One", "old-secret", "https://one.test", read_models=False,
+                                          model_catalog_url="https://catalog.test/models")
+        profile = BACKEND.load_profiles()[0]
+        index = BACKEND.PROFILE_INDEX.read_bytes()
+        def replace(**values):
+            request = dict(url=saved["gateway"], key="new-secret", model_catalog_url=saved["model_catalog_url"])
+            request.update(values)
+            with patch("sys.stdin", io.StringIO(json.dumps(request))), patch("sys.stdout", io.StringIO()) as out:
+                BACKEND.replace_profile_key_from_stdin(saved["id"])
+                self.assertNotIn("secret", out.getvalue())
+        with patch.object(BACKEND, "fetch_models", side_effect=RuntimeError("401")) as fetch:
+            for changed in (dict(key="bad key"), dict(url="https://another.test"), dict(model_catalog_url="")):
+                with self.assertRaises(RuntimeError):
+                    replace(**changed)
+            fetch.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "401"):
+                replace()
+            fetch.assert_called_once_with("new-secret", saved["gateway"], model_catalog_url=saved["model_catalog_url"], effort_levels={})
+        self.assertEqual(BACKEND.read_profile_key(profile), "old-secret")
+        replace(read_models=False)
+        self.assertEqual(BACKEND.read_profile_key(profile), "new-secret")
+        self.assertEqual(profile["path"].stat().st_mode & 0o777, 0o600)
+        self.assertEqual(BACKEND.PROFILE_INDEX.read_bytes(), index)
+        self.assertNotIn(b"secret", index)
+
+    def test_project_navigator_uses_private_roots_and_hides_archived_projects(self):
+        history = BACKEND.history_module()
+        sid = "01a1ec86-bf14-70f2-8144-874b179beb72"
+        path = BACKEND.CODEX_HOME_ROOT / "p-history/sessions" / f"rollout-test-{sid}.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"type": "session_meta", "payload": {"id": sid, "cwd": "/work/project"}}))
+        project = history.create_project("Design", None, BACKEND.TEST_ROOT)
+        ref = history._session_ref("codex", path)
+        history.assign_session_project(ref, project["id"], BACKEND.TEST_ROOT)
+        def rows():
+            with patch.object(BACKEND, "global_history_roots", side_effect=AssertionError("no global scan")), \
+                    patch.object(BACKEND, "local_agy_rows", return_value=[]) as agy, patch("sys.stdout", io.StringIO()) as out:
+                BACKEND.history_list(navigator_models={})
+                self.assertFalse(agy.call_args.kwargs["include_system"])
+                return json.loads(out.getvalue())["sessions"]
+        (row,) = rows()
+        self.assertEqual(row["project_path"], "Design")
+        self.assertNotIn("preview", row)
+        history.set_project_archived(project["id"], True, BACKEND.TEST_ROOT)
+        self.assertEqual(rows(), [])
+        self.assertTrue(path.exists())
+
+    def test_only_one_unambiguous_native_history_file_can_bind_a_tab(self):
+        first = Path("/tmp/01a1ec86-bf14-70f2-8144-874b179beb72.db")
+        second = Path("/tmp/8123cb5e-1984-435a-9803-976796d3075c.db")
+        files = {2: [first], 3: [first, second], 4: [Path("/tmp/not-a-session.db")]}
+        with patch.object(BACKEND, "terminal_history_files", return_value=files):
+            self.assertEqual(BACKEND.terminal_tab_refs([2, 3, 4], "agy"),
+                             {"2": BACKEND.history_module()._session_ref("agy", first)})
+
+    def test_new_claude_terminal_passes_explicit_session_id_without_resume(self):
+        saved = BACKEND.save_profile_key("One", "local-secret", "https://one.test", read_models=False)
+        sid = "01a1ec86-bf14-70f2-8144-874b179beb72"
+        with patch.object(BACKEND, "CLAUDE", BACKEND_PATH), patch.object(BACKEND.os, "chdir"), \
+                patch.object(BACKEND.os, "execve") as execute, patch("sys.stdout", io.StringIO()):
+            BACKEND.launch_profile(saved["id"], "model", str(BACKEND.WORKSPACE), "new", session_id=sid)
+        args = execute.call_args.args[1]
+        self.assertEqual(args[-2:], ["--session-id", sid])
+        self.assertNotIn("--resume", args)
+        self.assertNotIn("local-secret", " ".join(args))
+
     def test_history_archive_api_defaults_to_active_but_keeps_archived_resolvable(self):
         session_id = "01a1ec86-bf14-70f2-8144-874b179beb72"
         path = BACKEND.CODEX_HOME_ROOT / "p-history/sessions" / f"rollout-test-{session_id}.jsonl"

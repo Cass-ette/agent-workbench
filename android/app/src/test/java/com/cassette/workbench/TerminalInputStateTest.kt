@@ -4,6 +4,67 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TerminalInputStateTest {
+    @Test fun onlyUnreviewedLocalAgentLaunchRequiresReview() {
+        assertTrue(needsLocalAgentReview(local = true, shell = false, reviewed = false))
+        assertFalse(needsLocalAgentReview(local = true, shell = false, reviewed = true))
+        assertFalse(needsLocalAgentReview(local = false, shell = false, reviewed = false))
+        assertFalse(needsLocalAgentReview(local = true, shell = true, reviewed = false))
+    }
+
+    @Test fun setupRequiresInstallationAndPermissionEvenWithStaleConnection() {
+        assertEquals(SetupStage.Install, setupStage(false, true, true))
+        assertEquals(SetupStage.Permission, setupStage(true, false, true))
+        assertEquals(SetupStage.Connect, setupStage(true, true, false))
+        assertEquals(SetupStage.Ready, setupStage(true, true, true))
+    }
+
+    @Test fun taskActionsGuideSetupAndNeverSkipConfirmation() {
+        val task = TaskOptions(workspace = "~/demo", model = "example")
+        assertEquals(TaskAction.Environment, localTaskAction(false, false, task))
+        assertEquals(TaskAction.Profile, localTaskAction(true, false, task))
+        assertEquals(TaskAction.Model, localTaskAction(true, true, task.copy(model = "")))
+        assertEquals(TaskAction.Directory, localTaskAction(true, true, task.copy(workspace = " ")))
+        assertEquals(TaskAction.Confirm, localTaskAction(true, true, task.copy(mode = "resume")))
+        assertEquals(TaskAction.Confirm, localTaskAction(true, true, task.copy(mode = "continue")))
+        assertEquals(TaskAction.Start, localTaskAction(true, true, task))
+    }
+
+    @Test fun restoreOnlyExistingTabs() {
+        assertEquals("b", restoredTab(listOf("a", "b"), "b"))
+        assertEquals("a", restoredTab(listOf("a"), "closed"))
+        assertEquals("", restoredTab(emptyList(), "closed"))
+    }
+
+    @Test fun samePathOnlyPreparesTasksWithinAKnownMatchingEnvironment() {
+        val old = TerminalSession("a", "demo", "/demo", "codex")
+        val vm = old.copy(localEnvironment = "vm").projectKey()
+        val debian = old.copy(localEnvironment = "debian").projectKey()
+        assertNotEquals(vm, debian)
+        assertEquals(vm, old.copy(client = "vm-shell").projectKey())
+        assertFalse(old.projectKey().canPrepare(true, "debian"))
+        assertFalse(vm.canPrepare(true, "debian"))
+        assertFalse(debian.canPrepare(false, "debian"))
+        assertFalse(old.copy(remoteTarget = "host").projectKey().canPrepare(true, "vm"))
+        assertTrue(debian.canPrepare(true, "debian"))
+    }
+
+    @Test fun projectsSeparateHostsAndLegacySshFromLocal() {
+        val tab = TerminalSession("a", "demo", "/demo", "codex")
+        val remote = tab.copy(remoteTarget = "one")
+        assertNotEquals(tab.projectKey(), tab.copy(client = "ssh").projectKey())
+        assertNotEquals(remote.projectKey(), tab.copy(remoteTarget = "two").projectKey())
+        assertEquals(remote.projectKey(), tab.copy(sshTargetId = "one").projectKey())
+    }
+
+    @Test fun backgroundAndLostLeasesStayLockedEvenIfTheDesktopStillRemembersThePhone() {
+        val writer = TerminalInputState().claimed()
+        val locked = writer.locked()
+        assertFalse(locked.remoteSnapshot(true, "controlled", writer.epoch, 123).canWrite)
+        assertFalse(locked.remoteSnapshot(true, "controlled", locked.epoch, 124).canWrite)
+        val lost = writer.remoteSnapshot(false, "desktop", writer.epoch, 125)
+        assertFalse(lost.remoteSnapshot(true, "controlled", lost.epoch, 126).canWrite)
+        assertTrue(lost.claimed().canWrite)
+    }
     @Test fun disconnectedViewerKeepsOnlyTheLastSuccessfulSync() {
         val view = TerminalInputState(observing = true).snapshot(false, "other_device", syncedAt = 5000L)
         val lost = view.copy(control = RemoteControlState.Unavailable)

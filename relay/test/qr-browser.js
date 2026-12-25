@@ -1,5 +1,5 @@
 import { chromium } from 'playwright-core'
-import { randomUUID } from 'node:crypto'
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createServer } from 'node:http'
@@ -102,6 +102,16 @@ try {
   assert.equal(state.temporary, true)
   assert.ok(state.qr)
   assert.ok(/^[a-f0-9]{20}$/.test(state.hostId))
+  const phone = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  function submitPhone(body) {
+    const phoneRequest = { origin: site, hostId: state.hostId, ...body }
+    hostChild.stdin.write(JSON.stringify({ phoneRequest }) + '\n')
+  }
+  submitPhone({ action: 'enroll', key: phone.publicKey.export({ type: 'spki', format: 'der' }).toString('base64') })
+  const fingerprint = await until(() => hostChild.latest.phone?.candidate, 'phone enrollment missing')
+  assert.equal(hostChild.latest.phone.enrolled, undefined)
+  hostChild.stdin.write('phone-accept ' + fingerprint + '\n')
+  await until(() => hostChild.latest.phone.enrolled === fingerprint, 'phone was not enrolled')
 
   browser = await chromium.launch({ executablePath: env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     headless: true, args: ['--disable-background-networking', '--disable-sync', '--disable-extensions'] })
@@ -132,17 +142,26 @@ try {
   assert.ok(hostChild.lines.some(line => line.state?.pending?.includes(id)))
   const hostId = await page.locator('#hostId').textContent()
   assert.equal(hostId, state.hostId)
-  hostChild.stdin.write('control ' + id + '\n')
+  const request = await until(() => hostChild.latest.phone.requests.find(item => item.id === id), 'phone request missing')
+  const message = ['awb-login-v1', site, hostId, id, request.nonce, 'view'].join('\n')
+  const signature = sign('sha256', Buffer.from(message), phone.privateKey).toString('base64')
+  submitPhone({ ...request, action: 'view', signature })
+  await until(() => hostChild.latest.phone.last?.nonce === request.nonce, 'phone approval not confirmed')
+  assert.equal(hostChild.latest.devices.find(device => device.id === id)?.mode, 'view')
   await page.locator('#sessions button').waitFor({ state: 'visible' })
   await page.reload()
   await page.locator('#sessions button').waitFor({ state: 'visible' })
+  assert.equal(await page.locator('#access').textContent(), '电脑已授权只读查看。')
   assert.ok(desktopCalls.some(call => call.op === 'state'))
+  hostChild.stdin.write('phone-remove ' + fingerprint + '\n')
+  await until(() => !hostChild.latest.phone.enrolled, 'phone binding not removed')
+  assert.ok(hostChild.latest.devices.some(device => device.id === id))
   hostChild.stdin.write('revoke ' + id + '\n')
   await page.locator('#retry').waitFor({ state: 'visible' })
   await page.reload()
   await page.locator('#qrHint').waitFor({ state: 'visible' })
   assert.deepEqual(errors, [])
-  console.log('通过扫码 URL、一次性入场码、WebSocket 身份核对、桌面审批及持久重连测试')
+  console.log('通过扫码 URL、手机绑定、签名审批、只读重连、解除绑定和撤销测试')
 } catch (error) {
   if (page) console.error('二维码页面状态', await page.locator('#status').textContent().catch(() => '未加载'),
     await page.locator('#sessions').textContent().catch(() => '无会话'))

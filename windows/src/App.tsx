@@ -12,7 +12,9 @@ import {
   ChevronDown,
   Copy,
   CircleHelp,
+  FileDiff,
   FolderOpen,
+  GitBranch,
   KeyRound,
   List,
   Maximize2,
@@ -39,8 +41,13 @@ import { OfficialCodexField, officialProfile, useOfficialCodex } from "./Officia
 import { AgentPermissionDialog, permissionLabel, permissionStorageKey, readAgentPermissions } from "./AgentPermissions";
 import { ToolBridge } from "./ToolBridge";
 import { installImagePaste } from "./TerminalClipboard";
+import { ProjectNavigator, pathBasename } from "./ProjectNavigator";
+import { bookmark, historyScope as tabScopeOf, insertRestored, matchesTab, readSavedTabs, resolveTab, sameWorkspacePath, snapshotTabs, tabsKey, type SavedTab, type TabScope } from "./WorkspaceTabs";
 import { reorderSessions, tabDropTarget } from "./SessionOrder";
-import { ConversationPane, phaseLabel, useSessionActivity } from "./SessionActivity";
+import { ConversationPane, phaseLabel, sessionDotKind, useSessionActivity } from "./SessionActivity";
+import { SwitchApiForkDialog, type ForkTarget } from "./SwitchApiForkDialog";
+import { DiffDrawer, useGitStatus } from "./DiffDrawer";
+import { CommandPalette } from "./CommandPalette";
 import { dropInChat } from "./ChatAttachments";
 import { ChatPane } from "./ChatPane";
 import { ClientPicker, clients, clientName, type ClientKind } from "./ClientPicker";
@@ -82,10 +89,11 @@ interface TerminalInfo {
   title: string;
   workspace: string;
   history_ref?: string;
+  thread_id?: string;
   chat?: boolean;
 }
 
-interface LocalConversation {
+export interface LocalConversation {
   id: string;
   history_ref: string;
   client: ClientKind;
@@ -118,8 +126,15 @@ interface HistoryProject {
   parent_archived?: boolean;
 }
 
-interface Session extends TerminalInfo {
+export interface Session extends TerminalInfo {
+  thread_id?: string;
+  tabScope?: TabScope;
+  profileId?: string;
+  restoredSlot?: number;
+  customTitle?: string;
   effortOptions?: EffortOptions;
+  sshHost?: string;
+  sshProject?: string;
   client: ClientKind;
   model: string;
   profileName: string;
@@ -180,6 +195,8 @@ function App() {
   const account = useOfficialCodex(loaded && official && config.client === "codex");
   const [history, setHistory] = useState<LocalConversation[]>([]);
   const [showSSHConnection, setShowSSHConnection] = useState(false);
+  const [sshLaunch, setSSHLaunch] = useState<{ alias: string; project: string; client: ClientKind }>();
+  const [sshError, setSSHError] = useState("");
   const [historyByDirectory, setHistoryByDirectory] = useState(false);
   const [historyView, setHistoryView] = useState<"recent" | "directory" | "project">("recent");
   const [archivedProjects, setArchivedProjects] = useState(false);
@@ -193,6 +210,13 @@ function App() {
   const [historyArchiveBusy, setHistoryArchiveBusy] = useState("");
   const [selectedHistory, setSelectedHistory] = useState<LocalConversation | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
+  const initialTabs = useRef<{ tabs: SavedTab[]; corrupt: boolean } | null>(null);
+  if (initialTabs.current === null) initialTabs.current = readSavedTabs();
+  const [pendingTabs, setPendingTabs] = useState(() => initialTabs.current!.tabs);
+  const preserveCorruptTabs = useRef(initialTabs.current!.corrupt);
+  const [historyTab, setHistoryTab] = useState<SavedTab>();
+  const [historyNotice, setHistoryNotice] = useState("");
+  const [renamingTab, setRenamingTab] = useState("");
   const [showSessions, setShowSessions] = useState(false);
   const sessionsRef = useRef<Session[]>([]);
   const [draggedSessionId, setDraggedSessionId] = useState("");
@@ -212,6 +236,11 @@ function App() {
   const [editingConnection, setEditingConnection] = useState<KeyProfile | null>(null);
   const [terminalFullscreen, setTerminalFullscreen] = useState(false);
   const [configureChat, setConfigureChat] = useState(false);
+  const [setupCollapsed, setSetupCollapsed] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [forkSource, setForkSource] = useState<LocalConversation | null>(null);
+  const [resolvingFork, setResolvingFork] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [usage, setUsage] = useState<UsageSnapshot | null>(null);
@@ -227,8 +256,15 @@ function App() {
     () => config.profiles.find((profile) => profile.id === config.selected_profile_id),
     [config.profiles, config.selected_profile_id],
   );
+  const activeSession = sessions.find((session) => session.id === selectedSessionId);
+  const gitWorkspace = activeSession && !activeSession.sshHost ? activeSession.workspace : config.workspace;
+  const git = useGitStatus(gitWorkspace, loaded && !!gitWorkspace && !activeSession?.sshHost);
+  const gitRefreshRef = useRef(git.refresh);
+  gitRefreshRef.current = git.refresh;
   sessionsRef.current = sessions;
-  const activity = useSessionActivity(sessions, selectedSessionId, showSessions);
+  const activity = useSessionActivity(sessions, selectedSessionId, showSessions, (id) => {
+    if (sessionsRef.current.some(item => item.id === id)) selectSession(id);
+  });
   const agyProtocol = agyProtocols[config.selected_profile_id] ?? "openai";
   function setProtocol(protocol: AgyProtocol) {
     const profileId = config.selected_profile_id;
@@ -274,7 +310,53 @@ function App() {
     && (official ? config.client === "codex" && account.ready
       : launchScope === "system" || (!!selectedProfile && !!config.model));
 
+  const leaveFullscreen = useCallback(() => setTerminalFullscreen(false), []);
+  useEffect(() => {
+    setSessions(current => {
+      let changed = false;
+      const next = current.map(tab => {
+        const thread = activity.activity.get(tab.id)?.thread_id;
+        if (!thread || tab.client !== "codex" || tab.sshHost || tab.thread_id === thread) return tab;
+        changed = true;
+        return { ...tab, thread_id: thread, ...(tab.thread_id ? { originalHistoryRef: undefined } : {}) };
+      });
+      return changed ? next : current;
+    });
+  }, [activity.activity]);
+
+  useEffect(() => {
+    if (sessions.length > 0) preserveCorruptTabs.current = false;
+    if (preserveCorruptTabs.current) return;
+    try { localStorage.setItem(tabsKey, JSON.stringify(snapshotTabs(sessions, pendingTabs, selectedSessionId))); }
+    catch { /* Storage may be unavailable; keep live tabs usable. */ }
+  }, [sessions, pendingTabs, selectedSessionId]);
+
+  async function reopenTab(tab: SavedTab) {
+    if (!tab.ref && !tab.thread) {
+      return openHistory("global", tab.workspace, tab.slot >= 0 ? tab : undefined, undefined, "无法唯一确认原对话，请手动选择。未启动任何任务。");
+    }
+    try {
+      const rows = await invoke<LocalConversation[]>("list_all_history");
+      const row = resolveTab(tab, rows);
+      if (!row) {
+        await openHistory("global", tab.workspace, tab.slot >= 0 ? tab : undefined, rows, "无法唯一确认原对话，请手动选择。未启动任何任务。");
+        return;
+      }
+      await startSession("resume", row, false, tab.slot >= 0 ? tab : undefined);
+    } catch (cause) { setError(errorMessage(cause)); }
+  }
+
+  function prepareWorkspace(workspace: string) {
+    setConfig(current => current.workspace === workspace ? current : { ...current, workspace });
+    setSelectedHistory(null);
+    setSessionMode("new");
+    setConfigureChat(true);
+    setSetupCollapsed(false);
+  }
+
   function selectSession(id: string) {
+    const tab = sessionsRef.current.find(item => item.id === id);
+    if (tab && !tab.sshHost && tab.workspace !== config.workspace) prepareWorkspace(tab.workspace);
     currentSessionId.current = id;
     setConfigureChat(false);
     setSelectedSessionId(id);
@@ -284,6 +366,118 @@ function App() {
     if (id !== currentSessionId.current) return;
     setSessions(current => current.map(tab => tab.id === id && tab.client === "codex"
       ? { ...tab, conversation: visible, inlineTerminal: visible && inlineTerminal } : tab));
+  }
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.isComposing || event.altKey || event.metaKey || !event.ctrlKey) return;
+      if (document.querySelector('[role=dialog], .dialog-backdrop')) return;
+      const key = event.key.toLowerCase();
+      if (!event.shiftKey && key === "k") {
+        event.preventDefault();
+        event.stopPropagation();
+        setTerminalFullscreen(false);
+        setPaletteOpen(true);
+        return;
+      }
+      if (event.shiftKey && key === "d") {
+        event.preventDefault();
+        event.stopPropagation();
+        setDiffOpen(open => {
+          if (!open) void gitRefreshRef.current();
+          return !open;
+        });
+        return;
+      }
+      if (event.shiftKey && key === "m") {
+        const current = sessionsRef.current.find(tab => tab.id === currentSessionId.current);
+        if (!current || current.sshHost || current.client !== "codex" || current.chat) return;
+        event.preventDefault();
+        event.stopPropagation();
+        showConversation(current.id, !current.conversation);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
+
+  async function openForkForSession(session: Session) {
+    if (resolvingFork || session.sshHost) return;
+    if (!config.profiles.length) {
+      setError("请先在左侧添加调用配置，再换 API 注入上下文。");
+      return;
+    }
+    setResolvingFork(true);
+    setError("");
+    try {
+      const rows = await invoke<LocalConversation[]>("list_all_history");
+      const match = resolveTab(bookmark(session), rows ?? []);
+      if (!match) {
+        setNotice("当前会话尚未保存唯一历史记录，请先完成一轮对话后再换 API 注入上下文。");
+        return;
+      }
+      setForkSource(match);
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setResolvingFork(false);
+    }
+  }
+
+  async function forkWithTarget(source: LocalConversation, target: ForkTarget) {
+    if (starting.current) return;
+    if (!agentPermissions) {
+      setForkSource(null);
+      setShowPermissions(true);
+      return;
+    }
+    setError("");
+    setNotice("");
+    starting.current = true;
+    setIsStarting(true);
+    try {
+      const reasoning = reasoningFor(source.client, target.profile, target.model, target.agyProtocol);
+      const info = await invoke<TerminalInfo>("start_terminal", {
+        request: {
+          profile_id: target.profile.id,
+          client: source.client,
+          model: target.model,
+          workspace: source.workspace,
+          session_mode: "resume",
+          history_ref: source.history_ref,
+          history_id: source.id,
+          confirmed_gateway: target.profile.gateway,
+          history_action: "fork",
+          permission_mode: agentPermissions[source.client],
+          agy_protocol: source.client === "agy" ? target.agyProtocol : undefined,
+          reasoning_effort: reasoning.value,
+        },
+      });
+      const session: Session = {
+        ...info,
+        client: source.client,
+        model: target.model,
+        effortOptions: reasoning.options,
+        profileName: target.profile.name,
+        official: false,
+        mode: "resume",
+        exitCode: pendingExits.current.get(info.id) ?? null,
+        originalHistoryRef: info.history_ref,
+        tabScope: "workbench",
+        profileId: target.profile.id,
+        permissions: permissionLabel(source.client, agentPermissions[source.client]),
+      };
+      setSessions(current => [...current, session]);
+      selectSession(info.id);
+      setForkSource(null);
+      if (session.exitCode === null) {
+        setNotice(`已将「${source.title}」上下文注入到 ${target.profile.name} · ${target.model}。`);
+      }
+    } finally {
+      starting.current = false;
+      pendingExits.current.clear();
+      setIsStarting(false);
+    }
   }
 
   const canReceiveInput = useCallback((id: string) =>
@@ -334,8 +528,10 @@ function App() {
     const unlisteners: Array<() => void> = [];
     listen<TerminalInfo & {client: ClientKind; model: string; scope: string}>("remote-terminal-created", event => {
       const info = event.payload;
+      const tabScope: TabScope = info.scope === "system" ? "global" : info.scope === "official" ? "official" : "workbench";
       setSessions(current => current.some(s => s.id === info.id) ? current : [...current, {
         ...info, mode: info.history_ref ? "resume" : "new", originalHistoryRef: info.history_ref,
+        tabScope, profileId: tabScope === "global" ? "global" : tabScope === "official" ? officialProfile : undefined,
         exitCode: null, official: info.scope === "official",
         profileName: info.scope === "system" ? "系统 CLI" : info.scope === "official" ? "Codex 官方账号" : "电脑工作台配置",
       }]);
@@ -399,6 +595,10 @@ function App() {
         return;
       }
       const tab = sessionsRef.current.find(t => t.id === sessionId);
+      if (tab?.sshHost) {
+        setNotice("SSH 终端不能直接使用本机文件路径，请先把文件传到服务器。");
+        return;
+      }
       if (tab && (tab.chat || tab.conversation)) {
         if (!dropInChat(sessionId, paths)) setNotice("当前对话暂时无法接收附件，请稍后重试。");
         return;
@@ -512,7 +712,8 @@ function App() {
   }, []);
 
   async function selectProfile(profile: KeyProfile) {
-    if (official) setLaunchScope("workbench");
+    setLaunchScope("workbench");
+    setConfigureChat(true);
     if (profile.id === config.selected_profile_id) return;
     setError("");
     setModelQuery("");
@@ -529,16 +730,10 @@ function App() {
   async function chooseWorkspace() {
     if (!isTauri()) return;
     const result = await open({ directory: true, multiple: false, title: "选择项目工作目录" });
-    if (typeof result === "string") {
-      setConfig((current) => ({ ...current, workspace: result }));
-      if (selectedHistory && selectedHistory.workspace !== result) {
-        setSelectedHistory(null);
-        setSessionMode("new");
-      }
-    }
+    if (typeof result === "string") prepareWorkspace(result);
   }
 
-  async function startSession(mode: SessionMode = sessionMode, original?: LocalConversation, chat = false) {
+  async function startSession(mode: SessionMode = sessionMode, original?: LocalConversation, chat = false, saved?: SavedTab) {
     if (starting.current) return;
     if (chat && (!supportsChat || mode !== "new" || original)) return;
     if (!original && !canStart) return;
@@ -560,12 +755,14 @@ function App() {
     const profileName = useOfficial ? "Codex 官方账号" : original
       ? (original.scope === "global" ? "系统 CLI" : config.profiles.find((profile) => profile.id === original.profile_id)?.name ?? original.profile_name)
       : selectedProfile?.name ?? "";
-    const existing = original && sessions.find((session) =>
-      session.originalHistoryRef === original.history_ref && session.exitCode === null);
+    const previous = saved ?? (original && pendingTabs.find(tab => matchesTab(tab, original)));
+    const existing = original && sessionsRef.current.find(session => !session.sshHost && session.exitCode === null &&
+      (session.originalHistoryRef === original.history_ref || matchesTab(bookmark(session), original)));
     if (existing) {
       const closingSession = closing.current.get(existing.id);
       if (!closingSession) {
         selectSession(existing.id);
+        if (previous) setPendingTabs(tabs => tabs.filter(tab => tab.slot !== previous.slot));
         setError("");
         setNotice("已切回正在运行的对话。");
         return;
@@ -601,6 +798,7 @@ function App() {
         },
       });
       if (chat && info.chat !== true) throw new Error("工作台未确认图形对话，请检查版本。");
+      const tabScope: TabScope = useOfficial ? "official" : original ? tabScopeOf(original) : "workbench";
       const session: Session = {
         ...info,
         client,
@@ -610,10 +808,17 @@ function App() {
         official: useOfficial,
         mode,
         exitCode: pendingExits.current.get(info.id) ?? null,
-        originalHistoryRef: original?.history_ref,
+        originalHistoryRef: original?.history_ref ?? info.history_ref,
+        tabScope,
+        profileId: useOfficial ? officialProfile : tabScope === "global" ? "global" : original?.profile_id ?? selectedProfile?.id,
+        ...(original && { thread_id: original.id }),
+        restoredSlot: previous?.slot,
+        customTitle: previous?.customTitle ?? (original?.custom_title ? original.title : undefined),
         permissions: original?.scope === "global" ? "系统 CLI 权限" : permissionLabel(client, agentPermissions![client]),
       };
-      setSessions((current) => current.some(tab => tab.id === info.id) ? current : [...current, session]);
+      setSessions(current => insertRestored(current, session));
+      if (previous && session.exitCode === null) setPendingTabs(tabs => tabs.filter(tab => tab.slot !== previous.slot));
+      if (original) prepareWorkspace(original.workspace);
       selectSession(info.id);
       if (session.exitCode === null) setNotice(source
         ? original ? `已用原配置恢复「${source.title}」。` : `已从「${source.title}」创建分支。`
@@ -662,7 +867,7 @@ function App() {
       const info = await invoke<TerminalInfo>("resume_chat_in_terminal", { sessionId: session.id, threadId, revision });
       if (!info.id || info.chat !== false || !info.history_ref) throw new Error("无法确认终端状态，请先检查运行列表。");
       const next: Session = {
-        ...session, ...info, mode: "resume", originalHistoryRef: info.history_ref,
+        ...session, ...info, mode: "resume", originalHistoryRef: info.history_ref, thread_id: threadId,
         exitCode: pendingExits.current.get(info.id) ?? null,
       };
       setSessions(current => current.map(tab => tab.id === session.id ? next : tab));
@@ -673,6 +878,43 @@ function App() {
       setError(errorMessage(cause));
     } finally {
       setClosingIds(ids => ids.filter(id => id !== session.id));
+      starting.current = false;
+      pendingExits.current.clear();
+      setIsStarting(false);
+    }
+  }
+
+  function configureSSH() {
+    setSSHError("");
+    setSSHLaunch({
+      alias: activeSession?.sshHost ?? "",
+      project: activeSession?.sshProject ?? "~",
+      client: activeSession?.sshHost ? activeSession.client : config.client,
+    });
+  }
+
+  async function startSSHSession(event: FormEvent) {
+    event.preventDefault();
+    if (!sshLaunch || starting.current) return;
+    const { project, client } = sshLaunch;
+    const alias = sshLaunch.alias.trim();
+    starting.current = true;
+    setIsStarting(true);
+    setSSHError("");
+    try {
+      const info = await invoke<TerminalInfo>("start_ssh_terminal", { alias, project, client });
+      const session: Session = {
+        ...info, client, sshHost: alias, sshProject: project, profileName: `SSH · ${alias}`, model: "远端配置",
+        mode: "new", permissions: "远端系统 CLI", exitCode: pendingExits.current.get(info.id) ?? null,
+      };
+      setSessions(current => [...current, session]);
+      selectSession(info.id);
+      setSSHLaunch(undefined);
+      setError("");
+      setNotice(`正在连接 ${alias}，请在终端核对主机身份。`);
+    } catch (cause) {
+      setSSHError(errorMessage(cause));
+    } finally {
       starting.current = false;
       pendingExits.current.clear();
       setIsStarting(false);
@@ -695,6 +937,8 @@ function App() {
         client,
         model: "系统配置",
         profileName: "系统全局",
+        tabScope: "global",
+        profileId: "global",
         mode: "new",
         exitCode: pendingExits.current.get(info.id) ?? null,
         permissions: "系统 CLI 权限",
@@ -711,9 +955,11 @@ function App() {
     }
   }
 
-  async function openHistory(scope: "workspace" | "global" = "workspace") {
+  async function openHistory(scope: "workspace" | "global" = "workspace", directory?: string, tab?: SavedTab, existing?: LocalConversation[], notice = "") {
     if (scope === "workspace" && !config.workspace.trim()) { setError("请先选择项目目录。"); return; }
     setHistoryScope(scope);
+    setHistoryTab(tab);
+    setHistoryNotice(notice);
     setHistoryByDirectory(false);
     setArchivedProjects(false);
     setHistoryView("recent");
@@ -723,11 +969,11 @@ function App() {
     setHistoryLoading(true);
     setHistoryError("");
     try {
-      const rows = scope === "global"
+      const rows = existing ?? (scope === "global"
         ? await invoke<LocalConversation[]>("list_all_history")
-        : await invoke<LocalConversation[]>("list_history", { workspace: config.workspace });
-      setHistory(rows);
-      setHistoryProjects(scope === "global" ? await invoke<HistoryProject[]>("list_history_projects") : []);
+        : await invoke<LocalConversation[]>("list_history", { workspace: config.workspace }));
+      setHistory(directory ? (rows ?? []).filter(row => sameWorkspacePath(row.workspace, directory)) : (rows ?? []));
+      setHistoryProjects(scope === "global" ? (await invoke<HistoryProject[]>("list_history_projects")) ?? [] : []);
     } catch (cause) {
       setHistoryError(errorMessage(cause));
     } finally {
@@ -764,6 +1010,8 @@ function App() {
     try {
       await invoke("rename_history", { historyRef: entry.history_ref, title });
       setHistory((rows) => rows.map((row) => row.history_ref === entry.history_ref ? { ...row, title, custom_title: true } : row));
+      setPendingTabs(tabs => tabs.map(tab => matchesTab(tab, entry) ? { ...tab, customTitle: title } : tab));
+      setSessions(tabs => tabs.map(tab => matchesTab(bookmark(tab), entry) ? { ...tab, customTitle: title } : tab));
     } catch (cause) { setHistoryError(errorMessage(cause)); }
   }
 
@@ -800,10 +1048,20 @@ function App() {
     finally { setHistoryArchiveBusy(""); }
   }
 
-  function selectHistory(entry: LocalConversation) {
+  function closeHistoryDialog() {
     setHistoryOpen(false);
+    setHistoryTab(undefined);
+    setHistoryNotice("");
+  }
+
+  function selectHistory(entry: LocalConversation) {
+    const pendingTab = historyTab;
+    closeHistoryDialog();
     if (historyScope === "global" || official) {
-      void startSession("resume", entry);
+      const slot = pendingTab && sameWorkspacePath(pendingTab.workspace, entry.workspace) && pendingTab.client === entry.client
+        && (!pendingTab.scope || pendingTab.scope === tabScopeOf(entry))
+        && (!pendingTab.profileId || pendingTab.profileId === entry.profile_id) ? pendingTab : undefined;
+      void startSession("resume", entry, false, slot);
       return;
     }
     setSelectedHistory(entry);
@@ -876,20 +1134,18 @@ function App() {
     }
   }
 
-  const activeSession = sessions.find((session) => session.id === selectedSessionId);
+  const setupHidden = !!activeSession && (activeSession.chat ? !configureChat : setupCollapsed);
+  const activeDot = activeSession ? sessionDotKind(activeSession.exitCode, activity.activity.get(activeSession.id), activity.unread.has(activeSession.id)) : null;
 
   return (
     <div className={`app-shell ${terminalFullscreen ? "terminal-fullscreen" : ""}`}>
       <header className="topbar">
         <div className="brand-lockup">
-          <div className="brand-mark"><Activity size={17} strokeWidth={2.2} /></div>
-          <div>
-            <div className="brand-name">Agent Workbench</div>
-            <div className="brand-caption">项目与终端会话</div>
-          </div>
+          <div className="brand-mark"><Activity size={15} strokeWidth={2.1} /></div>
+          <div className="brand-name">Agent Workbench</div>
+          <span className="topbar-context">{activeSession?.sshHost ? `SSH · ${activeSession.sshHost}` : "本机工作区"}</span>
         </div>
         <div className="topbar-status">
-          <span className="status-dot" />本机工作区
           <AppearancePicker value={appearance.mode} change={appearance.changeMode} />
           <WorkbenchUpdate setupClients={setupClients} running={sessions.filter((session) => session.exitCode === null).length} />
         </div>
@@ -897,10 +1153,13 @@ function App() {
 
       <div className="app-body">
         <aside className="sidebar">
+          <ProjectNavigator workspace={config.workspace} sessions={sessions} selected={selectedSessionId} pending={pendingTabs}
+            profiles={config.profiles} busy={isStarting} activity={activity.activity} unread={activity.unread}
+            choose={chooseWorkspace} select={selectSession} prepare={prepareWorkspace} reopen={reopenTab}
+            onOpenPalette={() => { leaveFullscreen(); setPaletteOpen(true); }} clear={() => { preserveCorruptTabs.current = false; setPendingTabs([]); }} />
           <div className="sidebar-heading">
             <div>
-              <span className="eyebrow">调用配置</span>
-              <h2>工作台调用配置</h2>
+              <h2>调用配置</h2>
             </div>
             <button className="icon-button sidebar-add" title="添加调用配置" onClick={() => setShowProfileDialog(true)}>
               <Plus size={16} />
@@ -938,21 +1197,20 @@ function App() {
             <button className="sidebar-link" onClick={() => setShowTools(true)}>工具与插件</button>
             <button className="sidebar-link" onClick={() => void openHistory("global")}>恢复最近对话</button>
             <button className="sidebar-link" onClick={() => setShowSSHConnection(true)}>手机连接</button>
+            <button className="sidebar-link" disabled={isStarting} onClick={configureSSH}>在 SSH 服务器运行</button>
             <div className="security-note"><span className="security-dot" />网关密钥保存在 Windows 凭据管理器</div>
-            <button className="sidebar-link" onClick={() => setShowProfileDialog(true)}>
-              <Settings2 size={15} />管理调用配置
-            </button>
+
           </div>
         </aside>
 
         <main className="main-pane">
-          <section className="setup-panel" hidden={!!activeSession?.chat && !configureChat}>
+          <section className="setup-panel" hidden={setupHidden}>
             <div className="section-heading">
               <div>
-                <h1>启动工作会话</h1>
+                <h1>{activeSession?.sshHost ? "在本机新建任务" : "启动工作会话"}</h1>
               </div>
               <div className="profile-current">
-                <span>当前配置</span>
+                <span>新任务使用</span>
                 <strong>{official ? "Codex 官方账号" : launchScope === "system" ? "系统配置" : (selectedProfile?.name ?? "尚未配置")}</strong>
               </div>
             </div>
@@ -968,7 +1226,7 @@ function App() {
                 <div className="segmented-control" role="group" aria-label="选择启动方式">
                   <button aria-pressed={launchScope === "workbench"} onClick={() => setLaunchScope("workbench")}>工作台配置</button>
                   {config.client === "codex" && <button aria-pressed={official} onClick={selectOfficial}>官方账号</button>}
-                  <button aria-pressed={launchScope === "system"} onClick={() => setLaunchScope("system")}>系统 CLI</button>
+                  <button aria-pressed={launchScope === "system"} onClick={() => { setSelectedHistory(null); setSessionMode("new"); setLaunchScope("system"); }}>系统 CLI</button>
                 </div>
               </div>
 
@@ -1022,20 +1280,16 @@ function App() {
               {official && <OfficialCodexField account={account} running={sessions.some(s => s.official && s.exitCode === null)} />}
               {launchScope !== "system" && (
                 <div className="field mode-field">
-                  <label htmlFor="session-mode">会话</label>
-                  <div className="mode-select-wrap">
-                    <select id="session-mode" disabled={official && !account.ready} value={sessionMode} onChange={(event) => {
-                      const mode = event.currentTarget.value as SessionMode;
-                      if (mode === "resume") void openHistory("workspace");
-                      else if (mode === "continue") void restoreRecentInProject();
-                      else { setSelectedHistory(null); setSessionMode(mode); }
-                    }}>
-                      <option value="new">新会话</option>
-                      <option value="continue" title={official ? "恢复本项目最近的官方账号对话" : "使用原 Key、模型与项目目录续接"}>恢复最近对话</option>
-                      <option value="resume">{official ? "选择历史对话" : selectedHistory ? "分支 · " + selectedHistory.title : "从历史创建分支"}</option>
-                    </select>
-                    <ChevronDown size={14} className="select-chevron" />
-                  </div>
+                  <label>项目历史</label>
+                  {selectedHistory ? <button className="secondary-button branch-clear" title={selectedHistory.title}
+                    onClick={() => { setSelectedHistory(null); setSessionMode("new"); }}>
+                    <span>分支 · {selectedHistory.title}</span><X size={14}/>取消
+                  </button> : <div className="segmented-control history-shortcuts">
+                    <button disabled={isStarting || !config.workspace.trim() || (official && !account.ready)}
+                      title="使用原配置接续本项目该客户端的最近对话" onClick={() => void restoreRecentInProject()}>继续最近</button>
+                    <button disabled={isStarting || !config.workspace.trim() || (official && !account.ready)}
+                      onClick={() => void openHistory("workspace")}>{official ? "选择历史" : "创建分支"}</button>
+                  </div>}
                 </div>
               )}
 
@@ -1084,33 +1338,53 @@ function App() {
           <section className="terminal-panel">
             <div className="terminal-toolbar">
               <div className="terminal-heading">
-                {activeSession?.chat ? <MessageSquare size={16} /> : <TerminalSquare size={16} />}
-                <strong>{activeSession?.chat ? "图形对话" : "终端工作区"}</strong>
+                {activeDot ? <i className={`session-dot ${activeDot}`} aria-hidden="true" /> : (activeSession?.chat ? <MessageSquare size={15} /> : <TerminalSquare size={15} />)}
+                <strong>{activeSession ? (activeSession.customTitle ?? (activeSession.chat ? "图形对话" : `${clientName[activeSession.client]} · ${pathBasename(activeSession.workspace)}`)) : "终端工作区"}</strong>
                 <button className="session-list-trigger" title="运行列表" aria-label="运行列表"
                   aria-haspopup="dialog" aria-expanded={showSessions} disabled={!sessions.length}
                   onClick={() => setShowSessions(true)}>
                   <List size={14} /><span>运行列表</span>{sessions.length}
                   {activity.unread.size > 0 && <b className="unread-count" title="新回复">{activity.unread.size}</b>}
                 </button>
-                {activeSession?.permissions && <small>{activeSession.permissions}</small>}
+                {activeSession && <small className="session-meta-pill" title={`${activeSession.workspace} · ${activeSession.profileName} · ${activeSession.model}`}>
+                  {activeSession.profileName}{activeSession.model ? ` · ${activeSession.model}` : ""}{activeSession.permissions && ` · ${activeSession.permissions}`}
+                </small>}
               </div>
               <div className="terminal-toolbar-actions">
-                {activeSession?.chat && !terminalFullscreen &&
-                  <button className="new-terminal-button" aria-expanded={configureChat} onClick={() => setConfigureChat(!configureChat)}>
-                    <Settings2 size={14} />{configureChat ? "收起配置" : "配置任务"}
+                {activeSession && !terminalFullscreen &&
+                  <button className="new-terminal-button" aria-expanded={!setupHidden} onClick={() => {
+                    if (activeSession.chat) setConfigureChat(!configureChat);
+                    else setSetupCollapsed(!setupCollapsed);
+                  }}>
+                    <Settings2 size={14} />{!setupHidden ? "收起配置" : "新任务设置"}
                   </button>}
-                {activeSession?.client === "codex" && !activeSession.chat && <div className="segmented-control view-switch" role="group" aria-label="会话视图">
+                {activeSession?.client === "codex" && !activeSession.sshHost && !activeSession.chat && <div className="segmented-control view-switch" role="group" aria-label="会话视图" title="切换终端与图形对话 (Ctrl+Shift+M)">
                   <button aria-pressed={!activeSession.conversation} onClick={() => showConversation(activeSession.id, false)}>终端</button>
-                  <button aria-pressed={!!activeSession.conversation} title="在当前终端中查看并继续对话" onClick={() => showConversation(activeSession.id, true)}>对话</button>
+                  <button aria-pressed={!!activeSession.conversation} title="在当前终端中查看并继续对话 (Ctrl+Shift+M)" onClick={() => showConversation(activeSession.id, true)}>对话</button>
                 </div>}
-                {activeSession?.client === "codex" && activeSession.exitCode === null &&
+                {activeSession && !activeSession.sshHost &&
+                  <button className="new-terminal-button fork-api-button" disabled={resolvingFork || isStarting}
+                    title="把当前对话上下文分支到另一套 API 配置或模型继续，原对话完整保留"
+                    onClick={() => void openForkForSession(activeSession)}>
+                    <GitBranch size={14} /><span>{resolvingFork ? "核对中…" : "换 API 继续"}</span>
+                  </button>}
+                {!activeSession?.sshHost && gitWorkspace &&
+                  <button type="button" className={`new-terminal-button git-branch-pill ${diffOpen ? "active" : ""}`}
+                    aria-pressed={diffOpen}
+                    title={git.status?.is_repo ? `Git 分支 ${git.status.branch} · 变更审阅与 Worktree (Ctrl+Shift+D)` : "打开变更审阅与 Worktree 面板 (Ctrl+Shift+D)"}
+                    onClick={() => { setDiffOpen(open => !open); void git.refresh(); }}>
+                    <FileDiff size={14} />
+                    <span>{git.status?.is_repo ? git.status.branch : "变更"}</span>
+                    {git.status?.is_repo && git.status.files.length > 0 && <b className="git-changes-badge">{git.status.files.length}</b>}
+                  </button>}
+                {activeSession?.client === "codex" && !activeSession.sshHost && activeSession.exitCode === null &&
                   <button className="new-terminal-button copy-resume" aria-label="复制接续命令"
                     title="复制本机 PowerShell 接续命令，请先结束本轮并关闭原标签后再运行"
                     disabled={copyingResume || closingIds.includes(activeSession.id)}
                     onClick={() => void copyResumeCommand(activeSession)}>
                     <Copy size={14} /><span>{copyingResume ? "核对中…" : "复制接续命令"}</span>
                   </button>}
-                {activeSession && activeSession.client !== "agy" && !activeSession.chat && !activeSession.conversation && activeSession.exitCode === null &&
+                {activeSession && !activeSession.sshHost && activeSession.client !== "agy" && !activeSession.chat && !activeSession.conversation && activeSession.exitCode === null &&
                   <button className="secondary-button" onClick={() => {
                     if (activeSession.client !== "agy") setReasoningTarget({ id: activeSession.id, client: activeSession.client,
                       options: activeSession.effortOptions ?? effortOptions(activeSession.client, "", activeSession.model) });
@@ -1121,9 +1395,15 @@ function App() {
                 <button className="icon-button fullscreen-button" title={terminalFullscreen ? "退出终端全屏" : "终端全屏"} onClick={() => setTerminalFullscreen((value) => !value)}>
                   {terminalFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
                 </button>
-                <button className="new-terminal-button" disabled={!canStart} onClick={() => startSession("new", undefined, !!activeSession?.chat && supportsChat)}>
-                  <Plus size={14} />{activeSession?.chat && supportsChat ? "新建对话" : "新建会话"}
-                </button>
+                {activeSession?.sshHost ? (
+                  <button className="new-terminal-button" disabled={isStarting} onClick={configureSSH}>
+                    <Plus size={14} />新建 SSH 会话
+                  </button>
+                ) : (
+                  <button className="new-terminal-button" disabled={!canStart} onClick={() => startSession("new", undefined, !!activeSession?.chat && supportsChat)}>
+                    <Plus size={14} />{activeSession?.chat && supportsChat ? "新建对话" : "新建会话"}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1133,10 +1413,10 @@ function App() {
                   <div key={session.id} data-session-id={session.id}
                     className={`terminal-tab ${session.id === selectedSessionId ? "active" : ""} ${draggedSessionId === session.id ? "dragging" : ""} ${dropTargetId === session.id ? "drop-target" : ""} ${dropTargetId === session.id && dropAfter ? "drop-after" : ""}`}
                     onPointerDown={(event) => {
-                      if (event.button !== 0 || (event.target as Element).closest(".tab-close")) return;
+                      if (event.button !== 0 || (event.target as Element).closest(".tab-close, input")) return;
                       suppressTabClick.current = false;
                       tabPointer.current = { id: session.id, x: event.clientX, y: event.clientY, moving: false, target: "", after: false };
-                      event.currentTarget.setPointerCapture?.(event.pointerId);
+                      (event.target as Element).closest("button")?.setPointerCapture?.(event.pointerId);
                     }}
                     onPointerMove={(event) => {
                       const drag = tabPointer.current;
@@ -1164,63 +1444,90 @@ function App() {
                         suppressTabClick.current = true;
                         setSessions((current) => reorderSessions(current, drag.id, drag.target, drag.after));
                       }
-                      event.currentTarget.releasePointerCapture?.(event.pointerId);
+                      (event.target as Element).closest("button")?.releasePointerCapture?.(event.pointerId);
                       setDraggedSessionId("");
                       setDropTargetId("");
                     }}
                     onPointerCancel={() => { tabPointer.current = null; setDraggedSessionId(""); setDropTargetId(""); }}>
-                    <button className="terminal-tab-select" role="tab" aria-selected={session.id === selectedSessionId} onClick={() => {
+                    {renamingTab === session.id ? <input className="tab-rename" autoFocus maxLength={80} aria-label="标签名称"
+                      defaultValue={session.customTitle ?? ""} onBlur={() => setRenamingTab("")} onKeyDown={event => {
+                        if (event.nativeEvent.isComposing) return;
+                        if (event.key === "Escape") setRenamingTab("");
+                        if (event.key !== "Enter") return;
+                        const customTitle = event.currentTarget.value.trim() || undefined;
+                        setSessions(tabs => tabs.map(t => t.id === session.id ? { ...t, customTitle } : t));
+                        setRenamingTab("");
+                      }} /> : <button className="terminal-tab-select" role="tab" aria-selected={session.id === selectedSessionId}
+                      title="双击或按 F2 重命名标签" onDoubleClick={() => setRenamingTab(session.id)}
+                      onKeyDown={event => { if (event.key === "F2") setRenamingTab(session.id); }} onClick={() => {
                       if (suppressTabClick.current) { suppressTabClick.current = false; return; }
                       selectSession(session.id);
                     }}>
-                      <span className={`tab-state ${session.exitCode === null ? "running" : "ended"}`} />
+                      <span className={`tab-state ${sessionDotKind(session.exitCode, activity.activity.get(session.id), activity.unread.has(session.id))}`} />
                       <span className="tab-label" title={`${session.title}\n${session.workspace}\n配置：${session.profileName}`}>
-                        {clientName[session.client]} · {session.chat ? "图形对话" : modeLabel(session.mode)}
+                        {clientName[session.client]} · {session.customTitle ?? (session.sshHost ? `SSH · ${session.sshHost}` : session.chat ? "图形对话" : modeLabel(session.mode))}
                         {activity.unread.has(session.id) && <b className="unread-label">新回复</b>}
                         <small>{pathBasename(session.workspace)} · {session.model}</small>
                       </span>
-                    </button>
+                    </button>}
                     <button className="tab-close" title={closingIds.includes(session.id) ? "正在关闭…" : "关闭会话标签"} disabled={closingIds.includes(session.id)} onClick={() => closeSession(session)}><X size={13} /></button>
                   </div>
                 ))}
               </div>
             )}
 
-            <div className={`terminal-stage${activeSession?.inlineTerminal ? " with-inline-terminal" : ""}`}>
-              {!sessions.length && (
-                <div className="terminal-empty">
-                  <div className="empty-icon"><TerminalSquare size={22} /></div>
-                  <strong>准备运行</strong>
-                  <span>{official ? "登录 ChatGPT 后，选择项目目录启动 Codex。" : launchScope === "system" ? "选择项目目录，使用系统配置启动。" : "选择模型和项目目录，启动一个终端工作会话。"}</span>
-                  {launchScope !== "system" && !config.profiles.length && <button onClick={() => setSetupClients(value => value + 1)}>安装客户端</button>}
-                  {launchScope === "workbench" && !selectedProfile && <button onClick={() => setShowProfileDialog(true)}><Plus size={14} />添加调用配置</button>}
-                </div>
-              )}
-              {sessions.map((session) => session.chat ? (
-                <ChatPane key={session.id} sessionId={session.id} project={pathBasename(session.workspace)}
-                  model={session.model} active={session.id === selectedSessionId}
-                  onResume={(thread, revision) => resumeInTerminal(session, thread, revision)}
-                  starting={isStarting}
-                  running={session.exitCode === null && !closingIds.includes(session.id)} />
-              ) : (
-                <TerminalPane
-                  key={session.id}
-                  session={session}
-                  active={session.id === selectedSessionId && (!session.conversation || !!session.inlineTerminal)}
-                  theme={appearance.resolved}
-                  register={registerTerminal}
-                  unregister={unregisterTerminal}
-                  canReceiveInput={canReceiveInput}
+            <div className="workspace-stage-split">
+              <div className={`terminal-stage${activeSession?.inlineTerminal ? " with-inline-terminal" : ""}`}>
+                {!sessions.length && (
+                  <div className="terminal-empty">
+                    <div className="empty-icon"><TerminalSquare size={22} /></div>
+                    <strong>准备运行</strong>
+                    <span>{official ? "登录 ChatGPT 后，选择项目目录启动 Codex。" : launchScope === "system" ? "选择项目目录，使用系统配置启动。" : "选择模型和项目目录，启动一个终端工作会话。"}</span>
+                    {launchScope !== "system" && !config.profiles.length && <button onClick={() => setSetupClients(value => value + 1)}>安装客户端</button>}
+                    {launchScope === "workbench" && !selectedProfile && <button onClick={() => setShowProfileDialog(true)}><Plus size={14} />添加调用配置</button>}
+                  </div>
+                )}
+                {sessions.map((session) => session.chat ? (
+                  <ChatPane key={session.id} sessionId={session.id} project={pathBasename(session.workspace)}
+                    workspace={session.workspace}
+                    model={session.model} active={session.id === selectedSessionId}
+                    onResume={(thread, revision) => resumeInTerminal(session, thread, revision)}
+                    starting={isStarting}
+                    running={session.exitCode === null && !closingIds.includes(session.id)} />
+                ) : (
+                  <TerminalPane
+                    key={session.id}
+                    session={session}
+                    active={session.id === selectedSessionId && (!session.conversation || !!session.inlineTerminal)}
+                    theme={appearance.resolved}
+                    register={registerTerminal}
+                    unregister={unregisterTerminal}
+                    canReceiveInput={canReceiveInput}
+                  />
+                ))}
+                {sessions.map(session => session.client === "codex" && !session.sshHost && !session.chat &&
+                  <ConversationPane key={session.id} sessionId={session.id} model={session.model}
+                    workspace={session.workspace}
+                    active={session.id === selectedSessionId && !!session.conversation}
+                    remoteControl={!!activity.activity.get(session.id)?.remote_control}
+                    running={session.exitCode === null && !closingIds.includes(session.id)}
+                    inlineTerminal={session.inlineTerminal}
+                    toggleTerminal={() => showConversation(session.id, true, !session.inlineTerminal)}
+                    back={() => showConversation(session.id, false)} />)}
+              </div>
+              {diffOpen && gitWorkspace && !activeSession?.sshHost && (
+                <DiffDrawer
+                  workspace={gitWorkspace}
+                  status={git.status}
+                  loading={git.loading}
+                  onRefresh={git.refresh}
+                  onClose={() => setDiffOpen(false)}
+                  onUseWorkspace={(path) => {
+                    prepareWorkspace(path);
+                    setNotice(`已切换到工作目录 ${path}，可直接启动新任务。`);
+                  }}
                 />
-              ))}
-              {sessions.map(session => session.client === "codex" && !session.chat &&
-                <ConversationPane key={session.id} sessionId={session.id} model={session.model}
-                  active={session.id === selectedSessionId && !!session.conversation}
-                  remoteControl={!!activity.activity.get(session.id)?.remote_control}
-                  running={session.exitCode === null && !closingIds.includes(session.id)}
-                  inlineTerminal={session.inlineTerminal}
-                  toggleTerminal={() => showConversation(session.id, true, !session.inlineTerminal)}
-                  back={() => showConversation(session.id, false)} />)}
+              )}
             </div>
           </section>
 
@@ -1267,11 +1574,12 @@ function App() {
         } catch { setError("无法保存权限设置，请重试。"); }
       }} />}
       {historyOpen && (
-        <div className="dialog-backdrop" onKeyDown={(event) => { if (event.key === "Escape") setHistoryOpen(false); }}>
+        <div className="dialog-backdrop" onKeyDown={(event) => { if (event.key === "Escape") closeHistoryDialog(); }}>
           <section className="profile-dialog history-dialog" role="dialog" aria-label="本地对话历史" aria-modal="true">
             <div className="history-heading-row">
               <div>
                 <h2>{historyScope === "global" ? "恢复最近对话" : official ? "恢复当前项目的官方账号对话" : "从当前项目的历史创建分支"}</h2>
+                {historyNotice && <small role="status">{historyNotice}</small>}
                 <small>{historyScope === "workspace" ? config.workspace + (official ? " · 使用 Codex 官方账号原地恢复" : " · 分支使用当前调用配置与模型") : "点击任意对话，用原配置恢复。"}</small>
               </div>
             </div>
@@ -1298,29 +1606,101 @@ function App() {
               {historyLoading ? <p>正在读取本地会话…</p> : historyError ? <p role="alert">{historyError}</p>
                 : historyView === "project" ? <HistoryProjectOutline
                     archivedProjects={archivedProjects} onChangeProject={changeProject} rows={matchingHistory} projects={historyProjects} profiles={config.profiles}
-                    onSelect={selectHistory} onArchive={(entry) => void archiveHistory(entry)}
+                    onSelect={selectHistory} onFork={(entry) => { closeHistoryDialog(); setForkSource(entry); }} onArchive={(entry) => void archiveHistory(entry)}
                     onRename={(entry) => void renameHistory(entry)} onAssign={(entry, projectId) => void assignHistoryProject(entry, projectId)}
                     onCreateChild={(projectId) => void createHistoryProject(projectId)} archiving={Boolean(historyArchiveBusy)} />
                 : <HistoryOutline
                     rows={matchingHistory.map((entry) => ({ entry, path: historyByDirectory ? historyPathParts(entry.workspace) : [] }))}
                     profiles={config.profiles}
                     onSelect={selectHistory}
+                    onFork={(entry) => { closeHistoryDialog(); setForkSource(entry); }}
                     onArchive={(entry) => void archiveHistory(entry)}
                     onRename={(entry) => void renameHistory(entry)}
                     archiving={Boolean(historyArchiveBusy)}
                   />}
               {!historyLoading && !historyError && !matchingHistory.length && <p>暂无可恢复的本地对话。</p>}
             </div>
-            <div className="dialog-actions"><button className="secondary-button" onClick={() => setHistoryOpen(false)}>关闭</button></div>
+            <div className="dialog-actions"><button className="secondary-button" onClick={closeHistoryDialog}>关闭</button></div>
           </section>
         </div>
       )}
+      {paletteOpen && (
+        <CommandPalette
+          sessions={sessions}
+          selectedSessionId={selectedSessionId}
+          pendingTabs={pendingTabs}
+          profiles={config.profiles}
+          selectedProfileId={launchScope === "workbench" ? config.selected_profile_id : ""}
+          activeSession={activeSession}
+          diffOpen={diffOpen}
+          onClose={() => setPaletteOpen(false)}
+          onSelectSession={selectSession}
+          onReopenTab={(tab) => void reopenTab(tab)}
+          onSelectProfile={(profile) => {
+            const full = config.profiles.find(p => p.id === profile.id);
+            if (full) selectProfile(full);
+          }}
+          onToggleDiff={() => { setDiffOpen(open => !open); void git.refresh(); }}
+          onToggleConversation={activeSession?.client === "codex" && !activeSession.sshHost && !activeSession.chat
+            ? () => showConversation(activeSession.id, !activeSession.conversation)
+            : undefined}
+          onOpenFork={activeSession && !activeSession.sshHost ? () => void openForkForSession(activeSession) : undefined}
+          onToggleSetup={activeSession && !terminalFullscreen ? () => {
+            if (activeSession.chat) setConfigureChat(v => !v);
+            else setSetupCollapsed(v => !v);
+          } : undefined}
+          onOpenHistory={() => void openHistory("global")}
+          onOpenSSH={configureSSH}
+          onOpenPhone={() => setShowSSHConnection(true)}
+          onOpenTools={() => setShowTools(true)}
+        />
+      )}
+      {forkSource && (
+        <SwitchApiForkDialog
+          source={forkSource}
+          profiles={config.profiles}
+          agyProtocols={agyProtocols}
+          busy={isStarting}
+          onClose={() => setForkSource(null)}
+          onConfirm={(target) => forkWithTarget(forkSource, target)}
+        />
+      )}
       {showSSHConnection && <SSHConnection close={() => setShowSSHConnection(false)} />}
+      {sshLaunch && <div className="dialog-backdrop" onKeyDown={e => {
+        if (e.key === "Escape" && !isStarting) setSSHLaunch(undefined);
+      }}>
+        <form className="profile-dialog" role="dialog" aria-modal="true" aria-label="在 SSH 服务器运行" onSubmit={startSSHSession}>
+          <h2>在 SSH 服务器运行</h2>
+          <label className="dialog-field">系统 SSH 别名
+            <input autoFocus required placeholder="如 lab" value={sshLaunch.alias} disabled={isStarting}
+              onChange={e => setSSHLaunch({ ...sshLaunch, alias: e.target.value })} />
+          </label>
+          <label className="dialog-field">远端项目目录
+            <input required placeholder="~/projects/demo" value={sshLaunch.project} disabled={isStarting}
+              onChange={e => setSSHLaunch({ ...sshLaunch, project: e.target.value })} />
+          </label>
+          <ClientPicker client={sshLaunch.client} select={client => setSSHLaunch({ ...sshLaunch, client })} disabled={isStarting} showNames />
+          <small>使用服务器上的系统 CLI、账号和权限，不传本机调用 Key。每次启动新进程，断开 SSH 可能结束任务。</small>
+          {sshError && <div role="alert" className="dialog-error">{sshError}</div>}
+          <div className="dialog-actions">
+            <button type="button" className="secondary-button" disabled={isStarting} onClick={() => setSSHLaunch(undefined)}>取消</button>
+            <button className="primary-button" type="submit" disabled={isStarting}>连接并启动</button>
+          </div>
+        </form>
+      </div>}
       {editingConnection && <ProfileDialog initial={editingConnection}
         onClose={() => setEditingConnection(null)} onError={setError}
-        onSave={async (_name, gateway, _key, read_models, model_catalog_url) => {
+        onSave={async (name, gateway, key, read_models, model_catalog_url) => {
+          if (key) {
+            await invoke("replace_profile_key", { profileId: editingConnection.id, gateway: editingConnection.gateway, key });
+            rememberEfforts(editingConnection, { models: [] });
+            addedCatalog.current = null;
+            setEditingConnection(null);
+            setNotice("调用 Key 已更换，已运行终端不受影响。");
+            return;
+          }
           const response = await invoke<AddProfileResponse>("update_profile_connection", { request: {
-            profile_id: editingConnection.id, gateway, model_catalog_url, read_models,
+            profile_id: editingConnection.id, ...(name !== editingConnection.name ? { name } : {}), gateway, model_catalog_url, read_models,
           } });
           const selected = config.selected_profile_id === response.profile.id;
           rememberEfforts(response.profile, response);
@@ -1339,7 +1719,8 @@ function App() {
           onSave={async (name, gateway, key, read_models, model_catalog_url) => {
             setError("");
             const response = await invoke<AddProfileResponse>("add_profile", { request: { name, gateway, key, read_models, model_catalog_url } });
-            if (official) setLaunchScope("workbench");
+            setLaunchScope("workbench");
+            setConfigureChat(true);
             addedCatalog.current = { id: response.profile.id, reload: modelReload, catalog: response };
             setConfig((current) => ({
               ...current,
@@ -1368,10 +1749,11 @@ function historyPathParts(workspace: string): string[] {
   return unc && parts.length >= 2 ? ["\\\\" + parts[0] + "\\" + parts[1], ...parts.slice(2)] : parts;
 }
 
-function HistoryOutline({ rows, profiles, onSelect, onArchive, onRename, archiving }: {
+function HistoryOutline({ rows, profiles, onSelect, onFork, onArchive, onRename, archiving }: {
   rows: { entry: LocalConversation; path: string[] }[];
   profiles: KeyProfile[];
   onSelect: (entry: LocalConversation) => void;
+  onFork: (entry: LocalConversation) => void;
   onArchive: (entry: LocalConversation) => void;
   onRename: (entry: LocalConversation) => void;
   archiving: boolean;
@@ -1396,7 +1778,7 @@ function HistoryOutline({ rows, profiles, onSelect, onArchive, onRename, archivi
         <summary title={label}><FolderOpen size={16} /> <strong>{label}</strong></summary>
         <div className="history-directory-children">
           <HistoryOutline rows={group.map((row) => ({ ...row, path: row.path.slice(parts.length) }))}
-            profiles={profiles} onSelect={onSelect} onArchive={onArchive} onRename={onRename} archiving={archiving} />
+            profiles={profiles} onSelect={onSelect} onFork={onFork} onArchive={onArchive} onRename={onRename} archiving={archiving} />
         </div>
       </details>;
     })}
@@ -1407,6 +1789,8 @@ function HistoryOutline({ rows, profiles, onSelect, onArchive, onRename, archivi
         {entry.preview && <small>{entry.preview}</small>}
         <small title={entry.workspace}>{entry.workspace || "项目目录未知"}</small>
       </button>
+      {profiles.length > 0 && <button className="history-archive-button" onClick={() => onFork(entry)}
+        aria-label={`换 API 继续：${entry.title}`} title="把这条对话上下文分支到其他调用配置或模型继续">换 API</button>}
       <button className="history-archive-button" onClick={() => onRename(entry)} aria-label={`重命名对话：${entry.title}`} title="重命名对话">重命名</button>
       <button className="history-archive-button" disabled={archiving} onClick={() => onArchive(entry)}
         aria-label={`${entry.archived ? "取消归档" : "归档"}对话：${entry.title}`}
@@ -1415,9 +1799,9 @@ function HistoryOutline({ rows, profiles, onSelect, onArchive, onRename, archivi
   </>;
 }
 
-function HistoryProjectOutline({ rows, projects, profiles, onSelect, onArchive, onRename, onAssign, onCreateChild, archivedProjects, onChangeProject, archiving }: {
+function HistoryProjectOutline({ rows, projects, profiles, onSelect, onFork, onArchive, onRename, onAssign, onCreateChild, archivedProjects, onChangeProject, archiving }: {
   rows: LocalConversation[]; projects: HistoryProject[]; profiles: KeyProfile[];
-  onSelect: (entry: LocalConversation) => void; onArchive: (entry: LocalConversation) => void;
+  onSelect: (entry: LocalConversation) => void; onFork: (entry: LocalConversation) => void; onArchive: (entry: LocalConversation) => void;
   onRename: (entry: LocalConversation) => void; onAssign: (entry: LocalConversation, projectId: string) => void;
   onCreateChild: (projectId: string) => void; archiving: boolean;
   archivedProjects: boolean; onChangeProject: (project: HistoryProject, action: "archive" | "delete") => void;
@@ -1431,17 +1815,17 @@ function HistoryProjectOutline({ rows, projects, profiles, onSelect, onArchive, 
     {project.archived && !project.parent_archived && !children(project.id).length &&
       <button disabled={archiving} onClick={() => onChangeProject(project, "delete")}>删除分类</button>}
     <div className="history-directory-children">
-      {rows.filter((entry) => entry.project_id === project.id).map((entry) => <HistoryProjectRow key={entry.history_ref} entry={entry} projects={projects} profiles={profiles} onSelect={onSelect} onArchive={onArchive} onRename={onRename} onAssign={onAssign} archiving={archiving} />)}
+      {rows.filter((entry) => entry.project_id === project.id).map((entry) => <HistoryProjectRow key={entry.history_ref} entry={entry} projects={projects} profiles={profiles} onSelect={onSelect} onFork={onFork} onArchive={onArchive} onRename={onRename} onAssign={onAssign} archiving={archiving} />)}
       {children(project.id).filter((p) => !!p.archived === archivedProjects).map(renderProject)}
     </div>
   </details>;
   const roots = archivedProjects ? projects.filter((p) => p.archived && !p.parent_archived) : children().filter((p) => !p.archived);
-  return <>{archivedProjects && !roots.length && <p>没有已归档项目</p>}{roots.map(renderProject)}{!archivedProjects && rows.filter((entry) => !entry.project_id).map((entry) => <HistoryProjectRow key={entry.history_ref} entry={entry} projects={projects} profiles={profiles} onSelect={onSelect} onArchive={onArchive} onRename={onRename} onAssign={onAssign} archiving={archiving} />)}</>;
+  return <>{archivedProjects && !roots.length && <p>没有已归档项目</p>}{roots.map(renderProject)}{!archivedProjects && rows.filter((entry) => !entry.project_id).map((entry) => <HistoryProjectRow key={entry.history_ref} entry={entry} projects={projects} profiles={profiles} onSelect={onSelect} onFork={onFork} onArchive={onArchive} onRename={onRename} onAssign={onAssign} archiving={archiving} />)}</>;
 }
 
-function HistoryProjectRow({ entry, projects, profiles, onSelect, onArchive, onRename, onAssign, archiving }: {
+function HistoryProjectRow({ entry, projects, profiles, onSelect, onFork, onArchive, onRename, onAssign, archiving }: {
   entry: LocalConversation; projects: HistoryProject[]; profiles: KeyProfile[]; onSelect: (entry: LocalConversation) => void;
-  onArchive: (entry: LocalConversation) => void; onRename: (entry: LocalConversation) => void;
+  onFork: (entry: LocalConversation) => void; onArchive: (entry: LocalConversation) => void; onRename: (entry: LocalConversation) => void;
   onAssign: (entry: LocalConversation, projectId: string) => void; archiving: boolean;
 }) {
   return <div className="history-row"><button onClick={() => onSelect(entry)}>
@@ -1449,6 +1833,8 @@ function HistoryProjectRow({ entry, projects, profiles, onSelect, onArchive, onR
     {entry.preview && <small>{entry.preview}</small>}<small title={entry.workspace}>{entry.workspace || "项目目录未知"}</small>
   </button>
   <select aria-label="归类到项目" value={entry.project_id ?? ""} onChange={(event) => onAssign(entry, event.currentTarget.value)}><option value="">未分类</option>{projects.filter((p) => !p.archived || p.id === entry.project_id).map((project) => <option disabled={project.archived} key={project.id} value={project.id}>{project.name}</option>)}</select>
+  {profiles.length > 0 && <button className="history-archive-button" onClick={() => onFork(entry)}
+    aria-label={`换 API 继续：${entry.title}`} title="把这条对话上下文分支到其他调用配置或模型继续">换 API</button>}
   <button className="history-archive-button" onClick={() => onRename(entry)}>重命名</button>
   <button className="history-archive-button" disabled={archiving} onClick={() => onArchive(entry)}>{entry.archived ? "取消归档" : "归档"}</button></div>;
 }
@@ -1561,7 +1947,8 @@ function TerminalPane({
     terminal.open(host.current);
     const removePaste = installImagePaste(host.current, {
       isCurrent: () => selected.current && running.current && canReceiveInput(session.id),
-      stage: (data) => invoke<string>("stage_clipboard_image", { data }),
+      stage: (data) => session.sshHost ? Promise.reject(new Error("SSH 终端不能使用本机图片路径。"))
+        : invoke<string>("stage_clipboard_image", { data }),
       paste: (text) => { setPasteError(""); terminal.paste(text); },
       onError: setPasteError,
     });
@@ -1629,6 +2016,7 @@ function ProfileDialog({
   const [sharedCatalog, setSharedCatalog] = useState(!initial?.model_catalog_url);
   const [catalogURL, setCatalogURL] = useState(initial?.model_catalog_url ?? "");
   const [key, setKey] = useState("");
+  const [rotate, setRotate] = useState(false);
   const [readModels, setReadModels] = useState(true);
   const [busy, setBusy] = useState(false);
   const [dialogError, setDialogError] = useState("");
@@ -1653,20 +2041,24 @@ function ProfileDialog({
       <form className="profile-dialog" role="dialog" aria-label={initial ? "连接设置" : "添加调用配置"} onSubmit={submit}>
         <div className="dialog-header">
           <div className="dialog-icon"><KeyRound size={18} /></div>
-          <div><h2>{initial ? "连接设置" : "添加调用配置"}</h2><p>{initial ? initial.name + " · 保留已有 Key 和历史" : "使用兼容网关创建可复用的调用配置。"}</p></div>
+          <div><h2>{initial ? "连接设置" : "添加调用配置"}</h2><p>{initial ? initial.name + " · 保留对话历史" : "使用兼容网关创建可复用的调用配置。"}</p></div>
           <button type="button" className="icon-button" title="关闭" onClick={onClose} disabled={busy}><X size={17} /></button>
         </div>
         {onOfficial && <button className="secondary-button" type="button" onClick={onOfficial} disabled={busy}>使用 Codex 官方账号 · 无需 API Key</button>}
-        {!initial && <label className="dialog-field">配置名称<input autoFocus value={name} onChange={(event) => setName(event.currentTarget.value)} placeholder="例如：AutoBits 免费" maxLength={80} required /></label>}
+        {initial && <button type="button" className="secondary-button" disabled={busy} onClick={() => { setRotate(!rotate); setKey(""); setDialogError(""); }}>
+          {rotate ? "返回连接设置" : "更换 Key"}</button>}
+        {rotate && initial ? <label className="dialog-field">新调用 Key · {initial.gateway}
+          <input type="password" autoComplete="new-password" required value={key} onChange={e => setKey(e.target.value)} />仅替换凭据，不更改连接设置或发起请求。</label> : <>
+        <label className="dialog-field">配置名称<input autoFocus value={name} onChange={(event) => setName(event.currentTarget.value)} placeholder="例如：AutoBits 免费" maxLength={80} required /></label>
         <label className="dialog-field">调用 API 基础地址（可含路径）<input value={gateway} onChange={(event) => setGateway(event.currentTarget.value)} placeholder="http://127.0.0.1:8081" required /></label>
         <label><input type="checkbox" checked={sharedCatalog} onChange={(event) => setSharedCatalog(event.currentTarget.checked)} />模型目录与调用共用地址</label>
         {!sharedCatalog && <><label className="dialog-field">模型目录完整 URL<input value={catalogURL} onChange={(event) => setCatalogURL(event.currentTarget.value)} placeholder="https://服务商/api/paas/v4/models" required /></label><p>只向此地址读取模型列表，使用同一把调用 Key；请填写服务商可信地址。推理仍使用上方调用地址。</p></>}
         {!initial && <label className="dialog-field">下游调用 Key<input type="password" value={key} onChange={(event) => setKey(event.currentTarget.value)} autoComplete="new-password" placeholder="不会写入普通配置文件" required /></label>}
         <label><input type="checkbox" checked={readModels} onChange={(event) => setReadModels(event.currentTarget.checked)} />保存时读取模型列表</label>
-        <p>支持 /proxy/v1 等 API 前缀；未提供模型列表时可手动填写模型 ID。取消读取时不校验 Key。</p>
+        <p>支持 /proxy/v1 等 API 前缀；未提供模型列表时可手动填写模型 ID。取消读取时不校验 Key。</p></>}
         {dialogError && <div className="dialog-error" role="alert">{dialogError}</div>}
         <div className="dialog-security"><KeyRound size={14} />Key 将保存到 Windows 凭据管理器。可选读取模型列表，不发起推理。</div>
-        <div className="dialog-actions"><button type="button" className="secondary-button" onClick={onClose} disabled={busy}>取消</button><button type="submit" className="primary-button" disabled={busy || !name.trim() || (!initial && !key.trim()) || (!sharedCatalog && !catalogURL.trim())}>{busy ? "保存中…" : "保存配置"}</button></div>
+        <div className="dialog-actions"><button type="button" className="secondary-button" onClick={onClose} disabled={busy}>取消</button><button type="submit" className="primary-button" disabled={busy || (rotate ? !key.trim() : !name.trim() || (!initial && !key.trim()) || (!sharedCatalog && !catalogURL.trim()))}>{busy ? "保存中…" : rotate ? "确认更换" : "保存配置"}</button></div>
       </form>
     </div>
   );
@@ -1679,11 +2071,6 @@ function gatewayLabel(gateway: string) {
   } catch {
     return gateway;
   }
-}
-
-function pathBasename(path: string) {
-  const parts = path.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] ?? path;
 }
 
 function modeLabel(mode: SessionMode) {

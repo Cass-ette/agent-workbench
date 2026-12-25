@@ -40,6 +40,11 @@ data class TerminalInputState(
         control.label + " · 上次同步 " + remoteTime(lastSync) else control.label
 
     fun claimed() = TerminalInputState(epoch = epoch + 1)
+    fun locked(state: RemoteControlState = RemoteControlState.Checking) =
+        copy(control = state, error = "", epoch = epoch + 1, observing = true)
+
+    fun remoteSnapshot(writable: Boolean, reason: String, expectedEpoch: Int, time: Long) =
+        snapshot(canWrite && writable, reason, expectedEpoch, time)
 
     fun snapshot(canWrite: Boolean, reason: String, expectedEpoch: Int = epoch, syncedAt: Long? = null): TerminalInputState {
         if (expectedEpoch != epoch) return this

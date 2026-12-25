@@ -95,7 +95,7 @@ def _safe_file(path: Path) -> bool:
         return False
 
 
-def _read_codex(path: Path, home: Path, profile_id: str, profile_name: str) -> dict | None:
+def _read_codex(path: Path, home: Path, profile_id: str, profile_name: str, *, title_only=False) -> dict | None:
     session_id = workspace = title = preview = model = ""
     manifest = _profile_manifest(home)
     try:
@@ -125,6 +125,8 @@ def _read_codex(path: Path, home: Path, profile_id: str, profile_name: str) -> d
                             if candidate:
                                 preview = candidate
                                 title = title or candidate
+                if title_only and session_id and workspace and title and (manifest.get("model") or model):
+                    break
     except (OSError, RecursionError):
         return None
     title = title or _title(str(manifest.get("branch_title") or ""))
@@ -164,7 +166,7 @@ def _read_codex(path: Path, home: Path, profile_id: str, profile_name: str) -> d
     }
 
 
-def _read_claude(path: Path, home: Path, profile_id: str, profile_name: str) -> dict | None:
+def _read_claude(path: Path, home: Path, profile_id: str, profile_name: str, *, title_only=False) -> dict | None:
     session_id = workspace = title = preview = model = ""
     manifest = _profile_manifest(home)
     if _is_imported(manifest, path.stem):
@@ -195,6 +197,8 @@ def _read_claude(path: Path, home: Path, profile_id: str, profile_name: str) -> 
                         title = candidate
                 if kind == "assistant":
                     model = str(message.get("model") or model)
+                if title_only and workspace and title and (manifest.get("model") or model):
+                    break
     except OSError:
         return None
     if not _valid_id(session_id):
@@ -226,6 +230,7 @@ def scan_history(
     limit: int = MAX_SESSION_ROWS,
     workspace: str | Path | None = None,
     client: str | None = None,
+    *, title_only=False, session_id=None, history_ref=None,
 ) -> list[dict]:
     """Return newest local conversations across the supplied isolated client homes.
 
@@ -236,7 +241,11 @@ def scan_history(
     for _, kind, path, home, profile_id, profile_name in _candidates(codex_roots, claude_roots):
         if client is not None and kind != client:
             continue
-        row = _read(kind, path, home, profile_id, profile_name)
+        if session_id and path.stem[-36:] != session_id:
+            continue
+        if history_ref and _session_ref(kind, path) != history_ref:
+            continue
+        row = _read(kind, path, home, profile_id, profile_name, title_only=title_only)
         if row and (workspace is None or _same_workspace(row["workspace"], workspace)):
             rows.append(row)
         if len(rows) >= min(limit, MAX_SESSION_ROWS):
@@ -268,9 +277,12 @@ def scan_all_history(
     limit: int = MAX_SESSION_ROWS,
     workspace: str | Path | None = None,
     client: str | None = None,
+    *, session_id=None, history_ref=None,
 ) -> list[dict]:
-    local = mark_scope(scan_history(codex_roots, claude_roots, limit, workspace, client), "workbench")
-    global_rows = mark_scope(scan_history(global_codex_roots, global_claude_roots, limit, workspace, client), "global")
+    local = mark_scope(scan_history(codex_roots, claude_roots, limit, workspace, client,
+                                    session_id=session_id, history_ref=history_ref), "workbench")
+    global_rows = mark_scope(scan_history(global_codex_roots, global_claude_roots, limit, workspace, client,
+                                          session_id=session_id, history_ref=history_ref), "global")
     rows = sorted(local + global_rows, key=lambda row: row["updated_at"], reverse=True)
     return rows[:min(limit, MAX_SESSION_ROWS)]
 
@@ -297,10 +309,10 @@ def _candidates(codex_roots, claude_roots):
     return sorted(result, reverse=True)
 
 
-def _read(client, path, home, profile_id, profile_name):
+def _read(client, path, home, profile_id, profile_name, *, title_only=False):
     try:
         reader = _read_codex if client == "codex" else _read_claude
-        return reader(path, home, profile_id, profile_name)
+        return reader(path, home, profile_id, profile_name, title_only=title_only)
     except (OSError, RecursionError):
         return None
 

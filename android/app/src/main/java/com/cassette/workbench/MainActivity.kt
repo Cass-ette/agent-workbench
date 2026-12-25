@@ -32,6 +32,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.input.TextFieldValue
@@ -63,6 +64,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -71,12 +73,16 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.google.zxing.client.android.Intents
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
+    private val verification = DeviceVerification(this)
     private lateinit var model: WorkbenchModel
     private lateinit var updates: WorkbenchUpdates
     private var immersiveFullscreen = false
@@ -109,8 +115,14 @@ class MainActivity : ComponentActivity() {
         setContent { WorkbenchApp(model, updates) { termuxPermission.launch(TERMUX_PERMISSION) } }
     }
     override fun onResume() { super.onResume(); if (::model.isInitialized) model.environmentChanged() }
-    override fun onStart() { super.onStart(); model.setForeground(true); updates.setForeground(true) }
-    override fun onStop() { updates.setForeground(false); model.setForeground(false); super.onStop() }
+    override fun onStart() { super.onStart(); model.verification = verification; model.setForeground(true); updates.setForeground(true) }
+    override fun onPostResume() { super.onPostResume(); verification.resume() }
+    override fun onPause() { verification.pause(); super.onPause() }
+    override fun onStop() {
+        if (model.verification === verification) model.verification = null
+        updates.setForeground(false); model.setForeground(false); super.onStop()
+    }
+    override fun onDestroy() { verification.close(); super.onDestroy() }
 }
 
 @Composable
@@ -118,11 +130,20 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
     val palette = model.appearanceMode.palette(isSystemInDarkTheme())
     CompositionLocalProvider(LocalWorkbenchPalette provides palette) {
     MaterialTheme(colorScheme = palette.scheme()) {
+        var remoteSetup by rememberSaveable { mutableStateOf(!model.localExecution) }
         var page by rememberSaveable { mutableIntStateOf(0) }
         var fullscreen by rememberSaveable { mutableStateOf(false) }
-        var chatOverview by rememberSaveable { mutableStateOf(false) }
+        var chatOverview by rememberSaveable(model.selectedSession, model.terminalRevealVersion) { mutableStateOf(false) }
+        val taskEditor = rememberSaveable(model.selectedSession, model.terminalRevealVersion) { mutableStateOf(false) }
+        fun prepareTask(project: TaskProject?) {
+            if (project != null && !project.canPrepare(model.localExecution, model.runtimeEnvironment)) return
+            if (model.localExecution) model.updateOptions(model.options.copy(
+                workspace = project?.path ?: model.options.workspace, mode = "new"))
+            fullscreen = false
+            chatOverview = true
+            taskEditor.value = true
+        }
         val selectedChat = model.sessions.firstOrNull { it.id == model.selectedSession && it.isChat }
-        LaunchedEffect(model.selectedSession, model.terminalRevealVersion) { chatOverview = false }
         val focusedChat = selectedChat.takeIf { page == 0 && !chatOverview }
         val activity = LocalContext.current as? MainActivity
         SideEffect {
@@ -139,6 +160,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
         }
         val terminalInput = page == 0 && model.terminalInputSession.isNotBlank() &&
             WindowInsets.ime.getBottom(LocalDensity.current) > 0
+        BackHandler(page != 0) { page = 0 }
         BackHandler(fullscreen) { fullscreen = false }
         BackHandler(focusedChat != null) { fullscreen = false; chatOverview = true }
         Scaffold(
@@ -158,24 +180,34 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
             }) },
             bottomBar = { if (!fullscreen && !terminalInput && focusedChat == null) NavigationBar {
                 listOf("工作区", "调用配置", "运行环境").forEachIndexed { index, label ->
-                    NavigationBarItem(selected = page == index, onClick = { page = index }, label = { Text(label) }, icon = {
+                    NavigationBarItem(selected = page == index, onClick = { if (index == 2 && page != 2) remoteSetup = !model.localExecution; page = index }, label = { Text(label) }, icon = {
                         Icon(when (index) { 0 -> Icons.Outlined.Home; 1 -> Icons.Outlined.AccountCircle; else -> Icons.Outlined.Settings }, label)
                     })
                 }
             } },
         ) { padding ->
-            if (focusedChat != null) {
-                ChatWorkspace(model, focusedChat, Modifier.fillMaxSize().padding(padding)) {
-                    fullscreen = false
-                    chatOverview = true
-                }
-            } else Column(Modifier.fillMaxSize().padding(padding)) {
-                if (model.error.isNotBlank()) Notice(model.error, true)
-                else if (model.notice.isNotBlank() && !fullscreen && !terminalInput) Notice(model.notice, false)
-                when (page) {
-                    0 -> WorkspaceScreen(model, fullscreen, terminalInput, { fullscreen = !fullscreen }, { fullscreen = false; page = it }, { chatOverview = false })
-                    1 -> ProfilesScreen(model)
-                    else -> EnvironmentScreen(model, requestTermuxPermission) { page = 0 }
+            Column(Modifier.fillMaxSize().padding(padding)) {
+                if (page == 0 && !fullscreen && !terminalInput) PhoneAuthenticatorEntry(model)
+                if (focusedChat != null) {
+                    ChatWorkspace(model, focusedChat, Modifier.fillMaxSize(), ::prepareTask) {
+                        fullscreen = false
+                        chatOverview = true
+                    }
+                } else {
+                    if (model.error.isNotBlank()) Notice(model.error, true)
+                    else if (model.notice.isNotBlank() && !fullscreen && !terminalInput) Notice(model.notice, false)
+                    when (page) {
+                        0 -> WorkspaceScreen(model, fullscreen, terminalInput, taskEditor, ::prepareTask,
+                            { fullscreen = !fullscreen }, { destination ->
+                                fullscreen = false
+                                remoteSetup = destination == 3 || !model.localExecution
+                                page = if (destination == 3) 2 else destination
+                            }, { chatOverview = false })
+                        1 -> ProfilesScreen(model)
+                        else -> EnvironmentScreen(model, requestTermuxPermission, remoteSetup, { remoteSetup = it },
+                            openTarget = { prepareTask(null); page = 0 },
+                            changeToWorkspace = { chatOverview = true; page = 0 })
+                    }
                 }
             }
         }
@@ -193,141 +225,199 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
             .padding(horizontal = 18.dp, vertical = 9.dp))
 }
 
-@Composable private fun WorkspaceScreen(model: WorkbenchModel, fullscreen: Boolean, terminalInput: Boolean, toggleFullscreen: () -> Unit, changePage: (Int) -> Unit, showChat: () -> Unit) {
+@Composable private fun FirstRunChoice(remote: Boolean, modifier: Modifier, changePage: (Int) -> Unit) {
+    OutlinedCard(onClick = { changePage(if (remote) 3 else 2) }, modifier = modifier) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(if (remote) "连接电脑或服务器" else "在手机上运行", style = MaterialTheme.typography.titleMedium)
+            Text(if (remote) "扫码接续电脑任务，或添加 SSH 服务器。手机无需安装 Agent。"
+                else "用 Termux 在手机上运行项目，无需电脑。")
+        }
+    }
+}
+
+@Composable private fun WorkspaceScreen(model: WorkbenchModel, fullscreen: Boolean, terminalInput: Boolean,
+    taskEditor: MutableState<Boolean>, prepareTask: (TaskProject?) -> Unit, toggleFullscreen: () -> Unit, changePage: (Int) -> Unit, showChat: () -> Unit) {
     // TabRow subcomposes its contents later. Capture one immutable list so
     // removing the selected last tab cannot mix its old index with new tabs.
     val sessions = model.sessions
     val selectedSession = sessions.firstOrNull { it.id == model.selectedSession } ?: sessions.firstOrNull()
-    var expanded by rememberSaveable { mutableStateOf(true) }
+    var expanded by taskEditor
     var selectModel by remember { mutableStateOf(false) }
     var confirmResume by remember { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
+    var projectsOpen by remember { mutableStateOf(false) }
     var allHistoryProjects by remember { mutableStateOf(false) }
     var confirmCompatibility by remember { mutableStateOf(false) }
     var closeTabPending by remember { mutableStateOf<TerminalSession?>(null) }
     var newTerminalMenu by rememberSaveable { mutableStateOf(false) }
     var splitEnabled by rememberSaveable { mutableStateOf(false) }
     var splitOtherSessionId by rememberSaveable { mutableStateOf("") }
+    fun switchTask(id: String) {
+        val target = model.sessions.firstOrNull { it.id == id } ?: return
+        val previous = model.selectedSession
+        if (splitEnabled && splitOtherSessionId == id) splitOtherSessionId = previous
+        expanded = false
+        model.selectedSession = target.id
+        if (target.isChat) showChat()
+    }
     val screen = LocalConfiguration.current
     val tablet = screen.smallestScreenWidthDp >= 600
-    val configHeight = minOf(370.dp, screen.screenHeightDp.dp / 3)
+    val phoneOverview = !tablet && selectedSession?.isChat == true && !fullscreen && !terminalInput
+    val configHeight = minOf(480.dp, screen.screenHeightDp.dp / 2)
     val taskScroll = rememberScrollState()
-    LaunchedEffect(sessions.size) { if (sessions.isNotEmpty()) expanded = selectedSession?.isChat == true }
-    LaunchedEffect(model.terminalRevealVersion) { if (model.terminalRevealVersion > 0 && selectedSession?.isChat != true) expanded = false }
+    val empty = sessions.isEmpty()
+    val firstRun = empty && model.localExecution && !model.connected && !model.termux.configured && model.sshTargets.isEmpty()
+    val overviewScroll = rememberScrollState()
+    var advanced by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(expanded) { if (expanded) taskScroll.scrollTo(0) }
+    BackHandler(expanded && !fullscreen && !terminalInput) { expanded = false }
     LaunchedEffect(sessions.map { it.id }, model.selectedSession) {
         val available = sessions.filterNot { it.isChat }.map { it.id }.filter { it != model.selectedSession }
         if (splitOtherSessionId !in available) splitOtherSessionId = available.firstOrNull().orEmpty()
         if (available.isEmpty()) splitEnabled = false
     }
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().then(if (empty) Modifier.verticalScroll(overviewScroll) else Modifier)) {
         if (!fullscreen && !terminalInput) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text(model.executionName, fontWeight = FontWeight.Medium)
-                    Text(model.sshTarget?.destination ?: model.options.workspace, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(if (firstRun) "在哪里工作？" else if (empty || expanded) "新建任务" else if (phoneOverview) "已打开的任务" else selectedSession?.title.orEmpty(), fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(if (firstRun) "之后可以随时切换" else if (empty || expanded) model.executionName else if (phoneOverview) "${sessions.size} 个任务 · 点按切换" else selectedSession?.workspace.orEmpty(),
+                        style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                if ((model.localExecution && model.runtimeEnvironment == "debian") || model.remoteWorkbench != null) ActionIcon(R.drawable.ic_history, "恢复最近对话", model.connected && !model.busy) {
+                if (!empty && !phoneOverview) TextButton(onClick = { projectsOpen = true }) { Text("任务") }
+                if (!firstRun && ((model.localExecution && model.runtimeEnvironment == "debian") || model.remoteWorkbench != null)) ActionIcon(R.drawable.ic_history, "恢复最近对话", model.connected && !model.busy) {
                     allHistoryProjects = true
                     showHistory = true
-                    model.refreshHistory(allProjects = true)
                 }
-                TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起配置" else "配置任务") }
+                if (!empty) TextButton(onClick = { if (expanded) expanded = false else prepareTask(null) }) { Text(if (!expanded) "新建任务" else if (phoneOverview) "返回列表" else "收起") }
             }
-            if (expanded) Column(Modifier.fillMaxWidth().heightIn(max = configHeight).verticalScroll(taskScroll).padding(horizontal = 18.dp)) {
+            if (firstRun) {
+                BoxWithConstraints(Modifier.fillMaxWidth().padding(16.dp)) {
+                    if (maxWidth >= 568.dp) {
+                        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                            FirstRunChoice(false, Modifier.weight(1f).fillMaxHeight(), changePage)
+                            FirstRunChoice(true, Modifier.weight(1f).fillMaxHeight(), changePage)
+                        }
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            FirstRunChoice(false, Modifier.fillMaxWidth(), changePage)
+                            FirstRunChoice(true, Modifier.fillMaxWidth(), changePage)
+                        }
+                    }
+                }
+            } else if (empty || expanded) Column(Modifier.fillMaxWidth()
+                .then(when {
+                    empty -> Modifier
+                    phoneOverview -> Modifier.weight(1f).verticalScroll(taskScroll)
+                    else -> Modifier.heightIn(max = configHeight).verticalScroll(taskScroll)
+                })
+                .padding(horizontal = 18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 ChoiceField("执行位置", model.executionName, Modifier.fillMaxWidth(),
                     (if (model.localAgentSupported) listOf("local-debian" to "手机本地 · Debian") else listOf("local-shell" to "手机本地 · Shell")) +
                         (if (model.vmSupported) listOf("local-vm" to "手机本地 · Linux VM") else emptyList()) +
-                        model.sshTargets.map { it.id to "SSH · ${it.name}" },
+                        model.sshTargets.map { it.id to it.label },
                     model::selectExecutionLocation)
                 if (!model.localExecution) {
                     Spacer(Modifier.height(8.dp))
-                    RemoteWorkbenchPanel(model) { all ->
-                        allHistoryProjects = all; showHistory = true; model.refreshHistory(all)
+                    if (!model.connected) {
+                        Text("先连接手机上的 Termux，远程使用不需要安装 Debian 或虚拟机。")
+                        Button(onClick = { changePage(3) }, modifier = Modifier.fillMaxWidth()) { Text("准备远程连接") }
+                    } else RemoteWorkbenchPanel(model) { all ->
+                        allHistoryProjects = all; showHistory = true
                     }
                 } else {
-                Spacer(Modifier.height(8.dp))
-                if (!model.localAgentSupported) Text("Termux 架构 ${model.deviceArchitecture} 没有可用的本地 Agent CLI；工作台仍可运行 Shell，并通过 SSH 连接电脑执行 Agent。",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    ChoiceField("调用配置", model.profile?.name ?: "添加调用配置", Modifier.weight(1f), model.profiles.map { it.id to it.name }, model::chooseProfile) { changePage(1) }
-                    ClientSelector(model.options.client, agentClients.keys) { model.updateOptions(model.options.copy(client = it)) }
-                }
-                Spacer(Modifier.height(8.dp))
-                OutlinedButton(onClick = { if (model.profile == null) changePage(1) else selectModel = true }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp)) {
-                    Text(model.options.model.ifBlank { "选择模型或手动填写 ID" }, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    Text("⌄")
-                }
-                if (model.options.client == "agy" && model.profile != null) {
-                    val protocols = listOf("openai" to "OpenAI Chat Completions", "genai" to "Gemini GenerateContent")
-                    ChoiceField("网关协议", protocols.first { it.first == model.agyProtocol }.second,
-                        Modifier.fillMaxWidth(), protocols, model::chooseAgyProtocol)
-                }
-                OutlinedTextField(value = model.options.workspace, onValueChange = { model.updateOptions(model.options.copy(workspace = it)) }, label = { Text("手机项目目录") }, singleLine = true,
-                    modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) model.terminalFocusChanged("", true) })
-                ReasoningEffortSlider(model.startupReasoningEffort, model::setStartupReasoningEffort, "启动默认思考强度", model.startupEffortOptions)
-                Text("按客户端、调用配置和模型分别保存；当前会话使用终端旁的入口调整。", style = MaterialTheme.typography.labelSmall)
-                if (model.options.client == "codex" && model.runtimeEnvironment == "debian") Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = model.options.codexCompatibility, onCheckedChange = { enabled ->
-                        if (enabled) confirmCompatibility = true else model.updateOptions(model.options.copy(codexCompatibility = false))
-                    })
-                    Text("Codex 命令兼容模式（关闭 Linux 沙箱，保留按需审批）", style = MaterialTheme.typography.labelSmall)
-                }
-                Spacer(Modifier.height(8.dp))
-                val supportsNewChat = supportsChat(model.options.client, model.options.mode)
-                if (supportsNewChat) ChatLaunchChoice(model.newLocalChat) { model.newLocalChat = it }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    val inVm = model.runtimeEnvironment == "vm"
-                    val modes = if (inVm) listOf("new" to "新会话", "continue" to "恢复 VM 当前配置的最近对话",
-                        "resume" to "在 VM 终端选择对话") else
-                        listOf("new" to "新会话", "continue" to "恢复最近对话", "resume" to "从历史创建分支")
-                    ChoiceField("会话", modes.firstOrNull { it.first == model.options.mode }?.second ?: "新会话",
-                        Modifier.weight(1f), modes, { mode ->
-                            when {
-                                inVm || mode == "new" -> model.updateOptions(model.options.copy(mode = mode))
-                                mode == "continue" -> model.restoreRecentInProject()
-                                else -> {
-                                    allHistoryProjects = false
-                                    showHistory = true
-                                    model.refreshHistory()
-                                }
-                            }
-                        })
-                    Button(onClick = { if (model.options.mode == "new") model.launch(chat = supportsNewChat && model.newLocalChat) else confirmResume = true },
-                        enabled = model.connected && !model.busy && model.localAgentSupported,
-                        modifier = Modifier.height(56.dp)) {
-                        Text(if (supportsNewChat && model.newLocalChat) "新建对话" else if (!inVm && model.options.mode == "resume") "启动分支" else "启动 Agent")
+                    if (!model.localAgentSupported) Text("Termux 架构 ${model.deviceArchitecture} 没有可用的本地 Agent CLI；工作台仍可运行 Shell，并通过 SSH 连接电脑执行 Agent。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    OutlinedTextField(value = model.options.workspace, onValueChange = { model.updateOptions(model.options.copy(workspace = it)) }, label = { Text("手机项目目录") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) model.terminalFocusChanged("", true) })
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("客户端 · ${clientLabel(model.options.client)}", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                        ClientSelector(model.options.client, agentClients.keys) { model.updateOptions(model.options.copy(client = it)) }
                     }
-                }
-                Text(if (model.runtimeEnvironment == "vm") "Agent 在完整 Linux VM 中执行，模型请求发往所选网关；VM 内可运行 Docker 和系统级任务。首次启动可能需要等待虚拟机就绪。"
-                    else "Agent 在手机 Debian 中执行，模型请求发往所选网关。首次启动可能需要选择主题并确认 API Key。",
-                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 9.dp))
+                    ChoiceField("调用配置", model.profile?.name ?: "添加调用配置", Modifier.fillMaxWidth(), model.profiles.map { it.id to it.name }, model::chooseProfile) { changePage(1) }
+                    OutlinedButton(onClick = { if (model.profile == null) changePage(1) else selectModel = true }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp)) {
+                        Text(model.options.model.ifBlank { "选择模型或手动填写 ID" }, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        Text("⌄")
+                    }
+                    if (model.options.client == "agy" && model.profile != null) {
+                        val protocols = listOf("openai" to "OpenAI Chat Completions", "genai" to "Gemini GenerateContent")
+                        ChoiceField("网关协议", protocols.first { it.first == model.agyProtocol }.second,
+                            Modifier.fillMaxWidth(), protocols, model::chooseAgyProtocol)
+                    }
+                    val supportsNewChat = supportsChat(model.options.client, model.options.mode)
+                    if (supportsNewChat) ChatLaunchChoice(model.newLocalChat) { model.newLocalChat = it }
+                    val inVm = model.runtimeEnvironment == "vm"
+                    if (inVm) {
+                        val modes = listOf("new" to "新会话", "continue" to "恢复 VM 最近对话", "resume" to "在 VM 终端选择对话")
+                        ChoiceField("会话", modes.firstOrNull { it.first == model.options.mode }?.second ?: "新会话", Modifier.fillMaxWidth(), modes,
+                            { model.updateOptions(model.options.copy(mode = it)) })
+                    } else if (model.options.mode == "resume") {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("分支 · ${model.selectedHistory?.title.orEmpty()}", Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            TextButton(onClick = { model.updateOptions(model.options.copy(mode = "new")) }) { Text("取消分支") }
+                        }
+                    }
+                    val ready = model.connected && model.localAgentSupported && (if (inVm) model.vmInstalled else model.debianInstalled)
+                    val action = localTaskAction(ready, model.profile != null, model.options)
+                    Button(onClick = {
+                        when (action) {
+                            TaskAction.Environment -> changePage(2)
+                            TaskAction.Profile -> changePage(1)
+                            TaskAction.Model -> selectModel = true
+                            TaskAction.Directory -> Unit
+                            TaskAction.Confirm -> confirmResume = true
+                            TaskAction.Start -> model.launch(chat = supportsNewChat && model.newLocalChat)
+                        }
+                    }, enabled = !model.busy && action != TaskAction.Directory,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                        Text(when (action) {
+                            TaskAction.Environment -> "设置运行环境"
+                            TaskAction.Profile -> "选择调用配置"
+                            TaskAction.Model -> "选择模型"
+                            TaskAction.Directory -> "请填写项目目录"
+                            TaskAction.Confirm -> if (inVm) "恢复 VM 对话" else "启动分支"
+                            TaskAction.Start -> if (supportsNewChat && model.newLocalChat) "新建对话" else "启动 ${clientLabel(model.options.client)} 终端"
+                        })
+                    }
+                    if (!inVm && model.options.mode == "new") Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val canResume = ready && !model.busy && model.options.workspace.isNotBlank()
+                        OutlinedButton(onClick = model::restoreRecentInProject, enabled = canResume, modifier = Modifier.weight(1f)) { Text("继续最近") }
+                        OutlinedButton(onClick = { allHistoryProjects = false; showHistory = true }, enabled = canResume, modifier = Modifier.weight(1f)) { Text("创建分支") }
+                    }
+                    TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "收起高级设置" else "高级设置 · 思考强度与兼容性") }
+                    if (advanced) {
+                        ReasoningEffortSlider(model.startupReasoningEffort, model::setStartupReasoningEffort, "启动默认思考强度", model.startupEffortOptions)
+                        Text("按客户端、调用配置和模型分别保存；当前会话使用终端旁的入口调整。", style = MaterialTheme.typography.labelSmall)
+                        if (model.options.client == "codex" && model.runtimeEnvironment == "debian") Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = model.options.codexCompatibility, onCheckedChange = { enabled ->
+                                if (enabled) confirmCompatibility = true else model.updateOptions(model.options.copy(codexCompatibility = false))
+                            })
+                            Text("Codex 命令兼容模式（关闭 Linux 沙箱，保留按需审批）", style = MaterialTheme.typography.labelSmall)
+                        }
+                        Text(if (model.runtimeEnvironment == "vm") "Agent 在完整 Linux VM 中执行，模型请求发往所选网关；VM 内可运行 Docker 和系统级任务。首次启动可能需要等待虚拟机就绪。"
+                            else "Agent 在手机 Debian 中执行，模型请求发往所选网关。首次启动可能需要选择主题并确认 API Key。",
+                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 9.dp))
+                    }
                 }
             }
         }
         if (sessions.isEmpty()) {
-            Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(if (model.localExecution) "打开本地终端" else "接续电脑会话", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-                Text(if (model.localExecution) "连接 Termux 可打开 Shell；选择调用配置和模型可启动 Agent。" else "连接后可接续运行中的会话，或使用电脑配置启动 Agent。",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (model.localExecution) {
-                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (model.localExecution && model.connected) {
+                Text("打开本地终端", Modifier.padding(horizontal = 18.dp), style = MaterialTheme.typography.titleMedium)
+                    Row(Modifier.padding(horizontal = 16.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (model.connected && model.debianInstalled) {
                             Button(onClick = { model.launch(shell = true, shellKind = "debian") }) { Text("打开 Debian Shell") }
-                        } else {
-                            Button(onClick = { changePage(2) }) { Text("设置运行环境") }
                         }
                         if (model.connected && model.vmInstalled && model.vmSupported) {
                             OutlinedButton(onClick = { model.launch(shell = true, shellKind = "vm") }) { Text("打开 Linux VM Shell") }
                         }
                         if (model.connected) TextButton(onClick = { model.launch(shell = true, shellKind = "termux") }) { Text("Termux Shell") }
                     }
-                } else {
-                    Button(onClick = { if (model.connected) model.connectRemote() else changePage(2) }) { Text(if (!model.connected) "设置运行环境" else "连接电脑工作台") }
-                }
             }
         } else {
-            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            if (phoneOverview) {
+                if (!expanded) TaskList(model, Modifier.weight(1f), ::switchTask, prepareTask, close = { closeTabPending = it })
+            } else BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 // IME height changes must not tear down the second terminal.
                 val canSplit = tablet && maxWidth >= 760.dp && sessions.count { !it.isChat } >= 2 && selectedSession?.isChat != true
                 Column(Modifier.fillMaxSize()) {
@@ -336,7 +426,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                         Text(if (model.localExecution) usageCompact(model.usage) else "电脑用量见桌面工作台", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                         if (model.localExecution) {
                             Box {
-                                TextButton(onClick = { newTerminalMenu = true }, enabled = model.connected && !model.busy) { Text("＋ 终端") }
+                                TextButton(onClick = { newTerminalMenu = true }, enabled = model.connected && !model.busy) { Text("＋ Shell") }
                                 DropdownMenu(expanded = newTerminalMenu, onDismissRequest = { newTerminalMenu = false }) {
                                     DropdownMenuItem(text = { Text("Debian Shell") }, onClick = {
                                         newTerminalMenu = false
@@ -395,12 +485,8 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                             }
                         }
                     }
-                    TerminalSessionTabs(sessions, selectedSession?.id.orEmpty(), onSelect = { id ->
-                        val previous = model.selectedSession
-                        model.selectedSession = id
-                        if (sessions.any { it.id == id && it.isChat }) showChat()
-                        if (splitEnabled && splitOtherSessionId == id) splitOtherSessionId = previous
-                    }, onClose = { closeTabPending = it }, onMove = model::moveSession)
+                    TerminalSessionTabs(sessions, selectedSession?.id.orEmpty(), onSelect = ::switchTask,
+                        onClose = { closeTabPending = it }, onMove = model::moveSession)
                     val primary = selectedSession ?: sessions.first()
                     val secondary = sessions.firstOrNull { !it.isChat && it.id == splitOtherSessionId && it.id != primary.id }
                     if (primary.isChat) {
@@ -444,6 +530,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
         )
     }
     if (selectModel) ModelPicker(model, onDismiss = { selectModel = false })
+    if (projectsOpen) TaskSheet(model, dismiss = { projectsOpen = false }, select = ::switchTask, prepare = prepareTask)
     if (showHistory) HistoryPicker(model, allHistoryProjects, onDismiss = { showHistory = false }, onSelect = {
         showHistory = false
         if (allHistoryProjects) model.restoreOriginal(it)
@@ -703,7 +790,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).navigationBarsPadding()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("选择模型", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-                IconButton(onClick = model::refreshModels, enabled = !model.loadingModels) { Icon(Icons.Outlined.Refresh, "刷新模型") }
+                IconButton(onClick = { model.refreshModels() }, enabled = !model.loadingModels) { Icon(Icons.Outlined.Refresh, "刷新模型") }
             }
             OutlinedTextField(query, { query = it }, singleLine = true, label = { Text("搜索模型或输入模型 ID") }, modifier = Modifier.fillMaxWidth())
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -728,6 +815,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
 
 @Composable private fun ProfilesScreen(model: WorkbenchModel) {
     var adding by remember { mutableStateOf(false) }
+    var rotating by remember { mutableStateOf<KeyProfile?>(null) }
     var editingConnection by remember { mutableStateOf<KeyProfile?>(null) }
     var removing by remember { mutableStateOf<KeyProfile?>(null) }
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
@@ -749,10 +837,10 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
                         Text(profile.gateway, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         if(profile.modelCatalogUrl.isNotBlank()) Text("模型目录：" + profile.modelCatalogUrl, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text("${profile.models.size} 个缓存模型 · ${profile.favorites.size} 个收藏", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 8.dp))
-                        Row {
-                            TextButton(onClick = { model.chooseProfile(profile.id); model.refreshModels() }, enabled = !model.loadingModels) { Text("刷新模型") }
+                        Row(Modifier.horizontalScroll(rememberScrollState())) {
+                            TextButton(onClick = { model.refreshModels(profile.id) }, enabled = !model.loadingModels) { Text("刷新模型") }
                             TextButton(onClick = { editingConnection = profile }, enabled = !model.busy) { Text("连接设置") }
-                            Spacer(Modifier.weight(1f))
+                            TextButton(onClick = { rotating = profile }, enabled = !model.busy) { Text("更换 Key") }
                             TextButton(onClick = { removing = profile }) { Text("删除", color = MaterialTheme.colorScheme.error) }
                         }
                     }
@@ -762,10 +850,48 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
             item { Spacer(Modifier.height(16.dp)) }
         }
     }
+    rotating?.let { profile ->
+        var replacement by remember(profile.id) { mutableStateOf("") }
+        AlertDialog(onDismissRequest = { if (!model.busy) rotating = null }, title = { Text("更换 Key · ${profile.name}") }, text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(profile.gateway)
+                Text("只替换本机加密凭据，不更改网关或发起请求。已运行终端继续使用原配置。")
+                OutlinedTextField(replacement, { replacement = it }, label = { Text("新调用 Key") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
+                if (model.error.isNotBlank()) Text(model.error, color = MaterialTheme.colorScheme.error)
+            }
+        }, confirmButton = { TextButton(enabled = !model.busy && replacement.isNotBlank(), onClick = {
+            model.replaceProfileKey(profile, replacement) { replacement = ""; rotating = null }
+        }) { Text("确认更换") } }, dismissButton = { TextButton(enabled = !model.busy, onClick = { rotating = null }) { Text("取消") } })
+    }
     if (adding) AddProfileDialog(model) { adding = false }
     editingConnection?.let { profile -> AddProfileDialog(model, profile) { editingConnection = null } }
     removing?.let { profile -> AlertDialog(onDismissRequest = { removing = null }, title = { Text("删除调用配置？") }, text = { Text("将删除本机保存的“${profile.name}”及加密 Key。已启动的终端继续使用启动时的配置。") },
         confirmButton = { TextButton(onClick = { model.removeProfile(profile.id); removing = null }) { Text("删除") } }, dismissButton = { TextButton(onClick = { removing = null }) { Text("取消") } }) }
+}
+
+// Size the dialog against its own window's IME insets. Only the form scrolls.
+@Composable private fun EditorDialog(
+    onDismissRequest: () -> Unit, title: String, text: @Composable () -> Unit,
+    confirmButton: @Composable () -> Unit, dismissButton: @Composable () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismissRequest,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        Surface(
+            modifier = Modifier.safeDrawingPadding().padding(horizontal = 12.dp, vertical = 8.dp)
+                .widthIn(max = 480.dp).fillMaxWidth(),
+            shape = MaterialTheme.shapes.extraLarge, tonalElevation = 6.dp,
+        ) {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(vertical = 8.dp))
+                Box(Modifier.weight(1f, fill = false)) { text() }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    dismissButton()
+                    confirmButton()
+                }
+            }
+        }
+    }
 }
 
 @Composable private fun AddProfileDialog(model: WorkbenchModel, profile: KeyProfile? = null, dismiss: () -> Unit) {
@@ -774,16 +900,16 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
     var catalogUrl by remember { mutableStateOf(profile?.modelCatalogUrl.orEmpty()) }
     var validate by remember { mutableStateOf(true) }
     var allowInsecureLan by remember { mutableStateOf(profile?.allowInsecureLan ?: false) }
-    AlertDialog(onDismissRequest = { if (!model.busy) dismiss() }, title = { Text(if(profile == null) "添加调用配置" else "连接设置 · " + profile.name) }, text = {
+    EditorDialog(onDismissRequest = { if (!model.busy) dismiss() }, title = if(profile == null) "添加调用配置" else "连接设置 · " + profile.name, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-            if(profile == null) OutlinedTextField(name, { name = it }, label = { Text("配置名称") }, singleLine = true)
-            OutlinedTextField(gateway, { gateway = it }, label = { Text("调用 API 基础地址（可含路径）") }, singleLine = true)
+            OutlinedTextField(name, { name = it }, modifier = Modifier.fillMaxWidth(), label = { Text("配置名称") }, singleLine = true)
+            OutlinedTextField(gateway, { gateway = it }, modifier = Modifier.fillMaxWidth(), label = { Text("调用 API 基础地址（可含路径）") }, singleLine = true)
             Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(sharedCatalog, { sharedCatalog = it }); Text("模型目录与调用共用地址", style = MaterialTheme.typography.bodySmall) }
             if(!sharedCatalog) {
-                OutlinedTextField(catalogUrl, { catalogUrl = it }, label = { Text("模型目录完整 URL") }, placeholder = { Text("https://服务商/api/paas/v4/models") }, singleLine = true)
+                OutlinedTextField(catalogUrl, { catalogUrl = it }, modifier = Modifier.fillMaxWidth(), label = { Text("模型目录完整 URL") }, placeholder = { Text("https://服务商/api/paas/v4/models") }, singleLine = true)
                 Text("只向此地址读取模型列表，使用同一把调用 Key；请填写服务商可信地址。推理仍使用调用地址。", style = MaterialTheme.typography.labelSmall)
             }
-            if(profile == null) OutlinedTextField(key, { key = it }, label = { Text("网关签发的调用 Key") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
+            if(profile == null) OutlinedTextField(key, { key = it }, modifier = Modifier.fillMaxWidth(), label = { Text("网关签发的调用 Key") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
             else Text("保留已有 Key、收藏与对话历史。已运行终端继续使用原配置。", style = MaterialTheme.typography.labelSmall)
             Text("127.0.0.1 指这部手机。电脑上的本机网关需要另外提供可访问地址或安全隧道。", style = MaterialTheme.typography.labelSmall)
             Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(validate, { validate = it }); Text("保存时读取模型列表", style = MaterialTheme.typography.bodySmall) }
@@ -794,7 +920,7 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
     }, confirmButton = { TextButton(onClick = {
         val catalog = if(sharedCatalog) "" else catalogUrl
         if(profile == null) model.saveProfile(name, gateway, key, validate, allowInsecureLan, catalog) { key = ""; dismiss() }
-        else model.updateProfileConnection(profile.id, gateway, catalog, validate, allowInsecureLan, dismiss)
+        else model.updateProfileConnection(profile.id, name, gateway, catalog, validate, allowInsecureLan, dismiss)
     }, enabled = !model.busy && name.isNotBlank() && (profile != null || key.isNotBlank()) && (sharedCatalog || catalogUrl.isNotBlank())) { Text(if (model.busy) "保存中…" else "保存") } },
         dismissButton = { TextButton(onClick = { key = ""; dismiss() }, enabled = !model.busy) { Text("取消") } })
 }
@@ -805,135 +931,166 @@ grep -qxF 'allow-external-apps=true' ~/.termux/termux.properties 2>/dev/null || 
 termux-reload-settings
 """.trimIndent()
 
-@Composable private fun EnvironmentScreen(model: WorkbenchModel, requestPermission: () -> Unit, changeToWorkspace: () -> Unit) {
+@Composable private fun EnvironmentScreen(model: WorkbenchModel, requestPermission: () -> Unit,
+    remote: Boolean, selectRemote: (Boolean) -> Unit, openTarget: () -> Unit, changeToWorkspace: () -> Unit) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val refreshed = model.environmentRevision
-    val version = model.termux.version()
+    val version = remember(refreshed) { model.termux.version() }
     val termuxApk = termuxApkUrl(Build.SUPPORTED_ABIS)
-    var addingComputer by remember { mutableStateOf(false) }
+    var addingComputer by rememberSaveable { mutableStateOf(false) }
+    var scanOnOpen by rememberSaveable { mutableStateOf(false) }
     var removingComputer by remember { mutableStateOf<SshTarget?>(null) }
     LaunchedEffect(model.connected) {
         if (model.connected && !model.runtimeEnvironmentsKnown && model.termux.permitted()) model.connect()
     }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text("手机本地运行", style = MaterialTheme.typography.headlineSmall)
-        Text("可分别保留 Debian 与完整 Linux VM，并在工作区为新 Agent 选择执行位置。Debian 开销较低；VM 可运行所选 Agent、Docker 和 Linux 系统任务。", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("1 · 安装并打开 Termux", fontWeight = FontWeight.SemiBold)
-            Text(if (version == null) "尚未检测到 Termux" else "已安装：$version", style = MaterialTheme.typography.bodyMedium)
-            Text("候选推荐 v0.118.3 · 官方 GitHub 稳定版，下载链接按本机 ABI 匹配。已有环境先保留，主程序与插件保持同源。", style = MaterialTheme.typography.bodySmall)
-            Row {
-                TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(termuxApk ?: TERMUX_RELEASE))) }) {
-                    Text(if (termuxApk == null) "选择兼容版本" else "下载匹配版本")
+    val stage = setupStage(version != null, model.termux.permitted(), model.connected)
+    val scroll = rememberScrollState()
+    LaunchedEffect(remote) { scroll.scrollTo(0) }
+    Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(selected = !remote, onClick = { selectRemote(false) }, label = { Text("手机本地") })
+            FilterChip(selected = remote, onClick = { selectRemote(true) }, label = { Text("电脑与服务器") })
+        }
+        if (remote) {
+            Text("接续电脑或在服务器运行", style = MaterialTheme.typography.titleLarge)
+            Text("可以先保存设备。连接时只需要 Termux，不需要安装手机端 Agent。", style = MaterialTheme.typography.bodySmall)
+            Button(onClick = { scanOnOpen = true; addingComputer = true }, modifier = Modifier.fillMaxWidth()) { Text("扫码接续电脑") }
+            OutlinedButton(onClick = { scanOnOpen = false; addingComputer = true }, modifier = Modifier.fillMaxWidth()) { Text("粘贴连接码 / 添加 SSH 服务器") }
+        }
+        if (stage == SetupStage.Install) {
+            OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("1 · 安装并打开 Termux", fontWeight = FontWeight.SemiBold)
+                Text(if (version == null) "尚未检测到 Termux" else "已安装：$version", style = MaterialTheme.typography.bodyMedium)
+                Text("安装后先打开一次，等待初始化完成，再返回这里。", style = MaterialTheme.typography.bodySmall)
+                Row {
+                    TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(termuxApk ?: TERMUX_RELEASE))) }) {
+                        Text(if (termuxApk == null) "选择兼容版本" else "下载匹配版本")
+                    }
+                    TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TERMUX_RELEASE))) }) { Text("官方发布页") }
                 }
-                TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TERMUX_RELEASE))) }) { Text("官方发布页") }
-                if (version != null) TextButton(onClick = { context.packageManager.getLaunchIntentForPackage("com.termux")?.let(context::startActivity) }) { Text("打开 Termux") }
-            }
-        } }
-        OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("2 · 首次允许工作台连接", fontWeight = FontWeight.SemiBold)
-            Text("只需在 Termux 设置一次外部命令开关，再回到工作台授权。Python 和其他工具由下一步自动准备。已有开关无需重复执行。", style = MaterialTheme.typography.bodySmall)
-            Text(setupCommand, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-            TextButton(onClick = { clipboard.setText(AnnotatedString(setupCommand)); model.message("已复制环境准备命令") }) { Text("复制准备命令") }
-        } }
-        OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("3 · 选择要安装或检查的环境", fontWeight = FontWeight.SemiBold)
-            Row(verticalAlignment = Alignment.Top) {
-                RadioButton(selected = model.runtimeEnvironment == "debian", onClick = { model.selectRuntimeEnvironment("debian") })
-                Column(Modifier.weight(1f).clickable { model.selectRuntimeEnvironment("debian") }.padding(top = 10.dp)) {
-                    Text("Debian 轻量环境 · ${if (model.debianInstalled) "已安装" else "可选安装"}", fontWeight = FontWeight.Medium)
-                    Text(if (model.localAgentSupported) "用于所选 Agent、Git、编译和普通测试。共享 Android 内核，开销较低；不能在其中启动 Docker，也不具备系统级 root 权限。"
-                        else "Termux 架构 ${model.deviceArchitecture} 没有匹配的官方本地 Agent CLI；仍可打开 Shell，或通过 SSH 电脑运行 Agent。",
-                        style = MaterialTheme.typography.bodySmall)
+            } }
+        } else if (stage != SetupStage.Ready) {
+            OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("连接 Termux", fontWeight = FontWeight.SemiBold)
+                Text("首次使用：复制下面的命令，在 Termux 中粘贴并按回车，再回到这里。已设置过可直接连接。", style = MaterialTheme.typography.bodySmall)
+                Text(setupCommand, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                OutlinedButton(onClick = {
+                    clipboard.setText(AnnotatedString(setupCommand))
+                    val intent = context.packageManager.getLaunchIntentForPackage("com.termux")
+                    if (intent != null) context.startActivity(intent) else model.message("命令已复制，请手动打开 Termux")
+                }) { Text("复制命令并打开 Termux") }
+                Button(onClick = { if (stage == SetupStage.Permission) requestPermission() else model.connect() },
+                    enabled = !model.busy, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (model.busy) "连接中…" else if (stage == SetupStage.Permission) "授权并连接" else "连接 Termux")
+                }
+            } }
+        } else {
+            Text("Termux 已连接", color = MaterialTheme.colorScheme.primary)
+        }
+        if (!remote && stage == SetupStage.Ready) {
+            val vm = model.runtimeEnvironment == "vm"
+            val available = if (vm) model.vmInstalled && model.vmSupported else model.debianInstalled && model.localAgentSupported
+            if (available) {
+                Button(onClick = {
+                    if (!model.localExecution) model.selectExecutionLocation(if (vm) "local-vm" else "local-debian")
+                    openTarget()
+                }, enabled = !model.busy, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (vm) "使用 Linux VM 新建任务" else "使用 Debian 新建任务")
                 }
             }
-            HorizontalDivider()
-            Row(verticalAlignment = Alignment.Top) {
-                RadioButton(selected = model.runtimeEnvironment == "vm", onClick = { model.selectRuntimeEnvironment("vm") }, enabled = model.vmSupported)
-                Column(Modifier.weight(1f).then(if (model.vmSupported) Modifier.clickable { model.selectRuntimeEnvironment("vm") } else Modifier).padding(top = 10.dp)) {
-                    Text("完整 Linux 虚拟机 · ${if (model.vmInstalled) "已安装" else "可选安装"}", fontWeight = FontWeight.Medium)
-                    Text("Alpine + Docker，可选装 Agent，独立 Linux 内核与虚拟机内 root。VM 中 Codex 可在虚拟机内安装依赖、管理 Docker 和系统文件；这不会获得 Android root。适合容器、数据库和系统测试；可用时启用 KVM，否则软件模拟较慢。运行时分配 1.5 GB 内存，12 GB 磁盘按实际写入占用。", style = MaterialTheme.typography.bodySmall)
-                    Text(if (model.vmSupported) "支持 64 位 ARM64 与 x86_64。安装和拉取容器镜像需联网，已下载的镜像可离线运行。虚拟机按需启动。"
-                        else "当前 Termux ABI (${model.vmArchitecture}) 不支持完整 Linux VM。可继续使用 Termux Shell，或通过 SSH 连接电脑运行完整环境。",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("选择手机运行环境", fontWeight = FontWeight.SemiBold)
+                Row(verticalAlignment = Alignment.Top) {
+                    RadioButton(selected = model.runtimeEnvironment == "debian", onClick = { model.selectRuntimeEnvironment("debian") })
+                    Column(Modifier.weight(1f).clickable { model.selectRuntimeEnvironment("debian") }.padding(top = 10.dp)) {
+                        Text("Debian 轻量环境 · ${if (model.debianInstalled) "已安装" else "可选安装"}", fontWeight = FontWeight.Medium)
+                        Text(if (model.localAgentSupported) "用于所选 Agent、Git、编译和普通测试。共享 Android 内核，开销较低；不能在其中启动 Docker，也不具备系统级 root 权限。"
+                            else "Termux 架构 ${model.deviceArchitecture} 没有匹配的官方本地 Agent CLI；仍可打开 Shell，或通过 SSH 电脑运行 Agent。",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
                 }
-            }
-            Text("要安装或检查的客户端", style = MaterialTheme.typography.titleSmall)
-            Column {
-                agentClients.forEach { (id, label) ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = id in model.installClients, enabled = !model.runtimeInstalling && !model.busy,
-                            onCheckedChange = { checked -> model.installClients = if (checked) model.installClients + id else model.installClients - id })
-                        Text(label, Modifier.weight(1f))
-                        if (model.runtimeInstallEnvironment == model.runtimeEnvironment) {
-                            model.runtimeClientSteps[id]?.let { step ->
-                                Text(step, style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                HorizontalDivider()
+                Row(verticalAlignment = Alignment.Top) {
+                    RadioButton(selected = model.runtimeEnvironment == "vm", onClick = { model.selectRuntimeEnvironment("vm") }, enabled = model.vmSupported)
+                    Column(Modifier.weight(1f).then(if (model.vmSupported) Modifier.clickable { model.selectRuntimeEnvironment("vm") } else Modifier).padding(top = 10.dp)) {
+                        Text("完整 Linux 虚拟机 · ${if (model.vmInstalled) "已安装" else "可选安装"}", fontWeight = FontWeight.Medium)
+                        Text("Alpine + Docker，可选装 Agent，独立 Linux 内核与虚拟机内 root。VM 中 Codex 可在虚拟机内安装依赖、管理 Docker 和系统文件；这不会获得 Android root。适合容器、数据库和系统测试；可用时启用 KVM，否则软件模拟较慢。运行时分配 1.5 GB 内存，12 GB 磁盘按实际写入占用。", style = MaterialTheme.typography.bodySmall)
+                        Text(if (model.vmSupported) "支持 64 位 ARM64 与 x86_64。安装和拉取容器镜像需联网，已下载的镜像可离线运行。虚拟机按需启动。"
+                            else "当前 Termux ABI (${model.vmArchitecture}) 不支持完整 Linux VM。可继续使用 Termux Shell，或通过 SSH 连接电脑运行完整环境。",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Text("要安装或检查的客户端", style = MaterialTheme.typography.titleSmall)
+                Column {
+                    agentClients.forEach { (id, label) ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = id in model.installClients, enabled = !model.runtimeInstalling && !model.busy,
+                                onCheckedChange = { checked -> model.installClients = if (checked) model.installClients + id else model.installClients - id })
+                            Text(label, Modifier.weight(1f))
+                            if (model.runtimeInstallEnvironment == model.runtimeEnvironment) {
+                                model.runtimeClientSteps[id]?.let { step ->
+                                    Text(step, style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
                         }
                     }
                 }
-            }
-            Text(if (model.termux.permitted()) "Termux 执行权限已授予" else "需要授予工作台 Termux 执行权限", style = MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = requestPermission, enabled = version != null && !model.termux.permitted()) { Text("授权") }
+                if (!vm && model.installClients.isEmpty()) Text("请至少选择一个客户端。")
                 Button(onClick = model::installRuntime, enabled = version != null && model.termux.permitted() && !model.busy && !model.runtimeInstalling &&
                     (if (model.runtimeEnvironment == "vm") model.vmSupported else model.localAgentSupported && model.installClients.isNotEmpty())) {
                     Text(if (model.busy || model.runtimeInstalling) "准备中…" else if (model.runtimeEnvironment == "vm") "安装 / 检查 Linux VM" else "安装 / 检查 Debian")
                 }
-            }
-            Text(model.runtimeStage, style = MaterialTheme.typography.bodyMedium)
-            if (model.busy || model.runtimeInstalling) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (model.runtimeLog.isNotBlank()) {
-                var showLog by remember { mutableStateOf(false) }
-                TextButton(onClick = { showLog = !showLog }) { Text(if (showLog) "收起安装日志" else "查看安装日志") }
-                if (showLog) Text(model.runtimeLog.takeLast(7000), fontFamily = FontFamily.Monospace, fontSize = 11.sp,
-                    modifier = Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()))
-            }
-            Text("仅处理所选环境，不删除另一套环境或现有项目，不调用模型。可按需安装 Codex、Claude 和 Antigravity；工作区可选择 Agent 在 Debian 或 Linux VM 中启动。已有终端保持原环境。", style = MaterialTheme.typography.bodySmall)
-            TextButton(onClick = model::connect, enabled = !model.busy) { Text("仅连接终端桥接") }
-        } }
-        if (model.vmInstalled) OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Linux 虚拟机 · ${when (model.vmState) { "running" -> "进程运行中"; "installing" -> "正在安装"; else -> "已停止" }}", fontWeight = FontWeight.SemiBold)
-            Text(if (model.vmSupported) "Linux VM 可运行所选 Agent、Docker 和完整系统任务；${if (model.vmAcceleration == "kvm") "KVM 硬件加速可用" else "当前使用 QEMU 软件模拟"}。停止虚拟机会结束其中的 Agent、终端与容器进程，请先保存。"
-                else "此 VM 磁盘与当前 Termux 架构不匹配；可继续保留，停止操作仍可用。", style = MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (model.vmSupported) Button(onClick = { model.launch(shell = true, shellKind = "vm") { changeToWorkspace() } }, enabled = model.connected && !model.busy && !model.vmBusy && !model.runtimeInstalling) { Text("打开 Linux VM Shell") }
-                OutlinedButton(onClick = { model.controlVirtualMachine(if (model.vmState == "running") "stop" else "start") }, enabled = model.connected && !model.busy && !model.vmBusy && !model.runtimeInstalling && (model.vmSupported || model.vmState == "running")) {
-                    Text(if (model.vmBusy) "处理中…" else if (model.vmState == "running") "停止虚拟机" else "启动虚拟机")
+                Text(model.runtimeStage, style = MaterialTheme.typography.bodyMedium)
+                if (model.busy || model.runtimeInstalling) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (model.runtimeLog.isNotBlank()) {
+                    var showLog by remember { mutableStateOf(false) }
+                    TextButton(onClick = { showLog = !showLog }) { Text(if (showLog) "收起安装日志" else "查看安装日志") }
+                    if (showLog) Text(model.runtimeLog.takeLast(7000), fontFamily = FontFamily.Monospace, fontSize = 11.sp,
+                        modifier = Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()))
                 }
-            }
-            Text("Linux VM 中可用 /projects 访问手机项目目录；这里的 root 不会授予 Android 系统 root。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        } }
-        Text("桥接仅监听手机回环地址，最多同时运行 8 个终端。切后台暂停读取，回前台自动恢复原终端；临时连接失败会自动重试。Termux 被系统终止时任务仍会中断。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        HorizontalDivider()
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("SSH 电脑", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-            TextButton(onClick = { addingComputer = true }) { Text("添加电脑") }
-        }
-        Text("在电脑工作台打开「手机连接」，复制连接码到这里。接续只支持局域网；两端一起更换 Wi-Fi 后会自动寻找原电脑，保留配对。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        model.sshTargets.forEach { target ->
-            OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp)) {
-                Text(target.name, fontWeight = FontWeight.Medium)
-                Text(target.destination, style = MaterialTheme.typography.bodySmall)
-                Row {
-                    TextButton(enabled = !model.busy, onClick = {
-                        model.updateOptions(model.options.copy(executionId = target.id))
-                        model.launch(onOpened = changeToWorkspace)
-                    }) { Text("连接") }
-                    Spacer(Modifier.weight(1f))
-                    TextButton(enabled = !model.busy, onClick = { removingComputer = target }) { Text("移除") }
-                }
+                Text("仅处理所选环境，不删除另一套环境或现有项目，不调用模型。可按需安装 Codex、Claude 和 Antigravity；工作区可选择 Agent 在 Debian 或 Linux VM 中启动。已有终端保持原环境。", style = MaterialTheme.typography.bodySmall)
             } }
+            if (model.vmInstalled) OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Linux 虚拟机 · ${when (model.vmState) { "running" -> "进程运行中"; "installing" -> "正在安装"; else -> "已停止" }}", fontWeight = FontWeight.SemiBold)
+                Text(if (model.vmSupported) "Linux VM 可运行所选 Agent、Docker 和完整系统任务；${if (model.vmAcceleration == "kvm") "KVM 硬件加速可用" else "当前使用 QEMU 软件模拟"}。停止虚拟机会结束其中的 Agent、终端与容器进程，请先保存。"
+                    else "此 VM 磁盘与当前 Termux 架构不匹配；可继续保留，停止操作仍可用。", style = MaterialTheme.typography.bodySmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (model.vmSupported) Button(onClick = { model.launch(shell = true, shellKind = "vm") { changeToWorkspace() } }, enabled = model.connected && !model.busy && !model.vmBusy && !model.runtimeInstalling) { Text("打开 Linux VM Shell") }
+                    OutlinedButton(onClick = { model.controlVirtualMachine(if (model.vmState == "running") "stop" else "start") }, enabled = model.connected && !model.busy && !model.vmBusy && !model.runtimeInstalling && (model.vmSupported || model.vmState == "running")) {
+                        Text(if (model.vmBusy) "处理中…" else if (model.vmState == "running") "停止虚拟机" else "启动虚拟机")
+                    }
+                }
+                Text("Linux VM 中可用 /projects 访问手机项目目录；这里的 root 不会授予 Android 系统 root。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } }
+            Text("桥接仅监听手机回环地址，最多同时运行 8 个终端。切后台暂停读取，回前台自动恢复原终端；临时连接失败会自动重试。Termux 被系统终止时任务仍会中断。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Text("每次连接会打开一个新的远程 Shell。需要在断网后继续运行的任务可在电脑上使用 tmux。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        HorizontalDivider()
-        Text("环境选择建议", fontWeight = FontWeight.SemiBold)
-        Text("Debian 启动快、耗电较低；Linux VM 提供独立内核、虚拟机内 root 和 Docker，但 QEMU 软件模拟更慢。SSH 可联网借用电脑或服务器。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text("Android ${BuildConfig.RELEASE_VERSION} · $refreshed", style = MaterialTheme.typography.labelSmall)
+        if (remote && model.sshTargets.isNotEmpty()) {
+            Text("已保存的设备", style = MaterialTheme.typography.titleMedium)
+            model.sshTargets.forEach { target ->
+                OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp)) {
+                    Text(target.label, fontWeight = FontWeight.Medium)
+                    Text(target.destination, style = MaterialTheme.typography.bodySmall)
+                    Row {
+                        TextButton(enabled = !model.busy && stage == SetupStage.Ready, onClick = {
+                            if (model.sshTarget?.id != target.id) model.selectExecutionLocation(target.id)
+                            openTarget()
+                        }) { Text(if (target.platform.isEmpty()) "配置任务" else "进入工作区") }
+                        TextButton(enabled = !model.busy && stage == SetupStage.Ready, onClick = {
+                            if (model.sshTarget?.id != target.id) model.selectExecutionLocation(target.id)
+                            model.launch(shell = true, onOpened = changeToWorkspace)
+                        }) { Text("普通 SSH") }
+                        Spacer(Modifier.weight(1f))
+                        TextButton(enabled = !model.busy, onClick = { removingComputer = target }) { Text("移除") }
+                    }
+                } }
+            }
+            Text("普通 SSH 会新开一个终端，不会接管电脑上的已有任务。", style = MaterialTheme.typography.bodySmall)
+        }
+        Text("Android ${BuildConfig.RELEASE_VERSION}", style = MaterialTheme.typography.labelSmall)
     }
-    if (addingComputer) AddComputerDialog(model) { addingComputer = false }
+    if (addingComputer) AddComputerDialog(model, scanOnOpen, openTarget) { addingComputer = false }
     removingComputer?.let { target ->
         AlertDialog(
             onDismissRequest = { removingComputer = null },
@@ -946,7 +1103,7 @@ termux-reload-settings
     }
 }
 
-@Composable private fun AddComputerDialog(model: WorkbenchModel, dismiss: () -> Unit) {
+@Composable private fun AddComputerDialog(model: WorkbenchModel, scanOnOpen: Boolean, changeToWorkspace: () -> Unit, dismiss: () -> Unit) {
     val clipboard = LocalClipboardManager.current
     var manual by remember { mutableStateOf(false) }
     var connectionCode by remember { mutableStateOf("") }
@@ -954,33 +1111,87 @@ termux-reload-settings
     var name by remember { mutableStateOf("") }
     var host by remember { mutableStateOf("") }
     var user by remember { mutableStateOf("") }
-    var port by remember { mutableStateOf("22") }
-    AlertDialog(onDismissRequest = dismiss, title = { Text("添加 SSH 电脑") }, text = {
+    var port by remember { mutableStateOf("") }
+    var jump by remember { mutableStateOf("") }
+    var scanPending by rememberSaveable { mutableStateOf(scanOnOpen) }
+    var scanNotice by remember { mutableStateOf("") }
+    val preview = remember(connectionCode) { runCatching { SshTargetPolicy.previewCode(connectionCode) }.getOrNull() }
+    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val value = result.contents
+        scanNotice = when {
+            result.originalIntent?.getBooleanExtra(Intents.Scan.MISSING_CAMERA_PERMISSION, false) == true ->
+                "相机权限未开启，可粘贴连接码。"
+            value == null -> "未扫码，可重新扫描或粘贴连接码。"
+            runCatching { SshTargetPolicy.previewCode(value) }.isFailure -> "不是有效的工作台 SSH 连接码，请检查电脑上的连接方式。"
+            else -> { connectionCode = value.trim(); "" }
+        }
+    }
+    LaunchedEffect(scanPending) {
+        if (!scanPending) return@LaunchedEffect
+        scanPending = false
+        connectionCode = ""; jump = ""; scanNotice = ""
+        val options = ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            .setPrompt("扫描电脑「手机连接」中的 SSH 二维码").setOrientationLocked(false)
+            .setBeepEnabled(false).setBarcodeImageEnabled(false)
+            .addExtra(Intents.Scan.SHOW_MISSING_CAMERA_PERMISSION_DIALOG, false)
+        runCatching { scanner.launch(options) }.onFailure { scanNotice = "无法打开相机，请粘贴连接码。" }
+    }
+    val connectNow = !manual && model.termux.permitted() && model.termux.version() != null
+    EditorDialog(onDismissRequest = dismiss, title = "添加电脑或服务器", text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(selected = !manual, onClick = { manual = false }, label = { Text("连接码") })
-                FilterChip(selected = manual, onClick = { manual = true }, label = { Text("手动填写") })
+                FilterChip(selected = manual, onClick = { manual = true }, label = { Text("SSH 服务器") })
             }
             if (manual) {
-                OutlinedTextField(name, { name = it }, label = { Text("电脑名称") }, singleLine = true)
-                OutlinedTextField(host, { host = it }, label = { Text("IP、域名或 SSH 别名") }, singleLine = true)
-                OutlinedTextField(user, { user = it }, label = { Text("用户名（可留空使用 SSH 配置）") }, singleLine = true)
-                OutlinedTextField(port, { port = it }, label = { Text("SSH 端口") }, singleLine = true)
+                OutlinedTextField(name, { name = it }, modifier = Modifier.fillMaxWidth(), label = { Text("服务器名称") }, singleLine = true)
+                OutlinedTextField(host, { host = it }, modifier = Modifier.fillMaxWidth(), label = { Text("IP、域名或 SSH 别名") }, singleLine = true)
+                OutlinedTextField(user, { user = it }, modifier = Modifier.fillMaxWidth(), label = { Text("用户名（留空用 SSH 配置）") }, singleLine = true)
+                OutlinedTextField(port, { port = it }, modifier = Modifier.fillMaxWidth(), label = { Text("端口（留空沿用 SSH 配置）") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
             } else {
-                Text("在 Mac 或 Windows 工作台打开「手机连接」，复制连接码。首次连接时在终端输入电脑账号密码。")
-                TextButton(onClick = { clipboard.getText()?.text?.let { connectionCode = it } }) { Text("粘贴连接码") }
-                OutlinedTextField(connectionCode, { connectionCode = it }, label = { Text("电脑连接码") }, maxLines = 3)
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("在电脑「手机连接」选择局域网 SSH 或 SSH 中转。只扫描自己电脑上的二维码。")
+                Row {
+                    OutlinedButton(onClick = { scanPending = true }) { Text("扫码连接") }
+                    TextButton(onClick = {
+                        val pasted = clipboard.getText()?.text.orEmpty().trim()
+                        connectionCode = pasted.takeIf { runCatching { SshTargetPolicy.previewCode(it) }.isSuccess }.orEmpty()
+                        jump = ""
+                        scanNotice = if (connectionCode.isEmpty()) "剪贴板中没有有效的 SSH 连接码。" else ""
+                    }) { Text("粘贴连接码") }
+                }
+                if (scanNotice.isNotEmpty()) Text(scanNotice, style = MaterialTheme.typography.bodySmall)
+                if (preview == null) {
+                    OutlinedTextField(connectionCode, { connectionCode = it.take(2049); scanNotice = "" }, modifier = Modifier.fillMaxWidth(),
+                        label = { Text("电脑连接码") }, maxLines = 3, isError = connectionCode.isNotEmpty())
+                } else {
+                    Text(preview.name, fontWeight = FontWeight.SemiBold)
+                    Text(if (preview.route.isEmpty()) preview.destination else "SSH 中转 · 账号 ${preview.user}")
+                    Text("核对电脑指纹：${ComputerDiscoveryPolicy.fingerprint(preview.hostKey)?.take(16)}",
+                        fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    if (!connectNow) Text("可先保存电脑，再安装并授权 Termux 后连接。", style = MaterialTheme.typography.bodySmall)
+                }
+                if (preview != null && preview.route.isNotEmpty()) {
+                    Text("请先在 Termux 确认中转服务器指纹并配置免交互登录。使用手机自己的别名，需连接到同一服务器账号。")
+                    OutlinedTextField(jump, { jump = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Termux 中转 SSH 别名，如 lab") }, singleLine = true)
+                }
+                if (preview?.remember == true) Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = rememberPhone, onCheckedChange = { rememberPhone = it })
                     Text("账号支持时记住此手机")
                 }
             }
             if (model.error.isNotBlank()) Text(model.error, color = MaterialTheme.colorScheme.error)
         }
-    }, confirmButton = { TextButton(onClick = {
-        if (manual) model.saveSshTarget(name, host, user, port, dismiss)
-        else model.importSshConnection(connectionCode, rememberPhone, dismiss)
-    }) { Text("添加") } }, dismissButton = { TextButton(onClick = dismiss) { Text("取消") } })
+    }, confirmButton = { TextButton(enabled = !model.busy && (manual || preview != null && (preview.route.isEmpty() || jump.isNotBlank())), onClick = {
+        if (manual) model.saveSshTarget(name, host, user, port) {
+            dismiss()
+            if (model.connected) changeToWorkspace()
+        }
+        else model.importSshConnection(connectionCode, rememberPhone, jump) {
+            dismiss()
+            if (connectNow) { changeToWorkspace(); model.connectRemote() }
+        }
+    }) { Text(if (connectNow) "确认并连接" else "添加") } }, dismissButton = { TextButton(onClick = dismiss) { Text("取消") } })
 }
 
 

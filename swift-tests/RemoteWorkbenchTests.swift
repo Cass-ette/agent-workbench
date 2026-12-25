@@ -4,6 +4,17 @@ import SwiftTerm
 @testable import AgentWorkbench
 
 final class RemoteWorkbenchTests: XCTestCase {
+    func testPhoneStateSentToAndroidContainsNoRelayInvitationOrDeviceList() throws {
+        let input = Data(#"{"origin":"https://relay.example.test","hostId":"0123456789abcdef0123","online":true,"temporary":true,"qr":"private-invitation","devices":[],"pending":[],"phone":{"origin":"https://relay.example.test","hostId":"0123456789abcdef0123","enrolled":"11111111111111111111","requests":[{"id":"22222222222222222222","nonce":"sample"}]}}"#.utf8)
+        let status = try JSONDecoder().decode(RemoteControl.Status.self, from: input)
+        let phone = try XCTUnwrap(status.phone)
+        let encoded = try JSONEncoder().encode(phone)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(Set(fields.keys), ["origin", "hostId", "enrolled", "requests"])
+        XCTAssertEqual(phone.requests.first?.nonce, "sample")
+        XCTAssertEqual(phone.hostId, status.hostId)
+    }
+
     func testObserversCannotExtendLeaseOrTakeInput() throws {
         var now = Date()
         let buffer = RemoteTerminalBuffer(now: { now })

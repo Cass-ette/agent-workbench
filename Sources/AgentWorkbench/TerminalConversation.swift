@@ -4,6 +4,7 @@ import SwiftUI
 /// session and never writes to the (possibly hidden) terminal's input buffer.
 @MainActor
 final class TerminalConversation: ObservableObject {
+    let readingPosition = ChatReadingPosition()
     struct Submission: Encodable {
         let terminal: TranscriptRequest
         let thread_id: String
@@ -71,6 +72,7 @@ final class TerminalConversation: ObservableObject {
     func observe(_ transcript: VerifiedTranscript) {
         if threadID != transcript.id {
             // /new or /resume in the same PTY changes the conversation.
+            readingPosition.top = nil
             threadID = transcript.id
             attempt = nil
             pending = false
@@ -214,7 +216,7 @@ struct TerminalConversationPane: View {
                 if transcript.snapshot.messages.isEmpty {
                     ContentUnavailableView("等待 Codex 消息", systemImage: "text.bubble")
                 } else {
-                    ChatTimeline(state: transcript.snapshot.chatDisplay, client: .codex, workspace: session.workspace)
+                    ChatTimeline(position: conversation.readingPosition, state: transcript.snapshot.chatDisplay, client: .codex, workspace: session.workspace)
                         .id(transcript.id)
                 }
                 if !session.isRunning {
@@ -307,10 +309,11 @@ struct TerminalConversationPane: View {
                 }.font(.callout)
             }
             ChatComposer(draft: $conversation.draft, attachments: $conversation.attachments, client: .codex, model: session.model,
+                         workspace: session.workspace,
                          status: remote ? "移动端控制中" : conversation.pending ? "正在提交" :
                              conversation.starting != nil ? "正在启动" : conversation.pausedInput != nil ? "队列已暂停" :
                              busy ? "回车排队" : "⌘ ↩ 发送",
-                         placeholder: busy ? "添加下一条消息…" : "继续对话…",
+                         placeholder: busy ? "添加下一条消息…（输入 @ 引用项目文件）" : "继续对话…（输入 @ 引用项目文件）",
                          closed: false, canSend: !remote && conversation.canSend,
                          send: { Task { await model.replyInTerminal(session, thread: thread) } },
                          reclaim: reclaim, steer: turn.map { id in

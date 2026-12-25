@@ -152,6 +152,12 @@ internal data class ChatTab(
             queued = queue, queuePaused = queue.isNotEmpty() && pause)
     }
 
+    // Only a verified claim can unlock a remote tab. Polls may report an old lease.
+    fun receiveRemote(next: ChatSnapshot): ChatTab {
+        val authorized = running == ChatAction.Claim || (running != ChatAction.Release && synced && snapshot?.canWrite == true)
+        return receive(next.copy(canWrite = authorized && next.canWrite && !next.closed))
+    }
+
     fun disconnected(reason: String) = copy(synced = false, running = null, error = reason,
         sequence = sequence + 1, queuePaused = queued.isNotEmpty())
 }

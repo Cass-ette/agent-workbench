@@ -40,15 +40,20 @@ import kotlinx.coroutines.delay
     }
 }
 
-private fun ChatTab.title(session: TerminalSession): String =
+internal fun ChatTab.title(session: TerminalSession): String =
     snapshot?.messages?.firstOrNull { it.role == "user" }?.text?.trim()?.substringBefore('\n')
         ?.takeIf { it.isNotBlank() } ?: session.title
 
 @Composable internal fun ChatWorkspace(
-    model: WorkbenchModel, session: TerminalSession, modifier: Modifier, overview: () -> Unit,
+    model: WorkbenchModel, session: TerminalSession, modifier: Modifier, newTask: (TaskProject?) -> Unit, overview: () -> Unit,
 ) {
     BoxWithConstraints(modifier) {
         val wide = maxWidth >= 800.dp
+        var switching by remember(session.id) { mutableStateOf(false) }
+        val focus = LocalFocusManager.current
+        val switchTasks = { focus.clearFocus(); switching = true }
+        if (switching) TaskSheet(model, dismiss = { switching = false },
+            select = { id -> if (model.sessions.any { it.id == id }) model.selectedSession = id }, prepare = newTask)
         var sidebar by rememberSaveable { mutableStateOf(true) }
         Row(Modifier.fillMaxSize()) {
             if (wide && sidebar) {
@@ -59,10 +64,10 @@ private fun ChatTab.title(session: TerminalSession): String =
                         Text("Agent 工作台", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                         IconButton(onClick = { sidebar = false }) { Icon(Icons.Outlined.Menu, "收起会话列表") }
                     }
-                    TextButton(onClick = overview) {
+                    TextButton(onClick = { newTask(null) }) {
                         Icon(Icons.Outlined.Add, null, Modifier.size(20.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("配置新会话")
+                        Text("新建任务")
                     }
                     Text("已打开", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
@@ -105,11 +110,11 @@ private fun ChatTab.title(session: TerminalSession): String =
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         ChatTerminalButton(model, session)
-                        ActionIcon(R.drawable.ic_tune, "工作区与标签", onClick = overview)
+                        if (wide) ActionIcon(R.drawable.ic_tune, "工作区与标签", onClick = overview)
                         AppearanceMenu(model)
                     }
                     HorizontalDivider()
-                    ChatPane(model, session, Modifier.weight(1f).widthIn(max = 800.dp).fillMaxWidth())
+                    ChatPane(model, session, Modifier.weight(1f).widthIn(max = 800.dp).fillMaxWidth(), if (wide) null else switchTasks)
                 }
             }
         }
@@ -149,7 +154,7 @@ private fun ChatTab.title(session: TerminalSession): String =
         })
 }
 
-@Composable private fun ChatPane(model: WorkbenchModel, session: TerminalSession, modifier: Modifier) {
+@Composable private fun ChatPane(model: WorkbenchModel, session: TerminalSession, modifier: Modifier, switchTasks: (() -> Unit)?) {
     val tab = model.chat(session.id)
     val state = tab.snapshot
     val remote = session.remoteTarget.isNotEmpty()
@@ -193,7 +198,7 @@ private fun ChatTab.title(session: TerminalSession): String =
             }
         }
         val messages = state?.messages.orEmpty()
-        ChatTranscript(model, session, messages, messages.size == 64, jump, { atEnd = it },
+        ChatTranscript(model, session, state?.threadId.orEmpty(), messages, messages.size == 64, jump, { atEnd = it },
             Modifier.weight(1f).fillMaxWidth())
         if (state != null && (state.diff.isNotBlank() || state.activities.isNotEmpty())) {
             key(state.lastInputId) {
@@ -206,6 +211,7 @@ private fun ChatTab.title(session: TerminalSession): String =
         }
         val error = when {
             !online -> if (remote) "同步已暂停，请返回工作区连接对应电脑" else "同步已暂停，请返回工作区连接 Termux"
+            remote && model.error.isNotBlank() -> model.error
             tab.error.isNotBlank() -> tab.error
             else -> state?.error.orEmpty()
         }
@@ -223,7 +229,7 @@ private fun ChatTab.title(session: TerminalSession): String =
                 TextButton(onClick = { model.unlockDraft(session.id) }, enabled = online && tab.synced) { Text("继续编辑") }
             }
         }
-        ChatComposer(model, session, tab, online, { model.editChat(session.id, it) }) { action ->
+        ChatComposer(model, session, tab, online, switchTasks, { model.editChat(session.id, it) }) { action ->
             act(action)
             if (action is ChatAction.Send) jump++
         }
@@ -258,7 +264,7 @@ private fun ChatTab.title(session: TerminalSession): String =
 
 @Composable private fun ChatComposer(
     model: WorkbenchModel, session: TerminalSession, tab: ChatTab, online: Boolean,
-    edit: (String) -> Unit, act: (ChatAction) -> Unit,
+    switchTasks: (() -> Unit)?, edit: (String) -> Unit, act: (ChatAction) -> Unit,
 ) {
     val client = session.client
     val files = model.files(session)
@@ -330,7 +336,9 @@ private fun ChatTab.title(session: TerminalSession): String =
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (supported) ChatAttachmentPicker(model, session, online && tab.writable && !files.loading && tab.pending == null)
-            ClientIcon(client, Modifier.size(20.dp))
+            if (switchTasks != null) IconButton(onClick = switchTasks) {
+                Icon(Icons.Outlined.Menu, "切换任务或新建")
+            } else ClientIcon(client, Modifier.size(20.dp))
             Text(state?.model?.ifBlank { clientLabel(client) } ?: clientLabel(client), modifier = Modifier.weight(1f),
                 maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
             if (status.isNotBlank()) Text(status, style = MaterialTheme.typography.labelMedium,

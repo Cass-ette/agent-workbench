@@ -139,6 +139,7 @@ extension TerminalLaunchSpec {
 
 /// The process belongs to the tab, never to a SwiftUI view that might be recreated.
 @MainActor final class ChatSession: ObservableObject {
+    let readingPosition = ChatReadingPosition()
     @Published private(set) var snapshot = ChatSnapshot()
     @Published private(set) var pending: ChatAction?
     @Published private(set) var queued: [QueuedChatMessage] = []
@@ -240,6 +241,7 @@ extension TerminalLaunchSpec {
         }
         if !queued.isEmpty && (next.phase == .failed || newError || lease.hasRemoteControl) { queuePaused = true }
         lastUpdate = Date()
+        if snapshot.thread_id != next.thread_id { readingPosition.top = nil }
         snapshot = next
         drainQueue()
     }
@@ -374,7 +376,8 @@ extension TerminalLaunchSpec {
         }
         var value = try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? [String: Any] ?? [:]
         value["session_id"] = sessionID
-        value["can_write"] = !snapshot.closed && lease.snapshot(after: 0, client: client)["can_write"] as? Bool == true
+        let viewing = request["action"] as? String == "state" && request["read_only"] as? Bool == true
+        value["can_write"] = !snapshot.closed && !viewing && lease.snapshot(after: 0, client: client)["can_write"] as? Bool == true
         return value
     }
 

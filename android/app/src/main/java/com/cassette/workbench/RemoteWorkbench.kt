@@ -3,6 +3,7 @@ package com.cassette.workbench
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.focus.onFocusChanged
@@ -32,6 +33,7 @@ data class RemoteWorkbench(
     val capabilities: List<String> = emptyList(),
     val clients: List<String> = listOf("codex", "claude"),
     val agyPermission: String = "unreviewed",
+    val phoneAuth: PhoneAuth? = null,
 ) {
     companion object {
         fun parse(value: JSONObject): RemoteWorkbench {
@@ -53,29 +55,57 @@ data class RemoteWorkbench(
                 value.optJSONObject("permissions")?.optString("claude", "unreviewed") ?: "unreviewed",
                 value.optJSONArray("workspaces").strings(), value.optJSONArray("capabilities").strings(),
                 value.optJSONArray("clients")?.strings()?.filter { it in agentClients } ?: listOf("codex", "claude"),
-                value.optJSONObject("permissions")?.optString("agy", "unreviewed") ?: "unreviewed")
+                value.optJSONObject("permissions")?.optString("agy", "unreviewed") ?: "unreviewed",
+                PhoneAuth.parse(value.optJSONObject("phone_auth")))
         }
     }
 }
 
 @Composable internal fun RemoteWorkbenchPanel(model: WorkbenchModel, history: (Boolean) -> Unit) {
-    val remote = model.remoteWorkbench
-    if (remote == null) Text("使用电脑上的客户端、项目和对话历史。断开手机不结束电脑任务。", style = MaterialTheme.typography.bodySmall)
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(onClick = model::connectRemote, enabled = !model.busy) {
-            Text(if (model.remoteConnecting) "打开电脑登录终端" else if (remote == null) "连接电脑工作台" else "重新连接")
+    val target = model.sshTarget ?: return
+    if (target.platform.isEmpty()) {
+        var project by remember(target.id) { mutableStateOf("~") }
+        var client by remember(target.id) { mutableStateOf("codex") }
+        Text("在 ${target.name} 上运行", style = MaterialTheme.typography.titleSmall)
+        ClientSelector(client, agentClients.keys) { client = it }
+        OutlinedTextField(project, { project = it }, label = { Text("远端目录，如 ~/projects/demo") },
+            singleLine = true, modifier = Modifier.fillMaxWidth())
+        Text("使用服务器上的系统 CLI、账号与权限，不传手机调用 Key。每次启动新进程，断开 SSH 可能结束任务。",
+            style = MaterialTheme.typography.bodySmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { model.launch(sshAgent = client, sshProject = project) },
+                enabled = model.connected && !model.busy) { Text("连接并启动") }
+            TextButton(onClick = { model.launch(shell = true) }, enabled = model.connected && !model.busy) { Text("普通 SSH") }
         }
-        TextButton(onClick = { model.launch(shell = true) }, enabled = model.connected && !model.busy) { Text("普通 SSH") }
-        if (remote != null) TextButton(onClick = { model.refreshRemote() }) { Text("刷新") }
-    }
-    if (model.remoteMessage.isNotBlank()) Text(model.remoteMessage, style = MaterialTheme.typography.bodySmall)
-    if (remote == null) {
-        Text("首次登录请在下方终端输入电脑密码；电脑工作台须在“手机连接”中允许接续。", style = MaterialTheme.typography.bodySmall)
         return
     }
-    RemoteRunningTasks(model, remote)
-    HorizontalDivider(Modifier.padding(vertical = 8.dp))
-    Text("在电脑上启动", style = MaterialTheme.typography.titleSmall)
+    val remote = model.remoteWorkbench
+    if (target.jump.isNotEmpty()) Text("经 ${target.jump} 接回 ${target.name}。请保持电脑的 SSH 中转运行。")
+    if (remote == null) Text("使用电脑上的客户端、项目和对话历史。断开手机不结束电脑任务。", style = MaterialTheme.typography.bodySmall)
+    if (remote == null) {
+        Button(onClick = model::connectRemote, enabled = !model.busy, modifier = Modifier.fillMaxWidth()) {
+            Text(if (model.remoteConnecting) "打开登录终端" else "连接电脑工作台")
+        }
+    } else Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Text("已连接 · ${target.name}", Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        TextButton(onClick = { model.refreshRemote() }, enabled = !model.busy) { Text("刷新") }
+    }
+    TextButton(onClick = { model.launch(shell = true) }, enabled = model.connected && !model.busy) { Text("另开 SSH 终端") }
+    if (model.remoteMessage.isNotBlank()) Text(model.remoteMessage, style = MaterialTheme.typography.bodySmall)
+    if (remote == null) {
+        Text("请先在电脑的「手机连接」中允许接续。若出现登录终端，按提示完成验证。", style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    var creating by rememberSaveable(target.id) { mutableStateOf(false) }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(selected = !creating, onClick = { creating = false }, label = { Text("已有会话") })
+        FilterChip(selected = creating, onClick = { creating = true }, label = { Text("新建任务") })
+    }
+    if (!creating) {
+        RemoteRunningTasks(model, remote)
+        TextButton(onClick = { history(true) }, enabled = !model.busy) { Text("电脑全部项目历史") }
+        return
+    }
     val scopes = remoteLaunchScopes(model.remoteClient, remote.capabilities)
     ChoiceField("启动方式", scopes.firstOrNull { it.first == model.remoteScope }?.second ?: "请选择启动方式", Modifier.fillMaxWidth(),
         scopes, { model.remoteScope = it })
@@ -115,7 +145,6 @@ data class RemoteWorkbench(
         Text("分支来源：${row.title}", style = MaterialTheme.typography.bodySmall)
         TextButton(onClick = { model.launchRemote("fork", row) }, enabled = !model.busy) { Text("用当前配置创建分支") }
     }
-    TextButton(onClick = { history(true) }, enabled = !model.busy) { Text("电脑全部项目历史") }
 }
 
 @Composable private fun RemoteRunningTasks(model: WorkbenchModel, remote: RemoteWorkbench) {

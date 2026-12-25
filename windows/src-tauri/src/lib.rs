@@ -10,6 +10,8 @@ mod agy;
 mod official;
 mod remote;
 mod relay;
+mod ssh;
+mod git_workspace;
 mod discovery;
 mod attachments;
 mod chat_attachments;
@@ -98,6 +100,7 @@ struct AddProfileRequest {
 
 #[derive(Deserialize)]
 struct UpdateProfileConnectionRequest {
+    name: Option<String>,
     profile_id: String,
     gateway: String,
     #[serde(default)]
@@ -129,7 +132,7 @@ struct SavePreferencesRequest {
     workspace: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct StartTerminalRequest {
     #[serde(default)]
     chat: bool,
@@ -241,6 +244,7 @@ impl TerminalHandle {
 }
 
 struct AppState {
+    ssh_bridge: ssh::Bridge,
     chats: Mutex<HashMap<String, Arc<chat::Session>>>,
     remote: remote::Service,
     remote_sessions: Mutex<HashMap<String, Value>>,
@@ -256,6 +260,7 @@ impl AppState {
     fn new(config_path: PathBuf) -> Self {
         let config = read_config(&config_path).unwrap_or_default();
         Self {
+            ssh_bridge: ssh::Bridge::default(),
             chats: Mutex::new(HashMap::new()),
             remote: remote::Service::default(),
             remote_sessions: Mutex::new(HashMap::new()),
@@ -618,16 +623,31 @@ async fn update_profile_connection(request: UpdateProfileConnectionRequest, stat
         let key = key_entry(&previous.id)?.get_password().map_err(|_| "Windows 凭据管理器中没有这把 Key")?;
         fetch_model_catalog_at(&gateway, &key, &model_catalog_url).await?
     } else { ModelCatalog { catalog_notice: "已跳过模型列表读取；连接尚未验证。".into(), ..Default::default() } };
-    let profile = KeyProfile { gateway, model_catalog_url, ..previous.clone() };
+    let name = request.name.as_deref().unwrap_or(&previous.name).trim();
+    if name.is_empty() || name.len() > 80 { return Err("请填写有效的配置名称".into()); }
+    let profile = KeyProfile { name: name.into(), gateway, model_catalog_url, ..previous.clone() };
     let mut config = state.config.lock().map_err(|_| "配置锁异常")?;
     let index = config.profiles.iter().position(|p| p.id == previous.id).ok_or("调用配置已删除")?;
-    if config.profiles[index].gateway != previous.gateway || config.profiles[index].model_catalog_url != previous.model_catalog_url {
+    if config.profiles[index].name != previous.name || config.profiles[index].gateway != previous.gateway || config.profiles[index].model_catalog_url != previous.model_catalog_url {
         return Err("连接设置已更改，请重新打开后保存。".into());
     }
     let original = config.clone();
     config.profiles[index] = profile.clone();
     if let Err(error) = write_config(&state.config_path, &config) { *config = original; return Err(error); }
     Ok(AddProfileResponse { profile, catalog })
+}
+
+#[tauri::command]
+fn replace_profile_key(profile_id: String, gateway: String, key: String, state: State<'_, AppState>) -> Result<(), String> {
+    let key = key.trim();
+    if key.is_empty() || key.len() > 4096 || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("请填写完整调用 Key".into());
+    }
+    let config = state.config.lock().map_err(|_| "配置锁异常")?;
+    if !config.profiles.iter().any(|p| p.id == profile_id && p.gateway == gateway) {
+        return Err("配置已更改，请重新打开后保存".into());
+    }
+    key_entry(&profile_id)?.set_password(key).map_err(|_| "保存到 Windows 凭据管理器失败".into())
 }
 
 #[tauri::command]
@@ -745,6 +765,7 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
             return Err("无法读取这台电脑的 SSH 设置。".into());
         }
         let mut data: Value = serde_json::from_slice(&output.stdout).map_err(|_| "无法读取电脑地址。")?;
+        data["fingerprint"] = Value::String(discovery::fingerprint(&key).ok_or("电脑的 SSH 主机密钥无效。")?);
         data["host_key"] = Value::String(key);
         Ok(data)
     }).await.map_err(|_| "无法读取这台电脑的 SSH 设置。".to_string())?
@@ -823,13 +844,33 @@ async fn assign_history_project(app: tauri::AppHandle, history_ref: String, proj
         .await.map_err(|_| "归类对话失败".to_string())?
 }
 
+#[derive(Serialize)]
+struct StartedTerminal {
+    #[serde(flatten)]
+    info: TerminalInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_id: Option<String>,
+}
+
+fn new_claude_session_id(request: &StartTerminalRequest) -> Option<String> {
+    (request.client == "claude"
+        && request.session_mode == "new"
+        && request.history_action.is_none()
+        && request.history_ref.is_none()
+        && request.history_id.is_none())
+    .then(|| Uuid::new_v4().to_string())
+}
+
 #[tauri::command(async)]
 fn start_terminal(
     request: StartTerminalRequest,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<TerminalInfo, String> {
-    start_terminal_inner(request, app, state, None)
+) -> Result<StartedTerminal, String> {
+    // Bind only a genuinely new Claude session. Never assign a new ID on resume.
+    let thread_id = new_claude_session_id(&request);
+    let info = start_terminal_inner(request, app, state, None, thread_id.as_deref())?;
+    Ok(StartedTerminal { info, thread_id })
 }
 
 fn start_terminal_inner(
@@ -837,6 +878,7 @@ fn start_terminal_inner(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     handoff: Option<chat::Handoff>,
+    new_claude_id: Option<&str>,
 ) -> Result<TerminalInfo, String> {
     if request.chat && (request.client != "codex" || request.session_mode != "new" ||
         request.history_ref.is_some() || request.history_id.is_some() || request.history_action.is_some()) {
@@ -885,7 +927,7 @@ fn start_terminal_inner(
         if entry.scope == "global" {
             // The system launcher acquires the update guard itself.
             drop(closing);
-            return launch_system_terminal(request.client, request.workspace, Some((&entry.id, &entry.history_ref)), app, state);
+            return launch_system_terminal(request.client, request.workspace, Some((&entry.id, &entry.history_ref)), None, app, state);
         }
         request.profile_id.clone_from(&entry.profile_id);
         request.model.clone_from(&entry.configured_model);
@@ -1048,7 +1090,9 @@ fn start_terminal_inner(
         }
         args.extend(tools::apply(&config_root.join("tools/claude"), &selected_home, "claude")?);
         match request.session_mode.as_str() {
-            "new" => {}
+            "new" => {
+                if let Some(id) = new_claude_id { args.extend(["--session-id".into(), id.into()]); }
+            }
             "continue" => args.push("--continue".into()),
             "resume" => {
                 args.push("--resume".into());
@@ -1127,14 +1171,40 @@ fn start_global_terminal(
     workspace: String,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<TerminalInfo, String> {
-    launch_system_terminal(client, workspace, None, app, state)
+) -> Result<StartedTerminal, String> {
+    let thread_id = (client == "claude").then(|| Uuid::new_v4().to_string());
+    let info = launch_system_terminal(client, workspace, None, thread_id.as_deref(), app, state)?;
+    Ok(StartedTerminal { info, thread_id })
+}
+
+fn system_terminal_command(
+    client: &str,
+    workspace: &Path,
+    history: Option<(&str, &str)>,
+    new_claude_id: Option<&str>,
+) -> Result<String, String> {
+    let mut command = format!("& {}", quote_powershell(client));
+    if let Some((history_id, _)) = history {
+        Uuid::parse_str(history_id).map_err(|_| "历史会话标识无效")?;
+        let flag = match client { "codex" => "resume", "agy" => "--conversation", _ => "--resume" };
+        command.push_str(&format!(" {flag} {}", quote_powershell(history_id)));
+    } else if client == "claude" {
+        if let Some(id) = new_claude_id {
+            Uuid::parse_str(id).map_err(|_| "历史会话标识无效")?;
+            command.push_str(&format!(" --session-id {}", quote_powershell(id)));
+        }
+    }
+    Ok(format!(
+        "Set-Location -LiteralPath {} -ErrorAction Stop; {command}",
+        quote_powershell(&workspace.to_string_lossy()),
+    ))
 }
 
 fn launch_system_terminal(
     client: String,
     workspace: String,
     history: Option<(&str, &str)>,
+    new_claude_id: Option<&str>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<TerminalInfo, String> {
@@ -1147,17 +1217,8 @@ fn launch_system_terminal(
     if !workspace.is_absolute() || !workspace.is_dir() {
         return Err("请选择一个存在的项目目录".into());
     }
-    let mut command = format!("& {}", quote_powershell(&client));
-    if let Some((history_id, _)) = history {
-        Uuid::parse_str(history_id).map_err(|_| "历史会话标识无效")?;
-        let flag = match client.as_str() { "codex" => "resume", "agy" => "--conversation", _ => "--resume" };
-        command.push_str(&format!(" {flag} {}", quote_powershell(history_id)));
-    }
+    let command = system_terminal_command(&client, &workspace, history, new_claude_id)?;
     let mut shell = CommandBuilder::new("powershell.exe");
-    let command = format!(
-        "Set-Location -LiteralPath {} -ErrorAction Stop; {command}",
-        quote_powershell(&workspace.to_string_lossy()),
-    );
     shell.cwd(&workspace);
     let info = TerminalInfo {
         chat: false,
@@ -1196,10 +1257,13 @@ fn launch_terminal(
     handle.external = guards;
     let handle = Arc::new(handle);
     let id = info.id.clone();
-    let mut metadata = serde_json::to_value(&info).map_err(|e| e.to_string())?;
-    metadata["running"] = Value::Bool(true);
-    state.remote_sessions.lock().map_err(|_| "会话登记失败")?.insert(id.clone(), metadata);
-    state.remote_output.lock().map_err(|_| "会话登记失败")?.insert(id.clone(), handle.replay.clone());
+    // SSH login prompts and server terminals are local-only, including replay.
+    if info.scope != "ssh" {
+        let mut metadata = serde_json::to_value(&info).map_err(|e| e.to_string())?;
+        metadata["running"] = Value::Bool(true);
+        state.remote_sessions.lock().map_err(|_| "会话登记失败")?.insert(id.clone(), metadata);
+        state.remote_output.lock().map_err(|_| "会话登记失败")?.insert(id.clone(), handle.replay.clone());
+    }
     // Keep replay for recently ended tabs without retaining every past PTY.
     let expired = {
         let mut rows = state.remote_sessions.lock().map_err(|_| "会话登记失败")?;
@@ -1455,6 +1519,7 @@ pub fn run() {
             save_pricing_source,
             add_profile,
             update_profile_connection,
+            replace_profile_key,
             models_for_profile,
             select_profile,
             save_preferences,
@@ -1465,6 +1530,15 @@ pub fn run() {
             chat::chat_action,
             official::official_codex_account,
             start_global_terminal,
+            ssh::start_ssh_terminal,
+            ssh::ssh_bridge,
+            git_workspace::git_workspace_status,
+            git_workspace::git_file_diff,
+            git_workspace::git_revert_file,
+            git_workspace::git_list_worktrees,
+            git_workspace::git_create_worktree,
+            git_workspace::git_remove_worktree,
+            git_workspace::git_list_files,
             ssh_connection_info,
             remote::set_remote_enabled,
             relay::remote_control,
@@ -1507,6 +1581,48 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::normalize_gateway;
+
+    #[test]
+    fn claude_session_id_is_assigned_only_for_new_launches() {
+        use super::{AgentPermission, StartTerminalRequest, new_claude_session_id, system_terminal_command};
+        use std::path::Path;
+        use uuid::Uuid;
+
+        let base = StartTerminalRequest {
+            chat: false,
+            profile_id: "p1".into(),
+            client: "claude".into(),
+            model: "m".into(),
+            workspace: r"C:\demo".into(),
+            session_mode: "new".into(),
+            history_ref: None,
+            history_id: None,
+            confirmed_gateway: None,
+            history_action: None,
+            permission_mode: AgentPermission::Standard,
+            reasoning_effort: None,
+            agy_protocol: None,
+        };
+        let fresh = new_claude_session_id(&base).unwrap();
+        assert!(Uuid::parse_str(&fresh).is_ok());
+        assert!(new_claude_session_id(&StartTerminalRequest { client: "codex".into(), ..base.clone() }).is_none());
+        assert!(new_claude_session_id(&StartTerminalRequest { session_mode: "resume".into(), ..base.clone() }).is_none());
+        assert!(new_claude_session_id(&StartTerminalRequest { history_ref: Some("r".into()), ..base.clone() }).is_none());
+        assert!(new_claude_session_id(&StartTerminalRequest { history_action: Some("original".into()), ..base }).is_none());
+
+        let workspace = Path::new(r"C:\demo");
+        let new_cmd = system_terminal_command("claude", workspace, None, Some(&fresh)).unwrap();
+        assert!(new_cmd.contains(&format!("--session-id '{fresh}'")));
+        assert!(!new_cmd.contains("--resume"));
+
+        let existing = Uuid::new_v4().to_string();
+        let resume_cmd = system_terminal_command("claude", workspace, Some((&existing, "ref")), Some(&fresh)).unwrap();
+        assert!(resume_cmd.contains(&format!("--resume '{existing}'")));
+        assert!(!resume_cmd.contains("--session-id"));
+
+        let codex_cmd = system_terminal_command("codex", workspace, None, Some(&fresh)).unwrap();
+        assert!(!codex_cmd.contains("--session-id"));
+    }
 
     #[test]
     fn proxy_bypass_keeps_user_rules_and_local_gateway() {

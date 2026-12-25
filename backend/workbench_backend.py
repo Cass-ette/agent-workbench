@@ -199,8 +199,10 @@ def tool_args(home, client):
     root = TEST_ROOT / "tools" / client
     if not (root / "tools.json").exists():
         return None
+    # The MCP child starts the interpreter directly, bypassing run-python.
+    # Keep its bytecode cache out of the signed macOS bundle too.
     return tools_module().apply_tools(root, home, client,
-        [sys.executable, str(Path(__file__).with_name("screen_mcp.py"))])
+        [sys.executable, "-B", str(Path(__file__).with_name("screen_mcp.py"))])
 
 
 def migrate_legacy_layout():
@@ -337,16 +339,29 @@ def read_profile_key(profile):
     return value
 
 
-def save_profile_key(label, key, gateway=None, read_models=True, model_catalog_url=""):
+def profile_label(label, exclude=None):
+    if not isinstance(label, str):
+        raise RuntimeError("名称格式不正确。")
     label = label.strip()
     if not label or len(label) > 80:
         raise RuntimeError("名称不能为空，且最多 80 个字符。")
-    profiles = load_profiles()
-    if any(profile["name"] == label for profile in profiles):
+    if any(p["id"] != exclude and p["name"] == label for p in load_profiles()):
         raise RuntimeError("已有同名 Key 配置；请换一个名称，避免意外覆盖。")
+    return label
+
+
+def validated_profile_key(key):
+    if not isinstance(key, str):
+        raise RuntimeError("调用 Key 格式不正确。")
     key = key.strip()
     if not key or len(key) > 4096 or any(c.isspace() for c in key) or key[:1] in {"'", '"'}:
         raise RuntimeError("格式不正确；请粘贴完整 Key，不带引号、空格或换行。")
+    return key
+
+
+def save_profile_key(label, key, gateway=None, read_models=True, model_catalog_url=""):
+    label = profile_label(label)
+    key = validated_profile_key(key)
     gateway = normalize_gateway(gateway) if gateway else gateway_url()
     model_catalog_url = normalize_model_catalog_url(model_catalog_url)
     catalog = model_catalog(key, gateway, read_models, model_catalog_url)
@@ -360,6 +375,10 @@ def save_profile_key(label, key, gateway=None, read_models=True, model_catalog_u
         if not isinstance(loaded, dict):
             raise RuntimeError("本机 Key 配置索引损坏，已停止且未覆盖。")
         index = loaded
+    # Renaming keeps the original ID. Reusing the old display name must never
+    # overwrite the renamed profile or an orphaned key file.
+    while profile_id in index or os.path.lexists(KEY_DIR / (profile_id + ".key")):
+        profile_id = "p-" + uuid.uuid4().hex[:12]
     index[profile_id] = {"name": label, "gateway": gateway, "model_catalog_url": model_catalog_url}
     private_write(KEY_DIR / (profile_id + ".key"), key + "\n")
     private_write(PROFILE_INDEX, json.dumps(index, ensure_ascii=False, indent=2) + "\n")
@@ -517,14 +536,40 @@ def set_profile_gateway_from_stdin(profile_id):
     payload = json.load(sys.stdin)
     if not isinstance(payload, dict) or not isinstance(payload.get("url"), str):
         raise RuntimeError("网关配置请求格式不正确。")
+    if PROFILE_INDEX.is_symlink() or KEY_DIR.is_symlink() or Path(profile_id).name != profile_id:
+        raise RuntimeError("配置路径无效，未修改。")
+    name = profile_label(payload.get("name", profile["name"]), exclude=profile_id)
     gateway = normalize_gateway(payload["url"])
     catalog_url = normalize_model_catalog_url(payload.get("model_catalog_url", profile.get("model_catalog_url", "")))
     catalog = model_catalog(read_profile_key(profile), gateway, payload.get("read_models", True) is not False, catalog_url)
     data = json.loads(PROFILE_INDEX.read_text())
-    entry = data.get(profile_id)
-    data[profile_id] = {**(entry if isinstance(entry, dict) else {}), "name": profile["name"], "gateway": gateway, "model_catalog_url": catalog_url}
+    if not isinstance(data, dict) or profile_id not in data or profile not in load_profiles():
+        raise RuntimeError("调用配置已经变化，请刷新后重试。")
+    entry = data[profile_id]
+    data[profile_id] = {**(entry if isinstance(entry, dict) else {}), "name": name, "gateway": gateway, "model_catalog_url": catalog_url}
     private_write(PROFILE_INDEX, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-    print(json.dumps({"profile_id": profile_id, "gateway": gateway, "model_catalog_url": catalog_url, "model_count": len(catalog["models"]), **catalog}, ensure_ascii=False))
+    print(json.dumps({"profile_id": profile_id, "name": name, "gateway": gateway, "model_catalog_url": catalog_url, "model_count": len(catalog["models"]), **catalog}, ensure_ascii=False))
+
+
+def replace_profile_key_from_stdin(profile_id):
+    # Separate from endpoint edits: a replacement is one atomic file write,
+    # and the new credential can only be tested against the saved addresses.
+    payload = json.load(sys.stdin)
+    profile = next((p for p in load_profiles() if p["id"] == profile_id), None)
+    if not profile or not isinstance(payload, dict) or Path(profile_id).name != profile_id:
+        raise RuntimeError("找不到可编辑的调用配置。")
+    if KEY_DIR.is_symlink() or PROFILE_INDEX.is_symlink() or profile["path"].is_symlink():
+        raise RuntimeError("配置路径无效，未修改。")
+    if payload.get("url") != profile["gateway"] or payload.get("model_catalog_url", "") != profile["model_catalog_url"]:
+        raise RuntimeError("连接地址已经变化，请重新打开配置并确认。")
+    key = validated_profile_key(payload.get("key"))
+    before = profile["path"].stat()
+    catalog = model_catalog(key, profile["gateway"], payload.get("read_models", True) is not False, profile["model_catalog_url"])
+    if profile not in load_profiles() or profile["path"].lstat() != before:
+        raise RuntimeError("调用配置已经变化，请刷新后重试。")
+    private_write(profile["path"], key + "\n")
+    print(json.dumps({"profile_id": profile_id, "name": profile["name"], "gateway": profile["gateway"],
+                      "model_catalog_url": profile["model_catalog_url"], **catalog}, ensure_ascii=False))
 
 
 def agy_base(gateway, protocol):
@@ -532,13 +577,14 @@ def agy_base(gateway, protocol):
     return gateway_base(gateway, protocol)
 
 
-def local_agy_rows(workspace=None, models=None, warnings=None):
+def local_agy_rows(workspace=None, models=None, warnings=None, *, include_system=True):
     import agy_history
     models = models or {}
     last = load_last_launch(MANAGER_LAST_LAUNCH)
     if last and last.get("client") == "agy":
         models.setdefault(last["profile_id"], []).append(last["model"])
-    return agy_history.rows(TEST_ROOT / "agy", USER_ROOT, load_profiles(), models, agy_base, workspace, warnings)
+    return agy_history.rows(TEST_ROOT / "agy", USER_ROOT if include_system else None,
+                            load_profiles(), models, agy_base, workspace, warnings)
 
 
 def run_agy(arguments):
@@ -598,7 +644,7 @@ def run_agy(arguments):
     os.execve(executable, [executable, *command], environment)
 
 
-def launch_profile(profile_id, model, workspace_value, session_mode, gateway_value=None, permission_mode="restricted", reasoning_effort=None):
+def launch_profile(profile_id, model, workspace_value, session_mode, gateway_value=None, permission_mode="restricted", reasoning_effort=None, session_id=None):
     agent_reasoning.normalize(reasoning_effort)
     profile = next((item for item in load_profiles() if item["id"] == profile_id), None)
     if profile is None:
@@ -630,7 +676,7 @@ def launch_profile(profile_id, model, workspace_value, session_mode, gateway_val
     }, ensure_ascii=False))
     return launch(model, selected_key=key, selected_name=profile["name"],
                   workspace=workspace, session_mode=session_mode, gateway=gateway, config_dir=home,
-                  permission_mode=permission_mode, reasoning_effort=reasoning_effort)
+                  permission_mode=permission_mode, reasoning_effort=reasoning_effort, session_id=session_id)
 
 
 def codex_config(profile_id, model, gateway=None, workspace=None, branch_home=None, fingerprint="", reasoning_effort=None):
@@ -886,22 +932,37 @@ def global_history_roots():
     return codex, claude
 
 
-def history_list(workspace=None, client=None, include_archived=False):
+def history_list(workspace=None, client=None, include_archived=False, *, navigator_models=None,
+                 session_id=None, history_ref=None):
     session_history = history_module()
     codex_roots, claude_roots = history_roots()
     rows = session_history.mark_scope(
-        session_history.scan_history(codex_roots, claude_roots, workspace=workspace, client=client), "workbench")
+        session_history.scan_history(codex_roots, claude_roots, workspace=workspace, client=client,
+                                     title_only=navigator_models is not None,
+                                     session_id=session_id, history_ref=history_ref), "workbench")
+    warnings = []
+    if navigator_models is not None:
+        rows += local_agy_rows(workspace, navigator_models, warnings, include_system=False)
+        rows.sort(key=lambda r: r["updated_at"], reverse=True)
     rows = session_history.archive_rows(rows, TEST_ROOT / "history-archive", include_archived)
     rows = session_history.apply_metadata(rows, TEST_ROOT)
-    print(json.dumps({"sessions": session_history.public_rows(rows)}, ensure_ascii=False))
+    if navigator_models is not None:
+        projects = session_history.project_listing(session_history.load_metadata(TEST_ROOT), TEST_ROOT)
+        hidden = {p["id"] for p in projects if p["archived"]}
+        rows = [r for r in rows if r.get("project_id") not in hidden and r.get("workspace")]
+        for row in rows:
+            row.pop("preview", None)
+    print(json.dumps({"sessions": session_history.public_rows(rows), "warnings": warnings}, ensure_ascii=False))
 
 
-def global_history_list(workspace=None, client=None, include_archived=False, agy_models=None):
+def global_history_list(workspace=None, client=None, include_archived=False, agy_models=None,
+                        *, session_id=None, history_ref=None):
     session_history = history_module()
     codex_roots, claude_roots = global_history_roots()
     workbench_codex, workbench_claude = history_roots()
     rows = session_history.scan_all_history(
-        workbench_codex, workbench_claude, codex_roots, claude_roots, workspace=workspace, client=client)
+        workbench_codex, workbench_claude, codex_roots, claude_roots, workspace=workspace, client=client,
+        session_id=session_id, history_ref=history_ref)
     warnings = []
     if agy_models is not None and client in (None, "agy"):
         rows = sorted(rows + local_agy_rows(workspace, agy_models, warnings), key=lambda r: r["updated_at"], reverse=True)
@@ -998,6 +1059,16 @@ def terminal_history_files(pids, client, *, endpoints=None):
 def terminal_history_refs(pid, client):
     paths = terminal_history_files([pid], client).get(pid, ())
     return sorted({history_module()._session_ref(client, path) for path in paths})
+
+
+def terminal_tab_refs(pids, client):
+    """Bind only a unique writable conversation file; never guess by mtime."""
+    found = {}
+    for pid, paths in terminal_history_files(pids, client).items():
+        candidates = [p for p in paths if history_module()._valid_id(p.stem)]
+        if len(candidates) == 1:
+            found[str(pid)] = history_module()._session_ref(client, candidates[0])
+    return found
 
 
 def codex_transcript_target(row, path):
@@ -1832,7 +1903,7 @@ def build_launch(key, model, smoke=False, workspace=None, session_mode="new", ga
 
 
 def launch(model, smoke=False, selected_key=None, selected_name=None, workspace=None, session_mode="new", gateway=None,
-           config_dir=None, permission_mode="restricted", reasoning_effort=None):
+           config_dir=None, permission_mode="restricted", reasoning_effort=None, session_id=None):
     if not CLAUDE.is_file():
         raise RuntimeError("请到「更新与客户端」安装 Claude Code。")
     key = selected_key if selected_key is not None else read_key()
@@ -1843,6 +1914,10 @@ def launch(model, smoke=False, selected_key=None, selected_name=None, workspace=
     command, environment = build_launch(key, model, smoke, cwd, session_mode, gateway,
                                         config_dir=config_dir, isolated_branch=config_dir is not None,
                                         permission_mode=permission_mode, reasoning_effort=reasoning_effort)
+    if session_id is not None:
+        if smoke or session_mode != "new":
+            raise RuntimeError("只有新建 Claude 会话可指定新的会话 ID。")
+        command += ["--session-id", str(uuid.UUID(session_id))]
     if selected_name:
         print("本机调用 Key：" + selected_name, flush=True)
     print("网关：" + gateway + "；模型：" + model, flush=True)
@@ -1992,7 +2067,8 @@ def main():
         "profile-pricing", "save-pricing-source-stdin",
         "gui-state", "terminal-history-refs", "history-list", "history-list-global", "history-archive-stdin", "history-rename-stdin", "history-projects", "history-project-archive-stdin", "history-project-create-stdin", "history-project-rename-stdin", "history-project-delete-stdin", "history-project-assign-stdin", "history-launch", "history-import-launch", "history-resume-original",
         "profile-models", "add-profile-stdin", "remove-profile", "set-gateway-stdin",
-        "set-profile-gateway-stdin", "launch", "codex-launch", "agy-launch", "agy-history",
+        "set-profile-gateway-stdin", "replace-profile-key-stdin", "project-navigator-stdin", "terminal-tab-refs-stdin",
+        "launch", "codex-launch", "agy-launch", "agy-history",
         "tools-get", "tools-save", "tools-import",
         "screen-probe", "codex-open", "codex-transcripts-stdin", "codex-queue-stdin", "codex-queue-start-stdin", "codex-official-status",
         "codex-official-login", "codex-official-logout", "codex-official-launch",
@@ -2046,7 +2122,8 @@ def main():
         views = {}
         for key, target in targets.items():
             live = bool(target.get("endpoint"))
-            page = dict(path=target["path"], id=target["id"], live=live)
+            page = dict(path=target["path"], id=target["id"], live=live,
+                        history_ref=history_module()._session_ref("codex", Path(target["path"])))
             if live and key in visible:
                 page["interaction"] = codex_live.interaction(target)
             views[key] = page
@@ -2095,13 +2172,23 @@ def main():
         return 0
     if arguments.action == "plan": plan(arguments.model); return 0
     if arguments.action == "gui-state": gui_state(); return 0
+    if arguments.action == "project-navigator-stdin":
+        history_list(navigator_models=json.load(sys.stdin))
+        return 0
+    if arguments.action == "terminal-tab-refs-stdin":
+        print(json.dumps(terminal_tab_refs(json.load(sys.stdin), arguments.client)))
+        return 0
     if arguments.action == "terminal-history-refs":
         print(json.dumps(terminal_history_refs(arguments.terminal_pid, arguments.client)))
         return 0
-    if arguments.action == "history-list": history_list(arguments.workspace, arguments.client, arguments.include_archived); return 0
+    if arguments.action == "history-list":
+        history_list(arguments.workspace, arguments.client, arguments.include_archived,
+                     session_id=arguments.session_id, history_ref=arguments.history_ref)
+        return 0
     if arguments.action == "history-list-global":
         global_history_list(arguments.workspace, arguments.client, arguments.include_archived,
-                            json.load(sys.stdin) if arguments.include_agy else None)
+                            json.load(sys.stdin) if arguments.include_agy else None,
+                            session_id=arguments.session_id, history_ref=arguments.history_ref)
         return 0
     if arguments.action == "history-archive-stdin": archive_history_from_stdin(); return 0
     if arguments.action == "history-rename-stdin": history_metadata_from_stdin("rename"); return 0
@@ -2131,6 +2218,8 @@ def main():
         if not arguments.profile_id: raise RuntimeError("缺少 profile-id。")
         profile_models(arguments.profile_id, arguments.gateway_url); return 0
     if arguments.action == "add-profile-stdin": add_profile_from_stdin(); return 0
+    if arguments.action == "replace-profile-key-stdin":
+        replace_profile_key_from_stdin(arguments.profile_id); return 0
     if arguments.action == "remove-profile":
         if not arguments.profile_id: raise RuntimeError("缺少 profile-id。")
         remove_profile_key(arguments.profile_id); return 0
@@ -2144,7 +2233,8 @@ def main():
         if not arguments.profile_id or not arguments.workspace:
             raise RuntimeError("启动 Claude 时必须指定 profile-id 和工作目录。")
         return launch_profile(arguments.profile_id, arguments.model, arguments.workspace, arguments.session_mode, arguments.gateway_url,
-                              permission_mode=arguments.permission_mode, reasoning_effort=arguments.reasoning_effort)
+                              permission_mode=arguments.permission_mode, reasoning_effort=arguments.reasoning_effort,
+                              session_id=arguments.session_id)
     if arguments.action == "codex-launch":
         if not arguments.profile_id or not arguments.workspace:
             raise RuntimeError("启动 Codex 时必须指定 profile-id 和工作目录。")

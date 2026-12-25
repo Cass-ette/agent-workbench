@@ -67,3 +67,23 @@ it("不确定的提交保留输入且不自动重发，切换线程隔离草稿"
   expect(field().value).toBe("");
   expect(screen.queryByRole("alert")).toBeNull();
 });
+
+it('重新加载原线程时恢复阅读位置，新线程不继承旧位置', async () => {
+  vi.useFakeTimers();
+  let id = 'first';
+  invoke.mockImplementation(async () => ({ id, phase: 'completed', messages: [{ id: 'm', role: 'user', text: '历史' }] }));
+  const view = (active: boolean) => <ConversationPane {...props} active={active} sessionId="one" />;
+  const { container, rerender } = render(view(true));
+  await step();
+  const log = () => container.querySelector<HTMLDivElement>('.chat-scroll')!;
+  Object.defineProperties(log(), { clientHeight: { value: 300 }, scrollHeight: { value: 1600 } });
+  log().scrollTop = 320;
+  fireEvent.scroll(log());
+  rerender(view(false));
+  rerender(view(true));
+  await step();
+  expect(log().scrollTop).toBe(320);
+  id = 'second';
+  await step(600);
+  expect(screen.queryByTitle('回到最新消息')).toBeNull();
+});

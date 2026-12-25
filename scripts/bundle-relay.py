@@ -47,7 +47,7 @@ def bundle(target):
         root = Path(temp)
         stage = root / 'relay'
         (stage / 'public').mkdir(parents=True)
-        for item in ('config.js', 'desktop.js', 'host.js', 'public/channel.js', 'package.json'):
+        for item in ('config.js', 'desktop.js', 'host.js', 'phone.js', 'public/channel.js', 'package.json'):
             shutil.copyfile(ROOT / 'relay' / item, stage / item)
         for item in ('package.json', 'package-lock.json'):
             shutil.copyfile(ROOT / 'relay' / item, root / item)

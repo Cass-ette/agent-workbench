@@ -19,7 +19,7 @@ struct ChatPane: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ChatTimeline(state: state, client: client, workspace: workspace)
+                ChatTimeline(position: chat.readingPosition, state: state, client: client, workspace: workspace)
             }
             VStack(alignment: .leading, spacing: 10) {
                 if let approval = state.approval, !state.closed {
@@ -127,7 +127,8 @@ struct ChatPane: View {
         let reclaim: (() -> Void)? = chat.lease.hasRemoteControl ? { chat.reclaim() } : nil
         let canSubmit = chat.canSendDraft || chat.canQueueDraft
         return ChatComposer(draft: $chat.draft, attachments: $chat.attachments, client: client, model: state.model.isEmpty ? model : state.model,
-                            status: status, placeholder: state.messages.isEmpty ? "想完成什么？" : "继续对话…",
+                            workspace: workspace,
+                            status: status, placeholder: state.messages.isEmpty ? "想完成什么？（输入 @ 引用项目文件）" : "继续对话…（输入 @ 引用项目文件）",
                             closed: state.closed, canSend: canSubmit, send: send,
                             reclaim: reclaim, stop: interrupt,
                             interruptAndSend: state.canStop ? { chat.enqueueDraft(interrupt: true) } : nil,
@@ -137,6 +138,7 @@ struct ChatPane: View {
 }
 
 struct ChatTimeline: View {
+    let position: ChatReadingPosition
     let state: ChatSnapshot
     let client: ClientKind
     let workspace: String
@@ -205,23 +207,15 @@ struct ChatTimeline: View {
                             .id(state.last_input_id)
                     }
                     Color.clear.frame(height: 1).id("latest")
-                        .onAppear { atBottom = true }
-                        .onDisappear { atBottom = false }
                 }
                 .frame(maxWidth: 780)
                 .padding(.horizontal, 28).padding(.top, 24)
                 .frame(maxWidth: .infinity)
-            }
-            .onAppear { scroll.scrollTo("latest", anchor: .bottom) }
-            .onChange(of: pageHeight) { _, _ in
-                if atBottom { scroll.scrollTo("latest", anchor: .bottom) }
-            }
-            .onChange(of: state.revision) { _, _ in
-                if atBottom { scroll.scrollTo("latest", anchor: .bottom) }
+                .background(ChatScrollTracker(position: position, following: $atBottom))
             }
             .overlay(alignment: .bottomTrailing) {
                 if !atBottom {
-                    Button { scroll.scrollTo("latest", anchor: .bottom) } label: {
+                    Button { position.top = nil; atBottom = true; scroll.scrollTo("latest", anchor: .bottom) } label: {
                         Image(systemName: "arrow.down")
                     }
                     .help("回到最新消息").padding(12)
@@ -296,11 +290,107 @@ private struct ChatFilePreview: View {
     }
 }
 
+struct ChatActivityItem: Equatable {
+    enum Kind: String, Equatable {
+        case read, edit, command, search, other
+        var label: String {
+            switch self {
+            case .read: "读取"
+            case .edit: "编辑"
+            case .command: "命令"
+            case .search: "搜索"
+            case .other: "操作"
+            }
+        }
+        var icon: String {
+            switch self {
+            case .read: "doc.text"
+            case .edit: "pencil.line"
+            case .command: "terminal"
+            case .search: "magnifyingglass"
+            case .other: "wrench"
+            }
+        }
+        var tintKey: String {
+            switch self {
+            case .read: "green"
+            case .edit: "peach"
+            case .command: "accent"
+            case .search: "teal"
+            case .other: "muted"
+            }
+        }
+    }
+
+    let kind: Kind
+    let detail: String
+
+    static func classify(_ raw: String) -> ChatActivityItem {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let commandPrefixes = ["运行", "执行", "命令", "终端", "run ", "exec ", "bash ", "sh ", "shell ", "cmd ", "command:", "$ "]
+        let editPrefixes = ["编辑", "修改", "写入", "创建", "删除", "更新", "应用补丁", "补丁", "文件改动", "edit ", "write ", "patch ", "apply_patch", "apply patch", "create ", "delete ", "update ", "file change"]
+        let readPrefixes = ["读取", "查看", "打开", "阅读", "read ", "view ", "open ", "inspect ", "cat "]
+        let searchPrefixes = ["搜索", "查找", "检索", "联网", "search ", "grep ", "rg ", "find ", "glob ", "web "]
+        if commandPrefixes.contains(where: { lower.hasPrefix($0) }) { return ChatActivityItem(kind: .command, detail: trimmed) }
+        if editPrefixes.contains(where: { lower.hasPrefix($0) }) { return ChatActivityItem(kind: .edit, detail: trimmed) }
+        if readPrefixes.contains(where: { lower.hasPrefix($0) }) { return ChatActivityItem(kind: .read, detail: trimmed) }
+        if searchPrefixes.contains(where: { lower.hasPrefix($0) }) { return ChatActivityItem(kind: .search, detail: trimmed) }
+        return ChatActivityItem(kind: .other, detail: trimmed)
+    }
+
+    static func summary(of items: [ChatActivityItem]) -> String {
+        var counts: [Kind: Int] = [:]
+        for item in items { counts[item.kind, default: 0] += 1 }
+        var parts: [String] = []
+        if let n = counts[.edit], n > 0 { parts.append("编辑 \(n)") }
+        if let n = counts[.command], n > 0 { parts.append("命令 \(n)") }
+        if let n = counts[.read], n > 0 { parts.append("读取 \(n)") }
+        if let n = counts[.search], n > 0 { parts.append("搜索 \(n)") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+struct ChatAtMention: Equatable {
+    let startIndex: String.Index
+    let query: String
+
+    static func extract(from text: String) -> ChatAtMention? {
+        guard !text.isEmpty else { return nil }
+        var idx = text.endIndex
+        while idx > text.startIndex {
+            let prev = text.index(before: idx)
+            let ch = text[prev]
+            if ch == "@" {
+                let validBoundary: Bool
+                if prev == text.startIndex {
+                    validBoundary = true
+                } else {
+                    let before = text[text.index(before: prev)]
+                    validBoundary = before.isWhitespace || "([{\",;:'".contains(before)
+                }
+                guard validBoundary else { return nil }
+                let query = String(text[idx..<text.endIndex])
+                guard query.count <= 120, !query.contains(where: \.isWhitespace) else { return nil }
+                return ChatAtMention(startIndex: prev, query: query)
+            }
+            if ch.isWhitespace { return nil }
+            idx = prev
+        }
+        return nil
+    }
+
+    func applying(path: String, to text: String) -> String {
+        String(text[..<startIndex]) + "@\(path) "
+    }
+}
+
 struct ChatComposer: View {
     @Binding var draft: String
     @Binding var attachments: [ChatAttachment]
     let client: ClientKind
     let model: String
+    var workspace: String = ""
     let status: String
     let placeholder: String
     let closed: Bool
@@ -317,6 +407,13 @@ struct ChatComposer: View {
     @State private var focused = false
     @State private var dragging = false
     @State private var attachmentError = ""
+    @State private var mentionFiles: [String] = []
+    @State private var dismissedMention = false
+
+    private var activeMention: ChatAtMention? {
+        guard !closed, !workspace.isEmpty, !dismissedMention else { return nil }
+        return ChatAtMention.extract(from: draft)
+    }
 
     private func chooseFiles() {
         let panel = NSOpenPanel()
@@ -343,6 +440,38 @@ struct ChatComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if let mention = activeMention, !mentionFiles.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("引用项目文件").font(.caption2).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("收起") { dismissedMention = true; mentionFiles = [] }
+                            .buttonStyle(.borderless).font(.caption2)
+                    }.padding(.horizontal, 6)
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(mentionFiles, id: \.self) { path in
+                                Button {
+                                    draft = mention.applying(path: path, to: draft)
+                                    mentionFiles = []
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "doc.text").font(.caption).foregroundStyle(palette.color("accent"))
+                                        Text(verbatim: path).font(.system(size: 12, design: .monospaced))
+                                            .lineLimit(1).truncationMode(.middle)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(.horizontal, 8).padding(.vertical, 4)
+                                    .background(palette.color("mantle"), in: RoundedRectangle(cornerRadius: 6))
+                                    .contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                    }.frame(maxHeight: 140)
+                }
+                .padding(6)
+                .background(palette.color("surface0").opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+            }
             if !attachments.isEmpty { ChatAttachmentStrip(items: $attachments) }
             if !attachmentError.isEmpty {
                 Text(verbatim: attachmentError).font(.caption).foregroundStyle(palette.color("red"))
@@ -412,6 +541,21 @@ struct ChatComposer: View {
         .onDrop(of: [UTType.fileURL, .image], isTargeted: $dragging) { _ in
             attach(NSPasteboard(name: .drag))
         }
+        .onChange(of: draft) { _, next in
+            if ChatAtMention.extract(from: next) == nil { dismissedMention = false }
+        }
+        .task(id: "\(workspace)|\(activeMention?.query ?? "\0")") {
+            guard let mention = activeMention else { mentionFiles = []; return }
+            try? await Task.sleep(for: .milliseconds(90))
+            guard !Task.isCancelled else { return }
+            let dir = workspace
+            let query = mention.query
+            let files = await Task.detached(priority: .utility) {
+                GitWorkspace.listFiles(workspace: dir, query: query, limit: 12)
+            }.value
+            guard !Task.isCancelled, activeMention?.query == query else { return }
+            mentionFiles = files
+        }
     }
 }
 
@@ -440,15 +584,42 @@ private struct ChatDetails: View {
     let diff: String
     @Environment(\.workbenchPalette) private var palette
     var body: some View {
+        let items = activities.map(ChatActivityItem.classify)
+        let summary = ChatActivityItem.summary(of: items)
         VStack(alignment: .leading, spacing: 10) {
-            if !activities.isEmpty {
-                DisclosureGroup("本轮操作 · \(activities.count)") {
+            if !items.isEmpty {
+                DisclosureGroup {
                     VStack(alignment: .leading, spacing: 5) {
-                        ForEach(activities.indices, id: \.self) { index in
-                            Text(verbatim: activities[index]).textSelection(.enabled)
+                        ForEach(items.indices, id: \.self) { index in
+                            let item = items[index]
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: item.kind.icon)
+                                    .font(.caption)
+                                    .foregroundStyle(palette.color(item.kind.tintKey))
+                                    .frame(width: 14, alignment: .center)
+                                    .padding(.top, 2)
+                                Text(item.kind.label)
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(palette.color(item.kind.tintKey))
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(palette.color("base"), in: RoundedRectangle(cornerRadius: 4))
+                                Text(verbatim: item.detail)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(palette.color("text"))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 5)
+                            .background(palette.color("base"), in: RoundedRectangle(cornerRadius: 6))
                         }
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
+                } label: {
+                    Label("本轮操作 · \(items.count)" + (summary.isEmpty ? "" : "（\(summary)）"), systemImage: "checklist")
+                        .font(.callout)
                 }
+                .padding(10)
+                .background(palette.color("mantle"), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.color("surface1")))
             }
             if !diff.isEmpty {
                 DisclosureGroup {

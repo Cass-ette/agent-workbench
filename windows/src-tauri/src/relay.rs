@@ -140,8 +140,32 @@ fn start(app: AppHandle) -> Result<Host, String> {
     })
 }
 
+impl Relay {
+    pub(super) fn phone_status(&self) -> Option<Value> {
+        self.0.lock().ok()?.as_ref()?.status.get("phone").cloned()
+    }
+
+    pub(super) fn phone_request(&self, request: &Value) -> Result<Value, String> {
+        let mut current = self.0.lock().map_err(|_| "接续服务状态不可用")?;
+        let host = current.as_mut().ok_or("请先开启 Remote Control")?;
+        let phone = &host.status["phone"];
+        if !phone.is_object() || phone["hostId"] != request["hostId"] || phone["origin"] != request["origin"]
+            || !matches!(request["action"].as_str(), Some("enroll" | "view" | "control" | "deny")) {
+            return Err("请重新连接并核对验证器状态。".into());
+        }
+        let mut fields = json!({});
+        for key in ["action", "hostId", "origin", "key", "nonce", "signature", "id"] {
+            if let Some(value) = request.get(key) { fields[key] = value.clone(); }
+        }
+        let message = json!({"phoneRequest":fields}).to_string();
+        if message.len() > 2048 { return Err("验证请求过大。".into()); }
+        host.send(&message)?;
+        Ok(json!({"submitted":true}))
+    }
+}
+
 fn device_command(action: &str, id: &str) -> Result<String, String> {
-    if !matches!(action, "view" | "control" | "revoke")
+    if !matches!(action, "view" | "control" | "revoke" | "phone-accept" | "phone-reject" | "phone-remove")
         || id.len() != 20
         || !id.bytes().all(|b| b.is_ascii_hexdigit())
     {
@@ -186,6 +210,9 @@ pub fn remote_control(
 fn approvals_are_single_commands() {
     let id = "abcdef1234567890abcd";
     assert!(device_command("view", id).is_ok());
+    assert!(device_command("phone-accept", id).is_ok());
+    assert!(device_command("phone-remove", id).is_ok());
+    assert!(device_command("enroll", id).is_err());
     assert!(device_command("control\nquit", id).is_err());
     assert!(device_command("revoke", "abcdef1234567890abc\n").is_err());
 }

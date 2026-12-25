@@ -7,6 +7,15 @@ import SwiftUI
 @MainActor
 final class RemoteControl: ObservableObject {
     struct Status: Decodable {
+        struct Phone: Codable {
+            struct Request: Codable { let id, nonce: String }
+            struct Receipt: Codable { let nonce, action: String }
+            let origin, hostId: String
+            let enrolled, candidate: String?
+            let requests: [Request]
+            let last: Receipt?
+        }
+        let phone: Phone?
         struct Device: Decodable, Identifiable { let id: String; let mode: String }
         let origin, hostId, qr: String
         let online, temporary: Bool
@@ -96,6 +105,18 @@ final class RemoteControl: ObservableObject {
         writes.async { try? input.write(contentsOf: bytes) }
     }
 
+    func forwardPhoneRequest(_ request: [String: Any]) throws {
+        guard let phone = status?.phone, running, input != nil,
+              let action = request["action"] as? String, ["enroll", "view", "control", "deny"].contains(action),
+              request["hostId"] as? String == phone.hostId, request["origin"] as? String == phone.origin else {
+            throw RemoteWorkbenchError.invalid("请重新连接并核对验证器状态。")
+        }
+        let fields = request.filter { ["action", "hostId", "origin", "key", "nonce", "signature", "id"].contains($0.key) }
+        let data = try JSONSerialization.data(withJSONObject: ["phoneRequest": fields])
+        guard data.count <= 2048 else { throw RemoteWorkbenchError.invalid("验证请求过大。") }
+        send(String(decoding: data, as: UTF8.self))
+    }
+
     private func receive(_ line: Data, from child: Process) async {
         guard process === child, let model,
               let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
@@ -131,6 +152,27 @@ struct RemoteControlPanel: View {
             if !control.error.isEmpty { Text(control.error).foregroundStyle(.red) }
             if let state = control.status {
                 Label(state.online ? "已连接 · \(state.origin)" : "正在重连 · 请检查中继和网络", systemImage: state.online ? "lock.shield" : "wifi.exclamationmark")
+                if let phone = state.phone {
+                    if let id = phone.enrolled {
+                        HStack {
+                            Text("手机验证器").font(.callout)
+                            Text(id).monospaced()
+                            Spacer()
+                            Button("解除绑定", role: .destructive) { control.send("phone-remove \(id)") }
+                        }
+                    } else if let id = phone.candidate {
+                        Text("请与本人手机核对以下指纹。绑定后，该手机可以批准新浏览器查看或接管任务。")
+                            .font(.callout).fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            Text(id).monospaced()
+                            Spacer()
+                            Button("拒绝") { control.send("phone-reject \(id)") }
+                            Button("绑定验证器") { control.send("phone-accept \(id)") }
+                        }
+                    } else {
+                        Text("可选：Android 通过 SSH 连接本机后，在「手机验证器」申请绑定。").font(.caption)
+                    }
+                }
                 if state.online {
                     HStack(spacing: 15) {
                         if let bytes = Data(base64Encoded: state.qr), let image = NSImage(data: bytes) {

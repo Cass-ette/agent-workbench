@@ -60,3 +60,22 @@ $\BadCommand{a}$` + "\n\n```python\nprint('$x_i$')\n```";
     page.window.close();
   }
 });
+
+it('Android 恢复阅读位置后不跟随新内容，点回到最新后重新跟随', () => {
+  const page = new JSDOM('', { runScripts: 'outside-only' });
+  try {
+    const host = page.window;
+    const offsets: number[] = [];
+    host.scrollTo = (_x: number, y: number) => { offsets.push(y); };
+    host.updateChat = () => {};
+    Object.defineProperty(host.document.documentElement, 'scrollHeight', { value: 1800 });
+    host.eval(readFileSync('../android/app/src/main/assets/ChatMarkdown/mobile.js', 'utf8'));
+    host.patchChat({ restoreTop: 230 });
+    host.patchChat({});
+    host.dispatchEvent(new host.Event('resize'));
+    expect(offsets).toEqual([230]);
+    host.followChat();
+    host.patchChat({});
+    expect(offsets).toEqual([230, 1800, 1800]);
+  } finally { page.window.close(); }
+});

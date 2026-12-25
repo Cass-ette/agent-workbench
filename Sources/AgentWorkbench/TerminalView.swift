@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 /// The trailing space lets the user keep composing the command without running it.
 @MainActor
 final class FileDropTerminalView: LocalProcessTerminalView {
+    var acceptsLocalPaths = true
     var onLocalInput: (() -> Void)?
     var remotePTYSize: winsize?
     var remoteSizeIsActive: (() -> Bool)?
@@ -26,7 +27,7 @@ final class FileDropTerminalView: LocalProcessTerminalView {
         isSelectedForInput = selected
         if selected {
             isHidden = false
-            registerForDraggedTypes([.fileURL, .png, .tiff])
+            if acceptsLocalPaths { registerForDraggedTypes([.fileURL, .png, .tiff]) }
         } else {
             unregisterDraggedTypes()
             if let window, window.firstResponder === self { window.makeFirstResponder(nil) }
@@ -35,7 +36,7 @@ final class FileDropTerminalView: LocalProcessTerminalView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard isSelectedForInput, !isHiddenOrHasHiddenAncestor,
+        guard acceptsLocalPaths, isSelectedForInput, !isHiddenOrHasHiddenAncestor,
               sender.draggingSourceOperationMask.contains(.copy),
               (!fileURLs(from: sender.draggingPasteboard).isEmpty ||
                NSImage.canInit(with: sender.draggingPasteboard)) else { return [] }
@@ -53,6 +54,10 @@ final class FileDropTerminalView: LocalProcessTerminalView {
     func performFileDrop(from pasteboard: NSPasteboard) -> Bool {
         guard isSelectedForInput, !isHiddenOrHasHiddenAncestor else { return false }
         var urls = fileURLs(from: pasteboard)
+        if !acceptsLocalPaths {
+            if !urls.isEmpty || NSImage.canInit(with: pasteboard) { NSSound.beep(); return true }
+            return false
+        }
         if urls.isEmpty {
             do {
                 if let image = try ClipboardAttachment.saveImage(from: pasteboard, in: attachmentDirectory) {
@@ -207,6 +212,7 @@ struct EmbeddedAgentTerminal: NSViewRepresentable {
     @ObservedObject var style: SharedTerminalStyle
     @Environment(\.workbenchPalette) private var palette
     let launch: TerminalLaunchSpec?
+    var acceptsLocalPaths = true
     let onExit: (Int32?) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -223,6 +229,7 @@ struct EmbeddedAgentTerminal: NSViewRepresentable {
         }
         let view = FileDropTerminalView(frame: .zero, font: style.font,
                                         options: TerminalOptions(scrollback: style.settings.scrollback))
+        view.acceptsLocalPaths = acceptsLocalPaths
         view.processDelegate = context.coordinator
         control.keepProcessDelegate(context.coordinator)
         control.attach(view)
@@ -277,20 +284,36 @@ struct TerminalPanel: View {
     @Environment(\.workbenchPalette) private var palette
     let isFullScreen: Bool
     let onToggleFullScreen: () -> Void
+    @Binding var isSetupCollapsed: Bool
     let isEmpty: Bool
     let onChooseWorkspace: () -> Void
+    let gitStatus: GitStatusSnapshot
+    @Binding var isDiffPresented: Bool
+    let onRefreshGit: () -> Void
     @State private var renameTarget: TerminalSession?
 
+    private func dotColor(_ kind: SessionStatusDotKind) -> SwiftUI.Color {
+        switch kind {
+        case .running: palette.color("green")
+        case .approval: palette.color("peach")
+        case .unread: palette.color("accent")
+        case .failed: palette.color("red")
+        case .ended: palette.color("overlay0")
+        }
+    }
+
     var body: some View {
+        let activeSession = model.selectedTerminal
+        let activeDot = activeSession.map { model.activity($0).dotKind(running: $0.isRunning) } ?? .ended
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Circle()
-                    .fill(model.selectedTerminal?.isRunning == true ? Color.accentColor : Color.secondary)
-                    .frame(width: 7, height: 7)
-                Text(model.selectedTerminal?.title ?? "终端工作区")
+                    .fill(dotColor(activeDot))
+                    .frame(width: 8, height: 8)
+                Text(activeSession?.title ?? "终端工作区")
                     .lineLimit(1).truncationMode(.tail)
                     .font(.system(size: 13, weight: .semibold))
-                if let session = model.selectedTerminal {
+                if let session = activeSession, session.sshHost == nil {
                     Button { renameTarget = session } label: { Image(systemName: "pencil") }
                         .buttonStyle(.borderless)
                         .help("重命名当前会话")
@@ -300,12 +323,80 @@ struct TerminalPanel: View {
                     }
                 }
                 Spacer()
-                Text(model.selectedTerminal?.workspace ?? "每个标签运行独立进程")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if let session = model.selectedTerminal, session.isRunning, session.chat == nil {
+                if let session = activeSession {
+                    Text("\(session.profileName) · \(session.model)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(palette.color("surface0").opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help("\(session.profileName) · \(session.permissions) · \(session.workspace)")
+                } else {
+                    Text("每个标签运行独立进程")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+                if let session = activeSession, session.sshHost == nil, session.client == .codex, session.chat == nil {
+                    Picker("会话视图", selection: Binding(
+                        get: { model.conversationTabs.contains(session.id) },
+                        set: { model.showConversation($0, for: session) }
+                    )) {
+                        Text("终端").tag(false)
+                        Text("对话").tag(true)
+                    }
+                    .labelsHidden().pickerStyle(.segmented).frame(width: 116).controlSize(.small)
+                    .help("切换终端与图形对话 (⌘⇧M)")
+                    Button {
+                        model.showConversation(!model.conversationTabs.contains(session.id), for: session)
+                    } label: { EmptyView() }
+                    .keyboardShortcut("m", modifiers: [.command, .shift])
+                    .frame(width: 0, height: 0).opacity(0)
+                    .accessibilityHidden(true)
+                }
+                if let session = activeSession, session.sshHost == nil {
+                    Button {
+                        Task { await model.openForkForSession(session) }
+                    } label: {
+                        Label(model.isResolvingFork ? "核对中…" : "换 API 继续", systemImage: "arrow.triangle.branch")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .disabled(model.isResolvingFork)
+                    .help("把当前对话上下文分支到另一套 API 配置或模型继续，原对话完整保留")
+                }
+                if activeSession?.sshHost == nil && !(activeSession?.workspace ?? model.workspace).isEmpty {
+                    Button {
+                        isDiffPresented.toggle()
+                        onRefreshGit()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.text.magnifyingglass")
+                            Text(gitStatus.isRepo ? gitStatus.branch : "变更").lineLimit(1)
+                            if gitStatus.isRepo && !gitStatus.files.isEmpty {
+                                Text("\(gitStatus.files.count)")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .foregroundStyle(palette.color("onAccent"))
+                                    .background(palette.color("accent"), in: Capsule())
+                            }
+                        }.font(.caption)
+                    }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .tint(isDiffPresented ? palette.color("accent") : nil)
+                    .help(gitStatus.isRepo ? "Git 分支 \(gitStatus.branch) · 变更审阅与 Worktree (⌘⇧D)" : "打开变更审阅与 Worktree 面板 (⌘⇧D)")
+                }
+                if activeSession != nil && !isFullScreen {
+                    Button {
+                        isSetupCollapsed.toggle()
+                    } label: {
+                        Image(systemName: isSetupCollapsed ? "slider.horizontal.below.rectangle" : "chevron.up")
+                    }
+                    .buttonStyle(.borderless)
+                    .help(isSetupCollapsed ? "展开新任务配置栏" : "收起新任务配置栏")
+                    .accessibilityLabel(isSetupCollapsed ? "展开新任务配置栏" : "收起新任务配置栏")
+                }
+                if let session = activeSession, session.isRunning, session.chat == nil {
                     Button(role: .destructive) {
                         session.stop()
                     } label: {
@@ -337,37 +428,32 @@ struct TerminalPanel: View {
                 .help(isFullScreen ? "退出终端全屏" : "终端全屏")
             }
             .padding(.horizontal, 14)
-            .frame(height: 40)
-            .background(palette.color("mantle"))
+            .frame(height: 42)
+            .background(palette.color("base"))
+            .overlay(alignment: .bottom) { Divider() }
 
-            ProjectSessionTabs(items: model.terminalSessions.map {
-                ProjectTabItem(id: $0.id, title: $0.title, detail: "\($0.workspaceName) · \($0.profileName)", running: $0.isRunning)
-            }, selected: model.selectedTerminalID, palette: palette,
-               select: model.selectTerminal,
-               close: { id in if let session = model.terminalSessions.first(where: { $0.id == id }) { model.closeSession(session) } },
+            ProjectSessionTabs(items: model.tabLayout.tabs.map { tab in
+                let session = model.terminalSessions.first { $0.id == tab.id }
+                let hint = session != nil ? "" : tab.sshHost != nil ? "重新连接 · " : model.restoringTabID == tab.id ? "核对中 · " : "待恢复 · "
+                return ProjectTabItem(id: tab.id, title: session?.title ?? tab.title ?? "\(tab.client.title) · \(tab.model)",
+                                      detail: "\(hint)\(tab.workspaceName) · \(model.profileName(for: tab))",
+                                      running: session?.isRunning == true)
+            }, selected: model.tabLayout.selected, palette: palette,
+               select: model.selectTab, close: model.closeTab,
                move: model.moveTerminal,
-               rename: { id in renameTarget = model.terminalSessions.first { $0.id == id } })
-                .frame(height: model.terminalSessions.isEmpty ? 0 : 48)
+               rename: { id in renameTarget = model.terminalSessions.first { $0.id == id && $0.sshHost == nil } })
+                .frame(height: model.tabLayout.tabs.isEmpty ? 0 : 48)
                 .background(palette.color("mantle"))
                 .overlay(alignment: .bottom) { Divider() }
 
             if let session = model.selectedTerminal, let chat = session.chat {
                 ChatTerminalTransfer(model: model, session: session, chat: chat).id(session.id)
-            } else if let session = model.selectedTerminal, session.client != .agy {
+            } else if let session = model.selectedTerminal, session.sshHost == nil, session.client != .agy,
+                      model.conversationTabs.contains(session.id) || session.isRunning {
                 HStack {
-                    if session.client == .codex {
-                        Picker("会话视图", selection: Binding(
-                            get: { model.conversationTabs.contains(session.id) },
-                            set: { model.showConversation($0, for: session) }
-                        )) {
-                            Text("终端").tag(false)
-                            Text("对话").tag(true)
-                        }
-                        .labelsHidden().pickerStyle(.segmented).frame(width: 118).controlSize(.small)
-                    }
-                    Spacer()
                     if model.conversationTabs.contains(session.id) {
-                        Text(model.activity(session).label(running: session.isRunning))
+                        Text(model.activity(session).label(running: session.isRunning)).foregroundStyle(.secondary)
+                        Spacer()
                         if session.isRunning {
                             let open = model.interactiveTabs.contains(session.id)
                             Button {
@@ -379,11 +465,12 @@ struct TerminalPanel: View {
                             .help("在对话下方使用原终端确认、拒绝或输入命令")
                         }
                     } else {
+                        Spacer()
                         CurrentSessionReasoning(model: model, session: session).id(session.id)
                     }
                 }
-                    .font(.caption)
-                    .padding(.horizontal, 14).padding(.vertical, 5).background(palette.color("mantle"))
+                .font(.caption)
+                .padding(.horizontal, 14).padding(.vertical, 5).background(palette.color("mantle"))
             }
 
             GeometryReader { geometry in
@@ -394,10 +481,11 @@ struct TerminalPanel: View {
                             Image(systemName: "terminal")
                                 .font(.system(size: 28, weight: .light))
                                 .foregroundStyle(Color(nsColor: NSColor(hex: style.effectiveSettings(for: palette).foreground)).opacity(0.58))
-                            Text("准备运行")
+                            Text(model.tabLayout.tabs.isEmpty ? "准备运行" : "上次打开的 \(model.tabLayout.tabs.count) 个标签")
                                 .font(.system(size: 15, weight: .medium))
                                 .foregroundStyle(Color(nsColor: NSColor(hex: style.effectiveSettings(for: palette).foreground)))
-                            Text("选择模型和项目目录，然后启动一个 Agent 任务。")
+                            Text(model.tabLayout.tabs.isEmpty ? "选择模型和项目目录，然后启动一个 Agent 任务。" :
+                                 "点标签接续已保存的对话。不会自动启动进程，也不会重新发送消息。")
                                 .font(.system(size: 12))
                                 .foregroundStyle(Color(nsColor: NSColor(hex: style.effectiveSettings(for: palette).foreground)).opacity(0.7))
                             if model.workspace.isEmpty {
@@ -602,7 +690,8 @@ private struct TerminalSessionPane: View {
     let onExit: (Int32?) -> Void
 
     var body: some View {
-        EmbeddedAgentTerminal(control: session.control, style: style, launch: session.launchSpec, onExit: onExit)
+        EmbeddedAgentTerminal(control: session.control, style: style, launch: session.launchSpec,
+                              acceptsLocalPaths: session.sshHost == nil, onExit: onExit)
             .id(session.id)
             .opacity(isSelected ? 1 : 0)
             .allowsHitTesting(isSelected)

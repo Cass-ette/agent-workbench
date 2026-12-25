@@ -6,6 +6,7 @@ import WebSocket from 'ws'
 import qrcode from 'qrcode-generator'
 import { directory, digest, origin, read, save } from './config.js'
 import { desktop, rpc } from './desktop.js'
+import { phoneApprovals } from './phone.js'
 import { handshake, createIdentity, fingerprint } from './public/channel.js'
 
 const managed = process.argv[2] === '--managed'
@@ -28,6 +29,13 @@ const identity = {
 }
 const peers = new Map()
 const hostId = await fingerprint(btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.exportKey('raw', identity.publicKey)))))
+const phone = phoneApprovals({
+  origin: site.origin, hostId, enrolled: trust.phone,
+  persist(key) {
+    save(path, { ...trust, phone: key })
+    trust.phone = key
+  },
+})
 const log = message => { if (!managed) console.log(message) }
 const emit = data => process.stdout.write(JSON.stringify(data) + '\n')
 const requests = new Map()
@@ -47,6 +55,7 @@ function report() {
   if (!managed || stopping) return
   emit({ state: {
     origin: site.origin, hostId, online: socket?.readyState === 1, qr, temporary: !!config.qrOnly,
+    phone: phone.state(),
     pending: [...peers.values()].filter(p => p.id && !p.desktop).map(p => p.id),
     devices: Object.entries(trust.devices).map(([id, item]) => ({ id, mode: item.mode })),
   } })
@@ -75,6 +84,7 @@ let retry
 function disconnect(peer, notify = true) {
   if (peers.get(peer.route) !== peer) return
   peers.delete(peer.route)
+  phone.forget(peer)
   report()
   clearTimeout(peer.timer)
   peer.desktop?.close().catch(() => {})
@@ -87,6 +97,7 @@ function send(peer, packet, approved) {
   peer.ws.send(frame)
 }
 async function approve(peer, mode) {
+  phone.forget(peer)
   clearTimeout(peer.timer)
   peer.desktop = desktop(call, mode)
   report()
@@ -105,7 +116,9 @@ async function receive(peer, packet) {
     peer.channel = await peer.exchange.complete(peer.hello, packet.proof)
     peer.id = await fingerprint(peer.hello.id)
     const saved = trust.devices[peer.id]
+    if (peers.get(peer.route) !== peer) return
     if (saved?.key === peer.hello.id) return approve(peer, saved.mode)
+    if (managed) phone.request(peer)
     log('新设备 ' + peer.id + ' · 电脑 ' + hostId)
     log('请在浏览器核对两个指纹。只读输入 view ' + peer.id + '，允许接管输入 control ' + peer.id)
     send(peer, await peer.channel.seal({ pending: true }))
@@ -173,9 +186,33 @@ function connect() {
 }
 
 const input = createInterface({ input: process.stdin })
+function grant(peer, mode) {
+  if (!peer || peer.desktop || peers.get(peer.route) !== peer || peer.ws.readyState !== 1) return false
+  const devices = { ...trust.devices, [peer.id]: { key: peer.hello.id, mode } }
+  save(path, { ...trust, devices })
+  trust.devices = devices
+  approve(peer, mode).catch(() => disconnect(peer))
+  return true
+}
 input.on('line', line => {
   if (managed && line.startsWith('{')) {
-    const { rpc, response } = JSON.parse(line)
+    const { rpc, response, phoneRequest } = JSON.parse(line)
+    if (phoneRequest) {
+      try {
+        if (phoneRequest.hostId !== hostId || phoneRequest.origin !== site.origin) return
+        if (phoneRequest.action === 'enroll') {
+          if (phone.enroll(phoneRequest.key)) setTimeout(report, 120100).unref()
+        } else {
+          phone.answer(phoneRequest, (peer, action) => {
+            if (action !== 'deny') return grant(peer, action)
+            disconnect(peer)
+            return true
+          })
+        }
+      } catch { /* Invalid, expired or unpersistable request: do not grant access. */ }
+      report()
+      return
+    }
     requests.get(rpc)?.(response)
     return
   }
@@ -187,6 +224,11 @@ input.on('line', line => {
     return
   }
   if (!/^[a-f0-9]{20}$/.test(id)) return log('请输入有效设备指纹。')
+  if (managed && action.startsWith('phone-')) {
+    try { phone.local(action, id) } catch { /* Keep the previous binding. */ }
+    report()
+    return
+  }
   if (action === 'revoke') {
     delete trust.devices[id]
     if (config.qrOnly && socket?.readyState === 1) socket.send(JSON.stringify({ forget: id }))
@@ -197,9 +239,7 @@ input.on('line', line => {
   }
   const peer = [...peers.values()].find(item => item.id === id && !item.desktop)
   if (!peer || !['control', 'view'].includes(action)) return log('没有对应的待确认设备。')
-  trust.devices[id] = { key: peer.hello.id, mode: action }
-  save(path, trust)
-  approve(peer, action).catch(() => disconnect(peer))
+  try { grant(peer, action) } catch { log('未能保存授权，请检查设备信任目录。') }
 })
 function stop() {
   if (stopping) return

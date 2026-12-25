@@ -391,7 +391,19 @@ fn serve(mut stream: TcpStream, token: &str, app: tauri::AppHandle, running: Arc
         if !running.load(Ordering::SeqCst) {
             return Err("电脑已关闭接续服务".into());
         }
-        operation(&app, request)
+        // Only authenticated desktop RPC, never a browser routed by the relay.
+        if request["op"] == "phone-auth" {
+            uuid::Uuid::parse_str(request["client_id"].as_str().unwrap_or("")).map_err(|_| "控制端标识无效")?;
+            return app.state::<crate::relay::Relay>().phone_request(&request);
+        }
+        let state_request = request["op"] == "state";
+        let mut value = operation(&app, request)?;
+        if state_request {
+            if let Some(phone) = app.state::<crate::relay::Relay>().phone_status() {
+                value["phone_auth"] = phone;
+            }
+        }
+        Ok(value)
     });
     let body = match result {
         Ok(value) => json!({"ok":true,"value":value}),
@@ -435,7 +447,20 @@ fn session_rows(state: &AppState) -> Result<Vec<Value>, String> {
 
 #[tauri::command]
 pub fn terminal_activity(state: tauri::State<'_, AppState>) -> Result<Vec<Value>, String> {
-    session_rows(&state)
+    // Only the local webview needs native IDs. Keep them out of the phone's state.
+    let mut rows = session_rows(&state)?;
+    let terminals = state.terminals.lock().map_err(|_| "终端会话不可用")?.clone();
+    let chats = state.chats.lock().map_err(|_| "对话不可用")?.clone();
+    for row in &mut rows {
+        let Some(id) = row["id"].as_str() else { continue };
+        let thread = if let Some(chat) = chats.get(id) {
+            chat.external_target().ok().map(|(thread, _, _)| thread)
+        } else {
+            terminals.get(id).and_then(|terminal| terminal.conversation.bookmark_thread())
+        };
+        if let Some(thread) = thread { row["thread_id"] = json!(thread); }
+    }
+    Ok(rows)
 }
 
 fn is_running_history(row: &Value, reference: &str) -> bool {
@@ -548,7 +573,7 @@ pub(super) fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value,
             || !matches!(text("session_mode"), "" | "new")) {
             return Err("图形对话仅支持在工作台新建 Codex 会话。".into());
         }
-        let info = if text("scope") == "system" && text("history_action").is_empty() {
+        let started = if text("scope") == "system" && text("history_action").is_empty() {
             crate::start_global_terminal(client, workspace, app.clone(), state)?
         } else {
             let action = text("history_action");
@@ -618,7 +643,7 @@ pub(super) fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value,
                 .iter()
                 .find(|p| p.id == profile_id)
                 .map(|p| p.gateway.clone());
-            let info = crate::start_terminal(
+            crate::start_terminal(
                 StartTerminalRequest {
                     chat,
                     profile_id,
@@ -640,13 +665,15 @@ pub(super) fn operation(app: &tauri::AppHandle, request: Value) -> Result<Value,
                 },
                 app.clone(),
                 state,
-            )?;
-            info
+            )?
         };
-        let _ = app.emit("remote-terminal-created", &info);
-        return Ok(serde_json::to_value(info).map_err(|e| e.to_string())?);
+        let _ = app.emit("remote-terminal-created", &started);
+        return Ok(serde_json::to_value(started.info).map_err(|e| e.to_string())?);
     }
     let id = text("session_id");
+    if !state.remote_sessions.lock().map_err(|_| "会话不可用")?.contains_key(id) {
+        return Err("该会话不可远程接续。".into());
+    }
     if op == "conversation-file" {
         return crate::conversation_file::preview(&state, id, text("path"));
     }
@@ -1050,6 +1077,7 @@ pub fn set_remote_enabled(
     state.remote.set(app, enabled)?;
     let mut config = state.config.lock().map_err(|_| "配置不可用")?;
     config.remote_enabled = enabled;
+    if !enabled { state.ssh_bridge.stop()?; }
     if let Some(permissions) = permissions {
         config.remote_permissions = permissions;
     }

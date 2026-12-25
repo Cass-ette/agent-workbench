@@ -105,7 +105,8 @@ print(json.dumps({"home": os.environ["HOME"], "args": sys.argv[1:], "cwd": os.ge
         native = json.loads(path.read_text())
         self.assertEqual(native["mcpServers"]["workbench_remote"],
                          {"serverUrl": "https://example.org/mcp", "headers": {"X-Test": "yes"}})
-        self.assertEqual(Path(native["mcpServers"]["workbench_screen"]["args"][0]).name, "screen_mcp.py")
+        self.assertEqual(native["mcpServers"]["workbench_screen"]["args"],
+                         ["-B", str(BACKEND.with_name("screen_mcp.py"))])
         self.assertFalse((self.root / ".gemini").exists())
         save({"config": "{}"})
         self.invoke("agy-launch", "--session-id", str(uuid.uuid4()))

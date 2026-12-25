@@ -350,6 +350,41 @@ class BridgeTests(unittest.TestCase):
             self.assertNotIn("phone-gateway-key", str(env))
             self.assertEqual(workspace, home)
 
+    def test_jump_uses_independent_trust_for_two_hosts_and_no_tcp_listener(self):
+        route = "8ee70182-b726-4a45-864c-b7797bacb421"
+        target = dict(host="127.0.0.1", port=22, platform="macos", user="user", jump="lab",
+                      id="01a1ec86-bf14-70f2-8144-874b179beb72", route=route,
+                      host_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "A" * 43)
+        with tempfile.TemporaryDirectory() as home:
+            args = shlex.split(B.paired_ssh_arguments("/usr/bin/ssh", Path(home), {}, target,
+                                                      target["host"], "user", 22, "helper"))
+            self.assertIn("StrictHostKeyChecking=yes", args)
+            self.assertEqual(args[-2:], ["127.0.0.1", "helper"])
+            proxy = shlex.split(next(arg for arg in args if arg.startswith("ProxyCommand=")).split("=", 1)[1])
+            self.assertIn("StrictHostKeyChecking=yes", proxy)
+            self.assertIn("BatchMode=yes", proxy)
+            self.assertEqual(proxy[-4:], ["lab", "nc", "-U", f"/tmp/awb-{route}.sock"])
+            self.assertNotIn(target["host_key"], " ".join(proxy))
+            self.assertEqual(next(Path(home).rglob("known_hosts")).read_text(), "127.0.0.1 " + target["host_key"] + "\n")
+            for change in [dict(jump="-o"), dict(jump="lab;id"), dict(route="../other"), dict(route=""),
+                           dict(host="localhost"), dict(platform=""), dict(port=2222)]:
+                with self.assertRaises(ValueError):
+                    B.jump_proxy("ssh", {**target, **change})
+
+    def test_server_launch_is_a_fixed_command_in_a_quoted_directory(self):
+        with tempfile.TemporaryDirectory() as home, patch.object(B.shutil, "which", side_effect=lambda name, **kw: "/usr/bin/" + name):
+            target = dict(host="lab", config_port=True, port=22)
+            payload = dict(client="ssh", ssh=target, ssh_agent="codex", ssh_project="~/a'b $(echo hello)")
+            args, _, _ = B.launch_spec(payload, home)
+            self.assertEqual(args[0], "/usr/bin/ssh")
+            self.assertNotIn("-p", args)
+            self.assertEqual(args[-2], "lab")
+            self.assertEqual(shlex.split(args[-1]), ["cd", "./a'b $(echo hello)", "&&", "exec", "codex"])
+            for change in [dict(ssh_project="-"), dict(ssh_project="/a\npwd"), dict(ssh_agent="claude;id"),
+                           dict(ssh={**target, "platform": "windows"})]:
+                with self.assertRaises(ValueError):
+                    B.launch_spec({**payload, **change}, home)
+
     @unittest.skipUnless(shutil.which("ssh-keygen"), "OpenSSH needed for the pairing test")
     def test_ssh_pairing_pins_host_and_remembers_only_after_key_authentication(self):
         with tempfile.TemporaryDirectory() as home:

@@ -1,13 +1,16 @@
+import { useChatScroll } from "./useChatScroll";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { ArrowDown, ArrowUp, Eye, TerminalSquare } from "lucide-react";
 import { useChatAttachments } from "./ChatAttachments";
+import { useAtFileMention } from "./ChatFileMention";
 import { Reply } from "./ChatPane";
 import { UserMessage } from "./ChatMarkdown";
 import icon from "./assets/harness_codex.png";
 
 export interface TerminalActivity {
   id: string;
+  thread_id?: string;
   running: boolean;
   last_activity?: number;
   remote_control?: boolean;
@@ -26,12 +29,25 @@ export function phaseLabel(phase: TerminalActivity["phase"]) {
   }
 }
 
-interface Tab { id: string; client: string; exitCode: number | null }
+export type StatusDotKind = "running" | "approval" | "unread" | "failed" | "ended";
 
-export function useSessionActivity(sessions: Tab[], selected: string, listOpen: boolean) {
+export function sessionDotKind(exitCode: number | null, state: TerminalActivity | undefined, unread: boolean): StatusDotKind {
+  if (exitCode !== null || state?.running === false) return unread ? "unread" : "ended";
+  if (state?.phase === "awaiting_approval") return "approval";
+  if (state?.phase === "failed") return "failed";
+  if (unread) return "unread";
+  return "running";
+}
+
+interface Tab { id: string; client: string; workspace?: string; customTitle?: string; exitCode: number | null }
+
+export function useSessionActivity(sessions: Tab[], selected: string, listOpen: boolean, onSelectSession?: (id: string) => void) {
   const [activity, setActivity] = useState(new Map<string, TerminalActivity>());
   const [unavailable, setUnavailable] = useState(false);
   const seen = useRef(new Map<string, string>());
+  const notified = useRef(new Map<string, string>());
+  const selectRef = useRef(onSelectSession);
+  selectRef.current = onSelectSession;
   const [unread, setUnread] = useState(new Set<string>());
   const [focused, setFocused] = useState(() => document.hasFocus());
   const monitor = sessions.some(s => s.client === "codex" && s.exitCode === null);
@@ -71,13 +87,36 @@ export function useSessionActivity(sessions: Tab[], selected: string, listOpen: 
   useEffect(() => {
     const live = new Set(sessions.map(s => s.id));
     for (const id of seen.current.keys()) if (!live.has(id)) seen.current.delete(id);
+    for (const id of notified.current.keys()) if (!live.has(id)) notified.current.delete(id);
     const next = new Set<string>();
     for (const tab of sessions) {
       if (tab.client !== "codex") continue;
-      const reply = activity.get(tab.id)?.reply_id;
-      if (!reply) continue;
-      if (tab.id === selected && focused && !listOpen) seen.current.set(tab.id, reply);
-      if (seen.current.get(tab.id) !== reply) next.add(tab.id);
+      const state = activity.get(tab.id);
+      const reply = state?.reply_id;
+      const isForeground = tab.id === selected && focused && !listOpen;
+      if (reply) {
+        if (isForeground) seen.current.set(tab.id, reply);
+        if (seen.current.get(tab.id) !== reply) next.add(tab.id);
+      }
+      if (isForeground) {
+        notified.current.delete(tab.id);
+        continue;
+      }
+      const alertKey = state?.phase === "awaiting_approval" ? "approval"
+        : state?.phase === "failed" ? "failed"
+        : reply && seen.current.get(tab.id) !== reply ? `reply:${reply}` : "";
+      if (alertKey && notified.current.get(tab.id) !== alertKey) {
+        notified.current.set(tab.id, alertKey);
+        if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+          try {
+            const title = state?.phase === "awaiting_approval" ? "Agent 等待审批"
+              : state?.phase === "failed" ? "Agent 本轮失败" : "Agent 有新回复";
+            const label = tab.customTitle || tab.workspace?.split(/[\\/]/).filter(Boolean).pop() || "Codex";
+            const n = new Notification(title, { body: label });
+            n.onclick = () => { window.focus(); selectRef.current?.(tab.id); };
+          } catch { /* Notifications may be disabled by host webview. */ }
+        }
+      }
     }
     setUnread(next);
   }, [sessions, activity, selected, focused, listOpen]);
@@ -97,9 +136,9 @@ interface Pending extends Receipt { text: string }
 
 // Each terminal instance owns its draft. Revalidate the thread when switching back
 // from the terminal, where the TUI can change threads independently of its tab.
-export function ConversationPane({ sessionId, running, active, remoteControl, model, back, inlineTerminal = false, toggleTerminal }: {
+export function ConversationPane({ sessionId, running, active, remoteControl, model, workspace, back, inlineTerminal = false, toggleTerminal }: {
   sessionId: string; running: boolean; active: boolean; remoteControl: boolean;
-  model: string; back: () => void;
+  model: string; workspace?: string; back: () => void;
   inlineTerminal?: boolean; toggleTerminal?: () => void;
 }) {
   const [data, setData] = useState<Transcript | null>();
@@ -108,9 +147,7 @@ export function ConversationPane({ sessionId, running, active, remoteControl, mo
   const [pending, setPending] = useState<Pending>();
   const [issue, setIssue] = useState("");
   const [writing, setWriting] = useState(false);
-  const [following, setFollowing] = useState(true);
   const [overdue, setOverdue] = useState(false);
-  const scroll = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLTextAreaElement>(null);
   const submitting = useRef(false);
   const owner = useRef("");
@@ -131,7 +168,6 @@ export function ConversationPane({ sessionId, running, active, remoteControl, mo
           setDraft("");
           setIssue("");
           setPending(undefined);
-          setFollowing(true);
         }
         setData(next ?? null);
         setFailed(false);
@@ -158,9 +194,7 @@ export function ConversationPane({ sessionId, running, active, remoteControl, mo
   }, [data, pending]);
 
   const latest = data?.messages[data.messages.length - 1]?.id;
-  useLayoutEffect(() => {
-    if (active && following && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [latest, active, following, inlineTerminal]);
+  const { scroll, following, followLatest, onScroll } = useChatScroll(active && running, data?.id, latest);
   useLayoutEffect(() => {
     if (!field.current) return;
     field.current.style.height = "auto";
@@ -172,6 +206,13 @@ export function ConversationPane({ sessionId, running, active, remoteControl, mo
   const known = data?.phase === "completed" || data?.phase === "failed" || data?.phase === "working";
   const tooLong = draft.length > 16384 || new TextEncoder().encode(draft).length > 16384;
   const files = useChatAttachments(sessionId, active && !inlineTerminal && running && !!data?.id && !writing && !remoteControl, owner.current);
+  const mention = useAtFileMention({
+    workspace,
+    draft,
+    enabled: active && !inlineTerminal && running,
+    inputRef: field,
+    onChange: setDraft,
+  });
   const canSend = active && !inlineTerminal && running && data?.id && known && (draft.trim() || files.labels.length > 0) && !tooLong && !files.loading &&
     !remoteControl && !pending && !writing;
   async function send() {
@@ -189,7 +230,7 @@ export function ConversationPane({ sessionId, running, active, remoteControl, mo
       files.clear();
       setOverdue(false);
       setPending({ thread_id: threadId, input_id: inputId, text: [draft, ...files.labels].filter(Boolean).join("\n") });
-      setFollowing(true);
+      followLatest();
     } catch (e) {
       if (owner.current === threadId) setIssue(typeof e === "string" ? e : "未确认是否已排队，请先在原终端核对，避免重复发送。");
     } finally {
@@ -205,10 +246,7 @@ export function ConversationPane({ sessionId, running, active, remoteControl, mo
     data?.phase === "working" ? "处理中 · Enter 排队" : "Enter 发送 · Shift + Enter 换行";
   return <section className="chat-pane" aria-label="终端图形对话">
     {data && running ? <>
-      <div ref={scroll} className="chat-scroll" tabIndex={0} onScroll={e => {
-        const el = e.currentTarget;
-        setFollowing(el.scrollHeight - el.scrollTop - el.clientHeight < 40);
-      }}>
+      <div ref={scroll} className="chat-scroll" tabIndex={0} onScroll={onScroll}>
         {data.messages.length ? <div className="chat-log">
           {data.messages.map(row => row.role === "user"
             ? <UserMessage key={row.id} text={row.text} />
@@ -216,7 +254,7 @@ export function ConversationPane({ sessionId, running, active, remoteControl, mo
         </div> : <div className="chat-welcome"><img width="26" src={icon} alt="" />还没有可显示的消息</div>}
       </div>
       {!inlineTerminal && <div className="chat-bottom">
-        {!following && <button className="chat-latest" title="回到最新消息" onClick={() => setFollowing(true)}><ArrowDown size={16} /></button>}
+        {!following && <button className="chat-latest" title="回到最新消息" onClick={() => followLatest()}><ArrowDown size={16} /></button>}
         {issue && <p role="alert">{issue}</p>}
         {pending && <div className="chat-queue-notice" role="status">
           <div>{interrupted ? "原会话已中断，队列可能暂停。请回终端核对，勿重复发送。" :
@@ -226,9 +264,12 @@ export function ConversationPane({ sessionId, running, active, remoteControl, mo
           <button onClick={back}>返回终端</button>
         </div>}
         <div className="chat-composer">
+          {mention.popover}
           {files.strip}
-          <textarea ref={field} onPaste={files.paste} value={draft} rows={1} aria-label="对话输入框" placeholder="继续当前对话…"
-            onChange={e => setDraft(e.currentTarget.value)} onKeyDown={e => {
+          <textarea ref={field} onPaste={files.paste} value={draft} rows={1} aria-label="对话输入框" placeholder="继续当前对话…（输入 @ 引用项目文件）"
+            onClick={e => mention.syncCursor(e.currentTarget)} onKeyUp={e => mention.syncCursor(e.currentTarget)}
+            onChange={e => { setDraft(e.currentTarget.value); mention.syncCursor(e.currentTarget); }} onKeyDown={e => {
+              if (mention.handleKeyDown(e)) return;
               if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
               e.preventDefault();
               if (!e.repeat) void send();

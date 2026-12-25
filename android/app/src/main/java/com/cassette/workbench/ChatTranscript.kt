@@ -39,10 +39,17 @@ internal fun commonMessages(previous: List<RemoteMessage>, next: List<RemoteMess
     return (0 until size).firstOrNull { previous[it] != next[it] } ?: size
 }
 
+internal class TranscriptPosition(val thread: String) {
+    var top: Float? = null
+    var index = 0
+    var offset = 0
+}
+
 /** One offline renderer per visible conversation. No JS access to the terminal or the app. */
 @SuppressLint("SetJavaScriptEnabled", "ViewConstructor")
 internal class TranscriptView(context: Context, private val failed: () -> Unit, val bottom: (Boolean) -> Unit,
-                              private val preview: Boolean = false, private val link: (String) -> Unit) :
+                              private val preview: Boolean = false, private val position: TranscriptPosition? = null,
+                              private val link: (String) -> Unit) :
     WebView(context) {
     private var ready = false
     private var previous: List<RemoteMessage> = emptyList()
@@ -60,7 +67,13 @@ internal class TranscriptView(context: Context, private val failed: () -> Unit, 
             cacheMode = WebSettings.LOAD_NO_CACHE
         }
         setBackgroundColor(android.graphics.Color.TRANSPARENT)
-        setOnScrollChangeListener { _, _, _, _, _ -> bottom(!canScrollVertically(1)) }
+        setOnScrollChangeListener { _, _, y, _, _ ->
+            if (height > 0 && previous.isNotEmpty() && (canScrollVertically(-1) || canScrollVertically(1))) {
+                val following = !canScrollVertically(1)
+                position?.top = if (following) null else y / resources.displayMetrics.density
+                bottom(following)
+            }
+        }
         webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val target = request.url.toString()
@@ -97,6 +110,7 @@ internal class TranscriptView(context: Context, private val failed: () -> Unit, 
         render()
         if (jump != lastJump) {
             lastJump = jump
+            position?.top = null
             if (ready) evaluateJavascript("window.followChat()", null)
         }
     }
@@ -118,50 +132,66 @@ internal class TranscriptView(context: Context, private val failed: () -> Unit, 
             val icon = resources.openRawResource(R.drawable.harness_codex).use { it.readBytes() }
             patch.put("icon", Base64.encodeToString(icon, Base64.NO_WRAP))
         }
+        if (previous.isEmpty() && latest.isNotEmpty()) position?.top?.let { patch.put("restoreTop", it) }
         previous = latest
         palette = colors
         evaluateJavascript("window.patchChat($patch)") { result ->
             if (result != "true") failed()
-            else post { bottom(!canScrollVertically(1)) }
+            else post { if (isAttachedToWindow && position?.top == null) bottom(!canScrollVertically(1)) }
         }
     }
 }
 
 @Composable internal fun ChatTranscript(
-    model: WorkbenchModel, session: TerminalSession, messages: List<RemoteMessage>, truncated: Boolean, jump: Int,
+    model: WorkbenchModel, session: TerminalSession, thread: String, messages: List<RemoteMessage>, truncated: Boolean, jump: Int,
     reportBottom: (Boolean) -> Unit, modifier: Modifier = Modifier,
-) = key(session.id, session.remoteTarget, session.remoteId) {
-    val palette = LocalWorkbenchPalette.current
-    var fallback by remember { mutableStateOf(false) }
-    var bottom by remember { mutableStateOf(true) }
-    var extraJump by remember { mutableIntStateOf(0) }
-    val report by rememberUpdatedState(reportBottom)
-    val openLink by rememberUpdatedState(chatLinkHandler(model, session))
-    LaunchedEffect(bottom) { report(bottom) }
-    Column(modifier) {
-        if (truncated) Text("仅显示最近的消息", style = MaterialTheme.typography.labelSmall)
-        Box(Modifier.fillMaxWidth().weight(1f)) {
-            if (fallback) {
-                val list = rememberLazyListState()
-                LaunchedEffect(jump, extraJump) { list.scrollToItem(0) }
-                LaunchedEffect(list) { snapshotFlow { !list.canScrollBackward }.collect { bottom = it } }
-                LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,
-                    verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.Top)) {
-                    items(messages.asReversed()) { message ->
-                        Column { ChatMessage(session.client, message) }
+) {
+    if (messages.isEmpty()) {
+        LaunchedEffect(Unit) { reportBottom(false) }
+        Spacer(modifier)
+        return
+    }
+    key(session.id, session.remoteTarget, session.remoteId, thread) {
+        val position = remember { model.readingPosition(session.id, thread) }
+        val palette = LocalWorkbenchPalette.current
+        var fallback by remember { mutableStateOf(false) }
+        var bottom by remember { mutableStateOf(position.top == null && position.index == 0 && position.offset == 0) }
+        var extraJump by remember { mutableIntStateOf(0) }
+        val report by rememberUpdatedState(reportBottom)
+        val openLink by rememberUpdatedState(chatLinkHandler(model, session))
+        LaunchedEffect(bottom) { report(bottom) }
+        Column(modifier) {
+            if (truncated) Text("仅显示最近的消息", style = MaterialTheme.typography.labelSmall)
+            Box(Modifier.fillMaxWidth().weight(1f)) {
+                if (fallback) {
+                    val list = rememberLazyListState(position.index, position.offset)
+                    val initialJump = remember { jump }
+                    LaunchedEffect(jump, extraJump) { if (jump != initialJump || extraJump > 0) list.scrollToItem(0) }
+                    LaunchedEffect(list) {
+                        snapshotFlow { list.firstVisibleItemIndex to list.firstVisibleItemScrollOffset }.collect { (i, offset) ->
+                            position.index = i
+                            position.offset = offset
+                            bottom = i == 0 && offset == 0
+                        }
                     }
+                    LazyColumn(Modifier.fillMaxSize(), state = list, reverseLayout = true,
+                        verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.Top)) {
+                        items(messages.asReversed()) { message ->
+                            Column { ChatMessage(session.client, message) }
+                        }
+                    }
+                } else {
+                    AndroidView(
+                        factory = { TranscriptView(it, { fallback = true }, { bottom = it }, position = position) { href -> openLink(href) } },
+                        modifier = Modifier.fillMaxSize(),
+                        onRelease = { it.setOnScrollChangeListener(null); it.destroy() },
+                        update = { it.update(messages, palette, jump + extraJump) },
+                    )
                 }
-            } else {
-                AndroidView(
-                    factory = { TranscriptView(it, { fallback = true }, { bottom = it }) { href -> openLink(href) } },
-                    modifier = Modifier.fillMaxSize(),
-                    onRelease = { it.destroy() },
-                    update = { it.update(messages, palette, jump + extraJump) },
-                )
-            }
-            if (!bottom) FilledTonalIconButton(onClick = { extraJump++ },
-                modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp)) {
-                Icon(Icons.Outlined.KeyboardArrowDown, "回到最新消息")
+                if (!bottom) FilledTonalIconButton(onClick = { extraJump++ },
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp)) {
+                    Icon(Icons.Outlined.KeyboardArrowDown, "回到最新消息")
+                }
             }
         }
     }

@@ -1,8 +1,11 @@
+import { useChatScroll } from "./useChatScroll";
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ArrowDown, ArrowUp, Check, ChevronRight, Copy, FileDiff, ListChecks, ShieldCheck, Square, TerminalSquare } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, ChevronRight, Copy, FileDiff, FilePenLine, FileText, ListChecks, Search, ShieldCheck, Square, TerminalSquare, Wrench } from "lucide-react";
 import icon from "./assets/harness_codex.png";
 import { useChatAttachments } from "./ChatAttachments";
+import { classifyActivity, summarizeActivities, type ActivityKind } from "./ChatActivity";
+import { useAtFileMention } from "./ChatFileMention";
 import { ChatMarkdown, UserMessage } from "./ChatMarkdown";
 import "./ChatPane.css";
 
@@ -63,11 +66,35 @@ export const Reply = memo(function Reply({ text, sessionId }: { text: string; se
   </article>;
 });
 
+function ActivityIcon({ kind }: { kind: ActivityKind }) {
+  switch (kind) {
+    case "command": return <TerminalSquare size={13} />;
+    case "edit": return <FilePenLine size={13} />;
+    case "read": return <FileText size={13} />;
+    case "search": return <Search size={13} />;
+    default: return <Wrench size={13} />;
+  }
+}
+
 const Details = memo(function Details({ activities, diff }: { activities: string[]; diff: string }) {
+  const classified = activities.map(classifyActivity);
+  const summaryText = summarizeActivities(classified);
   return <>
-    {!!activities.length && <details className="chat-steps">
-      <summary><ListChecks size={16} />本轮操作 · {activities.length}<ChevronRight size={14} /></summary>
-      <ul>{activities.map((activity, i) => <li key={i}>{activity}</li>)}</ul>
+    {!!classified.length && <details className="chat-steps">
+      <summary>
+        <ListChecks size={16} />
+        <span>本轮操作 · {classified.length}{summaryText ? `（${summaryText}）` : ""}</span>
+        <ChevronRight size={14} />
+      </summary>
+      <ul className="chat-step-timeline">
+        {classified.map((item, i) => (
+          <li key={i} className={`chat-step-row kind-${item.kind}`}>
+            <span className="chat-step-icon"><ActivityIcon kind={item.kind} /></span>
+            <span className="chat-step-tag">{item.label}</span>
+            <span className="chat-step-detail">{item.detail}</span>
+          </li>
+        ))}
+      </ul>
     </details>}
     {!!diff && <details className="chat-diff">
       <summary><FileDiff size={16} />本轮文件改动<ChevronRight size={14} /></summary>
@@ -78,8 +105,8 @@ const Details = memo(function Details({ activities, diff }: { activities: string
 
 // A tab owns its draft and outstanding action even while another tab is visible.
 // Poll only the active one. Superseded reads cannot undo a newer write response.
-export function ChatPane({ sessionId, active, running, project, model, onResume, starting }: {
-  sessionId: string; active: boolean; running: boolean; project: string; model: string;
+export function ChatPane({ sessionId, active, running, project, workspace, model, onResume, starting }: {
+  sessionId: string; active: boolean; running: boolean; project: string; workspace?: string; model: string;
   onResume?: (threadId: string, revision: string) => Promise<void>; starting?: boolean;
 }) {
   const [state, setState] = useState<Snapshot>();
@@ -95,14 +122,19 @@ export function ChatPane({ sessionId, active, running, project, model, onResume,
   const writing = useRef(false);
   const dispatchingQueue = useRef(false);
   const confirmedFailure = useRef<string | undefined>(undefined);
-  const scroll = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
-  const [following, setFollowing] = useState(true);
   const closed = !running || state?.closed === true;
   const busy = state?.phase === "working" || state?.phase === "approval";
   const tooLong = draft.length > 16384 || new TextEncoder().encode(draft).length > 16384;
   const enabled = active && !closed && !offline && !pending;
   const files = useChatAttachments(sessionId, active && !closed && !pending);
+  const mention = useAtFileMention({
+    workspace,
+    draft,
+    enabled: active && !closed,
+    inputRef: input,
+    onChange: setDraft,
+  });
   const validDraft = enabled && !files.loading && !!state?.thread_id && !state.approval && !queuePaused &&
     (!!draft.trim() || files.labels.length > 0) && !tooLong && !draft.includes("\0");
   const canSend = validDraft && queue.length === 0 && !busy && state.phase !== "starting" && !state.turn_id;
@@ -151,7 +183,7 @@ export function ChatPane({ sessionId, active, running, project, model, onResume,
           files.clear();
           setDraft(value => value === request.text ? "" : value);
         }
-        setFollowing(true);
+        followLatest();
       }
       if (request.action === "stop") setStopping(request.turn_id);
       return true;
@@ -212,9 +244,7 @@ export function ChatPane({ sessionId, active, running, project, model, onResume,
     field.style.height = "auto";
     field.style.height = field.scrollHeight + "px";
   }, [active, draft]);
-  useLayoutEffect(() => {
-    if (active && following && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [active, following, state?.revision]);
+  const { scroll, following, followLatest, onScroll } = useChatScroll(active, state?.thread_id, state?.revision);
   useEffect(() => { if (active) input.current?.focus(); }, [active]);
 
   const approval = state?.approval;
@@ -228,10 +258,7 @@ export function ChatPane({ sessionId, active, running, project, model, onResume,
   const interrupted = !!stopping && stopping === state?.turn_id && !state.error;
   const status = closed ? "对话已结束" : tooLong ? "消息超过 16 KiB" : interrupted ? "正在停止…" : phaseLabel[state?.phase ?? "starting"];
   return <section className="chat-pane" aria-label="Codex 图形对话" hidden={!active}>
-    <div className="chat-scroll" ref={scroll} onScroll={e => {
-      const el = e.currentTarget;
-      if (active) setFollowing(el.scrollHeight - el.clientHeight - el.scrollTop < 40);
-    }}>
+    <div className="chat-scroll" ref={scroll} onScroll={onScroll}>
       {state?.messages.length ? <div className="chat-log">
         {state.messages.map((row, i) => row.role === "user"
           ? <UserMessage key={i} text={row.text} />
@@ -241,7 +268,7 @@ export function ChatPane({ sessionId, active, running, project, model, onResume,
     </div>
 
     <div className="chat-bottom">
-      {!following && <button className="chat-latest" title="回到最新消息" onClick={() => setFollowing(true)}><ArrowDown size={16} /></button>}
+      {!following && <button className="chat-latest" title="回到最新消息" onClick={() => followLatest()}><ArrowDown size={16} /></button>}
       {approval && !closed && <section key={approval.id} className="chat-approval" aria-label="本次审批">
         <strong><ShieldCheck size={16} />允许这次操作吗？</strong>
         <pre>{approval.command}</pre>
@@ -265,9 +292,12 @@ export function ChatPane({ sessionId, active, running, project, model, onResume,
           }}>移除</button></div>)}
       </aside>}
       <div className="chat-composer">
+        {mention.popover}
         {files.strip}
-        <textarea ref={input} onPaste={files.paste} value={draft} rows={1} aria-label="对话输入框" placeholder={closed ? "对话已结束" : state?.messages.length ? "继续对话…" : "想完成什么？"}
-          disabled={closed} onChange={e => setDraft(e.currentTarget.value)} onKeyDown={e => {
+        <textarea ref={input} onPaste={files.paste} value={draft} rows={1} aria-label="对话输入框" placeholder={closed ? "对话已结束" : state?.messages.length ? "继续对话…（输入 @ 引用项目文件）" : "想完成什么？（输入 @ 引用项目文件）"}
+          disabled={closed} onClick={e => mention.syncCursor(e.currentTarget)} onKeyUp={e => mention.syncCursor(e.currentTarget)}
+          onChange={e => { setDraft(e.currentTarget.value); mention.syncCursor(e.currentTarget); }} onKeyDown={e => {
+            if (mention.handleKeyDown(e)) return;
             if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
             e.preventDefault();
             if (!e.repeat) send();

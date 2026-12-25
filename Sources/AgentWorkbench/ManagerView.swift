@@ -9,7 +9,11 @@ struct ManagerView: View {
     @State private var profilePendingDeletion: KeyProfile?
     @State private var isProfileDeleteConfirmationPresented = false
     @State private var isTerminalFullScreen = false
-    @State private var isTaskSetupVisible = true
+    @State private var isSetupCollapsed = false
+    @State private var isDiffPresented = false
+    @State private var isCommandPalettePresented = false
+    @State private var gitStatus = GitStatusSnapshot.empty
+    @State private var gitLoading = false
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var isUsagePresented = false
     @State private var showSSHConnection = false
@@ -17,7 +21,7 @@ struct ManagerView: View {
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebar
-                .navigationSplitViewColumnWidth(min: 200, ideal: 224, max: 260)
+                .navigationSplitViewColumnWidth(min: 224, ideal: 266, max: 340)
                 .background(palette.color("mantle"))
         } detail: {
             detail
@@ -40,13 +44,6 @@ struct ManagerView: View {
                 await model.refreshActivities()
                 let readingTerminal = model.viewingConversation && model.selectedTerminal?.chat == nil
                 do { try await Task.sleep(for: .seconds(readingTerminal ? 1 : 3)) } catch { return }
-            }
-        }
-        .onChange(of: model.terminalSessions.count) { oldValue, newValue in
-            if newValue > oldValue {
-                isTaskSetupVisible = false
-            } else if newValue == 0 {
-                isTaskSetupVisible = true
             }
         }
         .task {
@@ -78,13 +75,30 @@ struct ManagerView: View {
             TerminalAppearanceSheet(model: model)
         }
         .sheet(isPresented: $showSSHConnection) { SSHConnectionSheet(model: model) }
-        .sheet(isPresented: $model.isHistoryPresented) {
+        .sheet(isPresented: $model.sshSetupPresented) { SSHLaunchSheet(model: model) }
+        .sheet(isPresented: $model.isHistoryPresented, onDismiss: { Task { await model.refreshNavigator() } }) {
             HistoryPickerSheet(model: model)
         }
         .sheet(isPresented: $model.isAgentPermissionsPresented) {
             AgentPermissionsSheet(model: model)
         }
         .sheet(isPresented: $model.isToolsPresented) { ToolBridgeSheet(model: model) }
+        .task(id: gitWorkspace) {
+            refreshGitStatus()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshGitStatus()
+        }
+        .sheet(isPresented: $isCommandPalettePresented) {
+            CommandPaletteSheet(model: model,
+                                isPresented: $isCommandPalettePresented,
+                                isDiffPresented: $isDiffPresented,
+                                isSetupCollapsed: $isSetupCollapsed,
+                                onOpenPhone: { showSSHConnection = true })
+        }
+        .sheet(item: $model.forkTargetEntry) { entry in
+            SwitchApiForkSheet(model: model, source: entry)
+        }
         .confirmationDialog("从历史创建分支？", isPresented: $model.isRestoreConfirmationPresented,
                             titleVisibility: .visible) {
             Button("创建分支并启动") { model.launchConfirmed() }
@@ -113,65 +127,53 @@ struct ManagerView: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: "terminal")
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 26, height: 26)
-                VStack(alignment: .leading, spacing: 2) {
-                    #if WORKBENCH_LOCAL_UPDATE_TEST
-                    Text("工作台更新测试")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text("独立配置 · \(updates.current)")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    #else
-                    Text("Agent 工作台")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text("终端工作区")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                    #endif
-                }
+            HStack {
+                #if WORKBENCH_LOCAL_UPDATE_TEST
+                Text("工作台更新测试")
+                #else
+                Text("项目与会话")
+                #endif
+                Spacer()
+                Button { Task { await model.showGlobalHistory() } } label: {
+                    Label("全部历史", systemImage: "clock.arrow.circlepath")
+                }.help("跨项目恢复、分类、归档与重命名")
+                Button { model.chooseWorkspace() } label: {
+                    Image(systemName: "folder.badge.plus")
+                }.help("选择项目目录")
+            }
+            .font(.system(size: 12, weight: .semibold)).buttonStyle(.borderless)
+            .padding(.horizontal, 14).padding(.vertical, 12)
+
+            VSplitView {
+                ProjectNavigator(model: model).frame(minHeight: 205, maxHeight: .infinity)
+                profilesSection.frame(minHeight: 144, idealHeight: 196,
+                                      maxHeight: max(212, CGFloat(model.profiles.count * 32 + 48)))
+            }
+            Divider()
+            HStack(spacing: 12) {
+                Button { updates.open() } label: {
+                    Label(updates.nextVersion.map { "新版 \($0)" } ?? "更新与客户端",
+                          systemImage: updates.nextVersion == nil ? "arrow.triangle.2.circlepath" : "arrow.down.circle")
+                }.help("当前版本 \(updates.current) · 查看更新说明、安装或更新客户端")
                 Spacer(minLength: 0)
+                Button { showSSHConnection = true } label: {
+                    Image(systemName: "iphone")
+                }.help("手机连接").accessibilityLabel("手机连接")
+                Menu {
+                    Button("权限设置…") { model.isAgentPermissionsPresented = true }
+                    Button("工具与插件…") { model.isToolsPresented = true }
+                    Button("网关连接…") { model.showGatewaySettings() }
+                    Divider()
+                    AppearancePicker()
+                } label: { Image(systemName: "gearshape") }
+                .menuStyle(.borderlessButton).fixedSize().help("权限、工具、网关与外观")
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            .padding(.bottom, 20)
-            Button { updates.open() } label: {
-                Label(updates.nextVersion.map { "新版 \($0)" } ?? "更新与客户端",
-                      systemImage: updates.nextVersion == nil ? "arrow.triangle.2.circlepath" : "arrow.down.circle")
-            }
-            .buttonStyle(.borderless)
-            .help("当前版本 \(updates.current) · 查看更新说明、安装或更新客户端")
-            .padding(.horizontal, 16)
-            .padding(.bottom, 14)
+            .font(.callout).buttonStyle(.borderless).padding(12)
+        }
+    }
 
-            Button {
-                isTaskSetupVisible = true
-                Task { await model.showGlobalHistory() }
-            } label: {
-                Label("恢复最近对话", systemImage: "clock.arrow.circlepath")
-            }
-            .buttonStyle(.borderless)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 14)
-
-            Button { showSSHConnection = true } label: {
-                Label("手机连接", systemImage: "iphone")
-            }
-            .buttonStyle(.borderless)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 14)
-
-            if !model.terminalSessions.isEmpty {
-                RunningSessionsList(model: model) { id in
-                    isTaskSetupVisible = false
-                    model.selectTerminal(id)
-                }
-                Divider().padding(.vertical, 10)
-            }
-
+    private var profilesSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("调用配置")
                     .font(.system(size: 11, weight: .semibold))
@@ -184,26 +186,16 @@ struct ManagerView: View {
                     Image(systemName: "plus")
                 }
                 .buttonStyle(.borderless)
-                .disabled(model.usesSystemCLI)
                 .help("添加 API 网关配置或登录 Codex 官方账号")
                 #endif
             }
             .padding(.horizontal, 16)
-            .padding(.bottom, 8)
+            .padding(.vertical, 10)
 
             if model.isLoading {
                 ProgressView()
                     .controlSize(.small)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if model.usesOfficialCodex {
-                Button {
-                    isAddProfilePresented = true
-                } label: {
-                    Label("Codex 官方账号", systemImage: "person.crop.circle")
-                }
-                .buttonStyle(.borderless)
-                Text(model.officialStatus.label).font(.caption).foregroundStyle(.secondary)
-                Spacer()
             } else if model.profiles.isEmpty {
                 #if WORKBENCH_LOCAL_UPDATE_TEST
                 ContentUnavailableView {
@@ -228,112 +220,120 @@ struct ManagerView: View {
                 #endif
                 Spacer()
             } else {
-                List(selection: Binding(
-                    get: { model.selectedProfileID.isEmpty ? nil : model.selectedProfileID },
-                    set: { value in
-                        guard let value, let profile = model.profiles.first(where: { $0.id == value }) else { return }
-                        Task { await model.selectProfile(profile) }
-                    }
-                )) {
-                    ForEach(model.profiles) { profile in
-                        HStack(spacing: 4) {
-                            Label {
-                                Text(profile.name)
-                                    .lineLimit(1)
-                            } icon: {
-                                Image(systemName: "key.horizontal.fill")
-                                    .foregroundStyle(profile.id == model.selectedProfileID ? Color.accentColor : Color.secondary)
-                            }
-                            Spacer(minLength: 2)
-                            if profile.id != "free" {
-                                Button(role: .destructive) {
-                                    profilePendingDeletion = profile
-                                    isProfileDeleteConfirmationPresented = true
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(model.profiles) { profile in
+                            let selected = profile.id == model.selectedProfileID && model.launchScope == .workbench
+                            HStack(spacing: 6) {
+                                Button {
+                                    model.launchScope = .workbench
+                                    Task { await model.selectProfile(profile) }
                                 } label: {
-                                    Image(systemName: "trash")
-                                        .font(.system(size: 10))
-                                        .frame(width: 22, height: 22)
-                                        .contentShape(Rectangle())
+                                    HStack(spacing: 7) {
+                                        Image(systemName: selected ? "checkmark.circle.fill" : "key.horizontal")
+                                            .foregroundStyle(selected ? palette.color("accent") : palette.color("muted"))
+                                        Text(profile.name).lineLimit(1)
+                                        Spacer(minLength: 0)
+                                    }.contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                                .help("新任务使用「\(profile.name)」 · \(profile.gateway ?? model.defaultGateway)")
+                                Button { model.showGatewaySettings(for: profile) } label: {
+                                    Image(systemName: "pencil").frame(width: 22, height: 24).contentShape(Rectangle())
+                                }.buttonStyle(.borderless).help("查看或编辑「\(profile.name)」")
+                                .accessibilityLabel("查看或编辑「\(profile.name)」")
+                            }
+                            .padding(.horizontal, 8).frame(height: 30)
+                            .background(selected ? palette.color("accent").opacity(0.13) : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: 6))
+                            .contextMenu {
+                                Button("查看与编辑…") { model.showGatewaySettings(for: profile) }
+                                if profile.id != "free" {
+                                    Button("删除配置…", role: .destructive) {
+                                        profilePendingDeletion = profile
+                                        isProfileDeleteConfirmationPresented = true
+                                    }.disabled(model.isDeletingProfile)
                                 }
-                                .buttonStyle(.borderless)
-                                .disabled(model.isDeletingProfile)
-                                .help("删除本机 Key 配置")
                             }
                         }
-                        .tag(profile.id)
-                        .help(profile.name)
-                    }
+                    }.padding(.horizontal, 6)
                 }
-                .listStyle(.sidebar)
-                .scrollContentBackground(.hidden)
-                .disabled(model.usesSystemCLI)
-            }
-
-            Button {
-                model.isAgentPermissionsPresented = true
-            } label: {
-                Label("权限设置", systemImage: "hand.raised")
-            }
-            .buttonStyle(.borderless)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-
-            Button { model.isToolsPresented = true } label: {
-                Label("工具与插件", systemImage: "puzzlepiece.extension")
-            }.buttonStyle(.borderless).padding(.horizontal, 16).padding(.vertical, 6)
-
-            AppearancePicker().padding(.horizontal, 16).padding(.vertical, 12)
-
-            Spacer(minLength: 12)
-            Divider().opacity(0.35)
-            if !model.usesOfficialCodex {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(model.isStatusError ? Color.orange : Color.accentColor)
-                        .frame(width: 6, height: 6)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("本机网关")
-                            .font(.system(size: 10, weight: .medium))
-                        Text(URL(string: model.gateway)?.host ?? "127.0.0.1")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                    Button {
-                        model.showGatewaySettings()
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("设置本机或远程网关地址")
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
             }
         }
     }
 
+    private var gitWorkspace: String {
+        if let active = model.selectedTerminal {
+            return active.sshHost == nil ? active.workspace : ""
+        }
+        return model.workspace
+    }
+
+    private func refreshGitStatus() {
+        let dir = gitWorkspace
+        guard !dir.isEmpty else { gitStatus = .empty; return }
+        gitLoading = true
+        Task {
+            let next = await Task.detached(priority: .utility) {
+                (try? GitWorkspace.status(workspace: dir)) ?? .empty
+            }.value
+            guard gitWorkspace == dir else { return }
+            gitStatus = next
+            gitLoading = false
+        }
+    }
+
     private var detail: some View {
-        VStack(spacing: 0) {
-            if !isTerminalFullScreen {
-                if !model.terminalSessions.isEmpty && !isTaskSetupVisible {
-                    taskContextBar
-                } else {
-                    configuration
-                }
+        let showConfig = !isTerminalFullScreen && (model.terminalSessions.isEmpty || !isSetupCollapsed)
+        return VStack(spacing: 0) {
+            if showConfig {
+                configuration
                 Divider()
             }
-            TerminalPanel(model: model, style: model.terminalStyle,
-                          isFullScreen: isTerminalFullScreen,
-                          onToggleFullScreen: toggleTerminalFullScreen,
-                          isEmpty: model.terminalSessions.isEmpty,
-                          onChooseWorkspace: model.chooseWorkspace)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            HStack(spacing: 0) {
+                TerminalPanel(model: model, style: model.terminalStyle,
+                              isFullScreen: isTerminalFullScreen,
+                              onToggleFullScreen: toggleTerminalFullScreen,
+                              isSetupCollapsed: $isSetupCollapsed,
+                              isEmpty: model.terminalSessions.isEmpty,
+                              onChooseWorkspace: model.chooseWorkspace,
+                              gitStatus: gitStatus,
+                              isDiffPresented: $isDiffPresented,
+                              onRefreshGit: refreshGitStatus)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if isDiffPresented && !gitWorkspace.isEmpty {
+                    Divider()
+                    DiffDrawer(workspace: gitWorkspace,
+                               status: gitStatus,
+                               isLoading: gitLoading,
+                               onRefresh: refreshGitStatus,
+                               onClose: { isDiffPresented = false },
+                               onUseWorkspace: { path in
+                                   model.setWorkspace(path)
+                                   isSetupCollapsed = false
+                               })
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             if !isTerminalFullScreen {
                 statusBar
             }
         }
         .background(palette.color("base"))
+        .background {
+            Group {
+                Button("") {
+                    if isTerminalFullScreen { toggleTerminalFullScreen() }
+                    isCommandPalettePresented = true
+                }
+                .keyboardShortcut("k", modifiers: .command)
+                Button("") {
+                    isDiffPresented.toggle()
+                    refreshGitStatus()
+                }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+            }
+            .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+        }
     }
 
     private func toggleTerminalFullScreen() {
@@ -349,49 +349,6 @@ struct ManagerView: View {
         }
     }
 
-    private var taskContextBar: some View {
-        HStack(spacing: 12) {
-            Image(systemName: model.viewingConversation ? "bubble.left.and.bubble.right.fill" : "terminal.fill")
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(model.viewingConversation ? "图形对话" : "当前终端")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Text("\(model.selectedTerminal?.client.title ?? "Agent") · \(model.selectedTerminal?.model ?? "") · \(model.selectedTerminal?.workspaceName ?? "") · \(model.runningSessionCount) 个运行中")
-                    .font(.system(size: 11, design: .monospaced))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(model.selectedTerminal?.permissions ?? "")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button {
-                isTaskSetupVisible = true
-            } label: {
-                Label("配置任务", systemImage: "slider.horizontal.3")
-            }
-            .buttonStyle(.borderless)
-            .help("展开模型、项目和会话配置")
-            if model.supportsChat {
-                chatButton.controlSize(.small)
-            } else {
-                Button {
-                    model.requestLaunch()
-                } label: {
-                    Label("新建任务", systemImage: "plus")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(!model.canLaunch)
-                .help(model.usesSystemCLI ? "使用所选客户端的系统配置新增终端" : "使用当前工作台配置新增一个独立终端")
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .background(palette.color("mantle"))
-    }
-
     @State private var reasoningPresented = false
     private var chatButton: some View {
         Button { model.requestLaunch(chat: true) } label: {
@@ -403,137 +360,152 @@ struct ManagerView: View {
     }
 
     private var configuration: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 2) {
-                ForEach(ClientKind.allCases) { client in
-                    Button { model.activeClient = client } label: {
-                        HarnessIcon(client: client)
-                            .frame(width: 32, height: 27)
-                            .background(model.activeClient == client ? Color.accentColor.opacity(0.20) : .clear,
-                                        in: RoundedRectangle(cornerRadius: 5))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(client.title)
-                    .accessibilityLabel(client.title)
-                    .accessibilityAddTraits(model.activeClient == client ? .isSelected : [])
-                }
-            }
+        VStack(spacing: 7) {
+            HStack(spacing: 10) {
+                Text("新任务").font(.caption).foregroundStyle(.secondary)
 
-            Picker("启动方式", selection: $model.launchScope) {
-                ForEach(model.availableScopes) { scope in Text(scope.title).tag(scope) }
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .fixedSize()
-            .help("工作台配置使用所选 Key 和模型。Codex 官方账号使用独立的 ChatGPT 登录。系统 CLI 沿用终端配置。")
-
-            if model.usesOfficialCodex {
-                Button { isAddProfilePresented = true } label: {
-                    Label(model.officialAction != nil ? "正在检查账号" :
-                            model.officialStatus == .signedIn ? "ChatGPT 已登录" : "登录 ChatGPT",
-                          systemImage: "person.crop.circle")
-                }.help("管理工作台的 Codex 官方账号。模型在 Codex 内选择。")
-            } else if !model.usesSystemCLI {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 4) {
-                        Button {
-                            model.modelSearch = ""
-                            model.isModelPickerPresented = true
-                        } label: {
-                            Label {
-                                Text(model.selectedModel.isEmpty ? (model.isLoadingModels ? "正在读取模型" : "选择模型") : model.selectedModel)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            } icon: {
-                                Image(systemName: "cpu")
-                            }
+                HStack(spacing: 2) {
+                    ForEach(ClientKind.allCases) { client in
+                        Button { model.activeClient = client } label: {
+                            HarnessIcon(client: client)
+                                .frame(width: 32, height: 27)
+                                .background(model.activeClient == client ? Color.accentColor.opacity(0.20) : .clear,
+                                            in: RoundedRectangle(cornerRadius: 5))
+                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(model.selectedProfile == nil)
-                        Button {
-                            Task { await model.loadModels(for: model.selectedProfileID) }
-                        } label: { Image(systemName: "arrow.clockwise") }
-                        .buttonStyle(.borderless)
-                        .disabled(model.selectedProfile == nil || model.isLoadingModels)
-                        .help("刷新模型列表")
-                        .accessibilityLabel("刷新模型列表")
-                    }
-                    if !model.modelLoadError.isEmpty {
-                        Text(model.isUsingCachedModels ? "刷新失败，保留上次选择" : "模型读取失败，请刷新或切换配置")
-                            .font(.system(size: 9)).foregroundStyle(.orange).lineLimit(1)
-                            .help(model.modelLoadError)
+                        .buttonStyle(.plain)
+                        .help(client.title)
+                        .accessibilityLabel(client.title)
+                        .accessibilityAddTraits(model.activeClient == client ? .isSelected : [])
                     }
                 }
-                .frame(minWidth: 150, idealWidth: 205, maxWidth: 235)
-                .help("\(model.models.count) 个可用模型")
-                Button { reasoningPresented.toggle() } label: {
-                    Label("思考", systemImage: "slider.horizontal.3")
+
+                Picker("启动方式", selection: $model.launchScope) {
+                    ForEach(model.availableScopes) { scope in Text(scope.title).tag(scope) }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .fixedSize()
+                .help("工作台配置使用所选 Key 和模型。Codex 官方账号使用独立的 ChatGPT 登录。系统 CLI 沿用终端配置。")
+
+                if model.usesOfficialCodex {
+                    Button { isAddProfilePresented = true } label: {
+                        Label(model.officialAction != nil ? "正在检查账号" :
+                                model.officialStatus == .signedIn ? "ChatGPT 已登录" : "登录 ChatGPT",
+                              systemImage: "person.crop.circle")
+                    }.help("管理工作台的 Codex 官方账号。模型在 Codex 内选择。")
+                } else if !model.usesSystemCLI {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 4) {
+                            Button {
+                                model.modelSearch = ""
+                                model.isModelPickerPresented = true
+                            } label: {
+                                Label {
+                                    Text(model.selectedModel.isEmpty ? (model.isLoadingModels ? "正在读取模型" : "选择模型") : model.selectedModel)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                } icon: {
+                                    Image(systemName: "cpu")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(model.selectedProfile == nil)
+                            Button {
+                                Task { await model.loadModels(for: model.selectedProfileID) }
+                            } label: { Image(systemName: "arrow.clockwise") }
+                            .buttonStyle(.borderless)
+                            .disabled(model.selectedProfile == nil || model.isLoadingModels)
+                            .help("刷新模型列表")
+                            .accessibilityLabel("刷新模型列表")
+                        }
+                        if !model.modelLoadError.isEmpty {
+                            Text(model.isUsingCachedModels ? "刷新失败，保留上次选择" : "模型读取失败，请刷新或切换配置")
+                                .font(.system(size: 9)).foregroundStyle(.orange).lineLimit(1)
+                                .help(model.modelLoadError)
+                        }
+                    }
+                    .frame(minWidth: 150, idealWidth: 205, maxWidth: 235)
+                    .help("\(model.models.count) 个可用模型")
+                    Button { reasoningPresented.toggle() } label: {
+                        Label("思考", systemImage: "slider.horizontal.3")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("启动默认思考强度：\(ReasoningEffort.label(model.selectedEffortOptions.effective(model.selectedReasoningEffort)))")
+                    .popover(isPresented: $reasoningPresented) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            ReasoningEffortSlider(value: $model.selectedReasoningEffort, options: model.selectedEffortOptions, label: "启动默认思考强度")
+                            Text(model.activeClient == .agy ? "应用于使用当前配置和模型新建或恢复的 Antigravity 会话。" : "按客户端、调用配置和模型分别保存，用于之后启动或恢复。客户端默认不额外指定；当前运行会话请使用终端旁的思考强度入口。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }.padding(18).frame(width: 350)
+                    }
+                } else {
+                    Text("沿用终端配置")
+                        .lineLimit(1)
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 150, idealWidth: 205, maxWidth: 235, alignment: .leading)
+                }
+
+                Spacer(minLength: 0)
+                Button { model.showSSHSetup() } label: {
+                    Label("SSH", systemImage: "server.rack")
+                }.help("直接在 SSH 服务器上运行客户端")
+            }
+            HStack(spacing: 10) {
+                if model.launchScope == .workbench {
+                    Label(model.selectedProfile?.name ?? "未选配置", systemImage: "key.horizontal")
+                        .font(.callout).lineLimit(1).truncationMode(.middle).frame(maxWidth: 145, alignment: .leading)
+                        .help(model.gateway)
+                }
+                Button {
+                    model.chooseWorkspace()
+                } label: {
+                    Label {
+                        Text(model.workspace.isEmpty ? "选择项目目录" : URL(fileURLWithPath: model.workspace).lastPathComponent)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } icon: {
+                        Image(systemName: "folder")
+                    }
                 }
                 .buttonStyle(.bordered)
-                .help("启动默认思考强度：\(ReasoningEffort.label(model.selectedEffortOptions.effective(model.selectedReasoningEffort)))")
-                .popover(isPresented: $reasoningPresented) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        ReasoningEffortSlider(value: $model.selectedReasoningEffort, options: model.selectedEffortOptions, label: "启动默认思考强度")
-                        Text(model.activeClient == .agy ? "应用于使用当前配置和模型新建或恢复的 Antigravity 会话。" : "按客户端、调用配置和模型分别保存，用于之后启动或恢复。客户端默认不额外指定；当前运行会话请使用终端旁的思考强度入口。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }.padding(18).frame(width: 350)
-                }
-            } else {
-                Text("沿用终端配置")
-                    .lineLimit(1)
-                    .foregroundStyle(.secondary)
-                    .frame(minWidth: 150, idealWidth: 205, maxWidth: 235, alignment: .leading)
-            }
+                .frame(minWidth: 100, maxWidth: .infinity, alignment: .leading)
+                .help(model.workspace.isEmpty ? "选择 Agent 工作目录" : model.workspace)
 
-            Button {
-                model.chooseWorkspace()
-            } label: {
-                Label {
-                    Text(model.workspace.isEmpty ? "选择项目目录" : URL(fileURLWithPath: model.workspace).lastPathComponent)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                } icon: {
-                    Image(systemName: "folder")
-                }
-            }
-            .buttonStyle(.bordered)
-            .frame(minWidth: 130, maxWidth: .infinity)
-            .help(model.workspace.isEmpty ? "选择 Agent 工作目录" : model.workspace)
-
-            Menu {
-                Button("新会话") { model.selectSessionMode(.new) }
-                Button("恢复最近对话") { model.selectSessionMode(.continue) }
-                Button("选择对话恢复") { Task { await model.showHistory(restore: true) } }
-                if model.launchScope == .workbench {
-                    Button("从历史创建分支") { model.selectSessionMode(.resume) }
-                }
-            } label: {
-                Label(model.sessionMode.compactTitle, systemImage: "clock.arrow.circlepath")
-                    .lineLimit(1)
-                    .frame(maxWidth: 145)
-            }
-            .menuStyle(.borderlessButton)
-            .help(model.selectedHistory.map { "分支来源：\($0.title)" } ??
-                  "恢复使用对话的原配置，范围为当前项目目录。")
-
-            if model.supportsChat {
-                Button { model.requestLaunch() } label: {
-                    Image(systemName: "terminal")
-                }
-                .help("新建 Codex 终端会话")
-                .accessibilityLabel("新建终端")
-                .disabled(!model.canLaunch)
-                chatButton
-            } else {
-                Button {
-                    model.requestLaunch()
+                Menu {
+                    Button("新会话") { model.selectSessionMode(.new) }
+                    Button("恢复最近对话") { model.selectSessionMode(.continue) }
+                    Button("选择对话恢复") { Task { await model.showHistory(restore: true) } }
+                    if model.launchScope == .workbench {
+                        Button("从历史创建分支") { model.selectSessionMode(.resume) }
+                    }
                 } label: {
-                    Label(model.sessionMode == .resume && !model.usesSystemCLI ? "启动分支" : "启动", systemImage: "play.fill")
+                    Label(model.sessionMode.compactTitle, systemImage: "clock.arrow.circlepath")
+                        .lineLimit(1)
+                        .frame(maxWidth: 145)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(!model.canLaunch)
-                .keyboardShortcut(model.selectedTerminal?.chat == nil ? KeyboardShortcut(.return, modifiers: .command) : nil)
+                .menuStyle(.borderlessButton)
+                .help(model.selectedHistory.map { "分支来源：\($0.title)" } ??
+                      "恢复使用对话的原配置，范围为当前项目目录。")
+
+                if model.supportsChat {
+                    Button { model.requestLaunch() } label: {
+                        Image(systemName: "terminal")
+                    }
+                    .help("新建 Codex 终端会话")
+                    .accessibilityLabel("新建终端")
+                    .disabled(!model.canLaunch)
+                    chatButton
+                } else {
+                    Button {
+                        model.requestLaunch()
+                    } label: {
+                        Label(model.sessionMode == .resume && !model.usesSystemCLI ? "启动分支" : "启动", systemImage: "play.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.canLaunch)
+                    .keyboardShortcut(model.selectedTerminal?.chat == nil ? KeyboardShortcut(.return, modifiers: .command) : nil)
+                }
             }
         }
         .padding(.horizontal, 14)
@@ -629,12 +601,12 @@ private struct HistoryPickerSheet: View {
     @State private var clientFilter: String
     init(model: ManagerModel) {
         self.model = model
-        _clientFilter = State(initialValue: model.activeClient.rawValue)
+        _clientFilter = State(initialValue: model.historyScope == "global" ? "all" : model.activeClient.rawValue)
     }
 
     private var filtered: [LocalHistoryEntry] {
         return model.historySessions.filter {
-            $0.isArchived == showArchived && (clientFilter == "all" || $0.client == clientFilter) && (query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)
+            $0.isArchived == showArchived && (model.historyScope == "pickTab" || clientFilter == "all" || $0.client == clientFilter) && (query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)
                 || ($0.preview?.localizedCaseInsensitiveContains(query) ?? false)
                 || ($0.project_path?.localizedCaseInsensitiveContains(query) ?? false)
                 || $0.workspace.localizedCaseInsensitiveContains(query)
@@ -643,10 +615,11 @@ private struct HistoryPickerSheet: View {
         }
     }
 
-    @State private var byDirectory = false
+    private enum Browse: String { case recent, directory, project }
+    @State private var browse: Browse = .recent
     @State private var showArchivedProjects = false
     @State private var projectToDelete: HistoryProject?
-    @State private var byProject = false
+    private var byProject: Bool { browse == .project }
     @State private var renameEntry: LocalHistoryEntry?
     @State private var renameDraft = ""
     @State private var showNewProject = false
@@ -657,58 +630,57 @@ private struct HistoryPickerSheet: View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(model.historyScope == "global" ? "恢复最近对话" : model.historyScope == "restoreWorkspace" ? "恢复当前目录的对话" : "从当前项目的历史创建分支").font(.headline)
-                    Text(model.historyScope == "global"
-                         ? "从所有项目中选一条对话，点击即用原配置恢复。"
-                         : model.historyScope == "restoreWorkspace" ? "当前目录 · \(model.workspace) · 点击用原配置恢复。"
-                         : "只列出「\(URL(fileURLWithPath: model.workspace).lastPathComponent)」中的对话。分支使用当前选择的调用配置与模型。")
-                        .font(.caption).foregroundStyle(.secondary)
+                    if model.historyScope == "pickTab" {
+                        Text("为上次的标签选择原对话").font(.headline)
+                        Text("未能自动识别会话。只列出原目录、客户端和配置的历史，不会自动选择最近一条。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text(model.historyScope == "global" ? "全部历史" : model.historyScope == "restoreWorkspace" ? "恢复当前目录的对话" : "从当前项目的历史创建分支").font(.headline)
+                        Text(model.historyScope == "global"
+                             ? "从所有项目中选一条对话，点击即用原配置恢复。"
+                             : model.historyScope == "restoreWorkspace" ? "当前目录 · \(model.workspace) · 点击用原配置恢复。"
+                             : "只列出「\(URL(fileURLWithPath: model.workspace).lastPathComponent)」中的对话。分支使用当前选择的调用配置与模型。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
                 Button("关闭") { dismiss() }
                     .keyboardShortcut(.cancelAction)
             }
             .padding(16)
-            if model.historyScope == "global" {
-                Picker("客户端", selection: $clientFilter) {
-                    ForEach(ClientKind.allCases) { client in Text(client.title).tag(client.rawValue) }
-                    Text("全部客户端").tag("all")
-                }.pickerStyle(.segmented).padding(.horizontal, 16).padding(.bottom, 10)
-            }
-            Picker("归档状态", selection: $showArchived) {
-                Text("未归档").tag(false)
-                Text("已归档").tag(true)
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 10)
-            if model.historyScope == "global" {
-                Picker("浏览方式", selection: $byDirectory) {
-                    Text("最近").tag(false)
-                    Text("按目录").tag(true)
+            if model.historyScope != "pickTab" {
+                if model.historyScope == "global" {
+                    Picker("客户端", selection: $clientFilter) {
+                        ForEach(ClientKind.allCases) { client in Text(client.title).tag(client.rawValue) }
+                        Text("全部客户端").tag("all")
+                    }.pickerStyle(.segmented).padding(.horizontal, 16).padding(.bottom, 10)
+                }
+                Picker("归档状态", selection: $showArchived) {
+                    Text("未归档").tag(false)
+                    Text("已归档").tag(true)
                 }
                 .pickerStyle(.segmented)
-                .labelsHidden()
                 .padding(.horizontal, 16)
                 .padding(.bottom, 10)
-            }
-            HStack {
-                Picker("整理方式", selection: $byProject) {
-                    Text("全部对话").tag(false)
-                    Text("按项目").tag(true)
+                HStack {
+                    Picker("浏览方式", selection: $browse) {
+                        Text("最近").tag(Browse.recent)
+                        if model.historyScope == "global" { Text("按目录").tag(Browse.directory) }
+                        Text("按项目分类").tag(Browse.project)
+                    }
+                    .pickerStyle(.segmented)
+                    Button { showNewProject = true } label: { Label("新建项目", systemImage: "folder.badge.plus") }
                 }
-                .pickerStyle(.segmented)
-                Button { showNewProject = true } label: { Label("新建项目", systemImage: "folder.badge.plus") }
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 10)
-            if byProject {
-                Picker("项目状态", selection: $showArchivedProjects) {
-                    Text("活跃项目").tag(false)
-                    Text("已归档项目").tag(true)
-                }
-                .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+                if byProject {
+                    Picker("项目状态", selection: $showArchivedProjects) {
+                        Text("活跃项目").tag(false)
+                        Text("已归档项目").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                }
             }
             TextField("搜索标题、项目或配置", text: $query)
                 .textFieldStyle(.roundedBorder)
@@ -759,7 +731,7 @@ private struct HistoryPickerSheet: View {
                         if projects.isEmpty && (showArchivedProjects || groups[""] == nil) {
                             Text(showArchivedProjects ? "没有已归档项目" : "没有符合条件的项目").foregroundStyle(.secondary)
                         }
-                    } else if byDirectory {
+                    } else if browse == .directory {
                         OutlineGroup(HistoryNode.outline(filtered), children: \.children) { node in
                             if let entry = node.entry {
                                 conversation(entry)
@@ -850,26 +822,38 @@ private struct HistoryPickerSheet: View {
         }
         .buttonStyle(.plain)
         .frame(maxWidth: .infinity, alignment: .leading)
-        Button(entry.isArchived ? "取消归档" : "归档") {
-            Task { await model.archiveHistory(entry, archived: !entry.isArchived) }
-        }
-        .disabled(!model.archivingHistoryRef.isEmpty)
-        .help("只改变历史列表显示；保留对话内容、原配置和正在运行的终端。")
-        Menu {
-            Button("未分类") { Task { await model.assignHistoryProject(entry, projectID: nil) } }
-            ForEach(activeProjects) { project in
-                Button(project.path) { Task { await model.assignHistoryProject(entry, projectID: project.id) } }
+        if model.historyScope != "pickTab" {
+            if !model.profiles.isEmpty {
+                Button {
+                    dismiss()
+                    model.forkTargetEntry = entry
+                } label: {
+                    Label("换 API", systemImage: "arrow.triangle.branch").labelStyle(.iconOnly)
+                }
+                .help("把这条对话上下文分支到其他调用配置或模型继续")
             }
-        } label: { Image(systemName: "folder") }
-        .help("整理到项目")
-        if entry.clientKind == .codex {
-            ResumeCommandButton(model: model, history: entry)
+            Button(entry.isArchived ? "取消归档" : "归档") {
+                Task { await model.archiveHistory(entry, archived: !entry.isArchived) }
+            }
+            .disabled(!model.archivingHistoryRef.isEmpty)
+            .help("只改变历史列表显示；保留对话内容、原配置和正在运行的终端。")
+            Menu {
+                Button("未分类") { Task { await model.assignHistoryProject(entry, projectID: nil) } }
+                ForEach(activeProjects) { project in
+                    Button(project.path) { Task { await model.assignHistoryProject(entry, projectID: project.id) } }
+                }
+            } label: { Image(systemName: "folder") }
+            .help("整理到项目")
+            if entry.clientKind == .codex {
+                ResumeCommandButton(model: model, history: entry)
+            }
+            Button {
+                renameDraft = entry.title
+                renameEntry = entry
+            } label: { Image(systemName: "pencil") }
+            .help("重命名会话")
         }
-        Button {
-            renameDraft = entry.title
-            renameEntry = entry
-        } label: { Image(systemName: "pencil") }
-        .help("重命名会话")
+
         }
         .padding(.vertical, 4)
     }
@@ -880,97 +864,6 @@ private struct UsageDetailsView: View {
     var body: some View {
         ScrollView { UsageAnalyticsView(model: model) }
             .frame(maxHeight: 640).padding(18).frame(width: 620)
-    }
-}
-
-private struct RunningSessionsList: View {
-    @ObservedObject var model: ManagerModel
-    let select: (UUID) -> Void
-    @Environment(\.workbenchPalette) private var palette
-    @State private var onlyAttention = false
-    @State private var expanded = true
-
-    var body: some View {
-        let pending = model.terminalSessions.filter {
-            let item = model.activity($0)
-            return $0.isRunning ? item.needsAttention : item.unread
-        }
-        let rows = onlyAttention ? pending : model.terminalSessions
-        VStack(spacing: 6) {
-            HStack {
-                Button { expanded.toggle() } label: {
-                    Label("本机会话", systemImage: expanded ? "chevron.down" : "chevron.right")
-                }.buttonStyle(.plain)
-                Spacer(minLength: 4)
-                Button {
-                    onlyAttention.toggle()
-                    expanded = true
-                } label: {
-                    Label("需我处理 \(pending.count)", systemImage: onlyAttention ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(onlyAttention ? palette.color("accent") : palette.color("muted"))
-                .help(onlyAttention ? "显示全部本机会话" : "只看有新回复的会话")
-            }
-            .font(.system(size: 11, weight: .medium))
-            .padding(.horizontal, 12)
-            if expanded {
-                if rows.isEmpty {
-                    Text("暂无待处理会话").font(.caption).foregroundStyle(.secondary).padding(.vertical, 6)
-                } else {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(spacing: 2) {
-                                ForEach(rows) { session in
-                                    row(session).id(session.id)
-                                }
-                            }
-                        }
-                        .frame(height: CGFloat(min(3, rows.count) * 58))
-                        .onChange(of: model.selectedTerminalID, initial: true) { _, id in
-                            if let id { proxy.scrollTo(id) }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func row(_ session: TerminalSession) -> some View {
-        let item = model.activity(session)
-        let selected = model.selectedTerminalID == session.id
-        return Button { select(session.id) } label: {
-            HStack(spacing: 7) {
-                HarnessIcon(client: session.client).accessibilityLabel(session.client.title)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Text(session.customTitle ?? session.workspaceName).font(.system(size: 12, weight: .medium))
-                        Spacer(minLength: 0)
-                        if item.unread {
-                            Image(systemName: "circle.fill").font(.system(size: 7))
-                                .foregroundStyle(palette.color("accent")).accessibilityLabel("新回复")
-                        }
-                        Text(item.lastActivity ?? session.openedAt, style: .time).monospacedDigit().foregroundStyle(.secondary)
-                    }
-                    Text(session.customTitle == nil ? session.title : session.workspaceName + " · " + session.profileName)
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 5) {
-                        Text(item.label(running: session.isRunning))
-                            .foregroundStyle(item.needsAttention ? palette.color("accent") : palette.color("muted"))
-                        if session.isRunning {
-                            Text(item.remote ? "移动端控制" : "本机控制").foregroundStyle(.secondary)
-                        }
-                    }
-                }.font(.system(size: 10)).lineLimit(1)
-            }
-            .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 56)
-            .background(selected ? palette.color("accent").opacity(0.13) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 6))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 6)
-        .help("\(session.title)\n\(session.workspace)\n\(session.profileName)")
     }
 }
 
@@ -1110,45 +1003,98 @@ private struct ModelPickerSheet: View {
 private struct GatewaySettingsSheet: View {
     @ObservedObject var model: ManagerModel
     @Environment(\.dismiss) private var dismiss
+    @State private var replacing = false
+    @State private var replacement = ""
+    @State private var confirm = false
+
+    private var changedAddress: Bool {
+        guard let profile = model.editingProfile else { return false }
+        return model.gatewayDraft != (profile.gateway ?? model.defaultGateway) ||
+            (model.sharedModelCatalogDraft ? "" : model.modelCatalogURLDraft) != (profile.model_catalog_url ?? "")
+    }
+
+    private var invalid: Bool {
+        if replacing { return replacement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return (model.editingProfile != nil && model.profileNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            || model.gatewayDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || (!model.sharedModelCatalogDraft && model.modelCatalogURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    private func save() {
+        Task { await model.saveGateway(replacement: replacing ? replacement : nil) }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 Image(systemName: "network")
                     .foregroundStyle(Color.accentColor)
-                Text("网关连接")
+                Text(model.editingProfile == nil ? "默认网关" : "查看与编辑调用配置")
                     .font(.system(size: 17, weight: .semibold))
                 Spacer()
                 Button { dismiss() } label: { Image(systemName: "xmark") }
                     .buttonStyle(.borderless)
                     .help("关闭")
             }
-            Text(model.selectedProfile == nil || model.selectedProfile?.id == "free"
-                 ? "设置新 Key 使用的默认 API 基础地址（支持自定义路径）。Claude 需要 Anthropic Messages 兼容接口，Codex 需要 OpenAI Responses，Antigravity 可选 OpenAI Chat Completions 或 Gemini GenerateContent。远程地址必须使用 HTTPS。"
-                 : "修改当前 Key 对应的网关 API 基础地址（支持自定义路径）。远程地址必须使用 HTTPS。其他 Key 配置和已运行的终端不会改变。")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Text("调用 API 基础地址（可含路径）").font(.caption).foregroundStyle(.secondary)
-            TextField("https://api.example.com", text: $model.gatewayDraft)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12, design: .monospaced))
-            ModelCatalogAddressFields(shared: $model.sharedModelCatalogDraft, url: $model.modelCatalogURLDraft)
+            if let profile = model.editingProfile {
+                HStack {
+                    Text(profile.name).font(.headline).lineLimit(1)
+                    Spacer()
+                    Label("Key 已保存 · 不显示原文", systemImage: "lock.fill")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Picker("编辑内容", selection: $replacing) {
+                    Text("连接与名称").tag(false)
+                    Text("更换 Key").tag(true)
+                }.pickerStyle(.segmented).labelsHidden()
+                    .onChange(of: replacing) { _, _ in replacement = ""; model.gatewaySettingsError = "" }
+            }
+            if replacing, let profile = model.editingProfile {
+                Text("调用地址：\(profile.gateway ?? model.defaultGateway)")
+                    .textSelection(.enabled)
+                if let catalog = profile.model_catalog_url, !catalog.isEmpty {
+                    Text("模型目录：\(catalog)").textSelection(.enabled)
+                }
+                SecureField("输入这套配置的新调用 Key", text: $replacement).textFieldStyle(.roundedBorder)
+                Text("只更换已保存地址的 Key，不提交另一页的修改。若更换服务商，建议另建配置。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                if let profile = model.editingProfile, profile.id != "free" {
+                    TextField("配置名称", text: $model.profileNameDraft).textFieldStyle(.roundedBorder)
+                }
+                Text("调用 API 基础地址（可含路径，远程需 HTTPS）").font(.caption).foregroundStyle(.secondary)
+                TextField("https://api.example.com", text: $model.gatewayDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+                ModelCatalogAddressFields(shared: $model.sharedModelCatalogDraft, url: $model.modelCatalogURLDraft)
+            }
             Toggle("保存时读取模型列表", isOn: $model.readModelsOnSave)
+            Text("更改只影响后续启动，不切换当前选择，不重启终端。修改地址或 Key 后，旧对话可能需要从历史创建分支。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if !model.gatewaySettingsError.isEmpty { Text(model.gatewaySettingsError).font(.caption).foregroundStyle(.orange) }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button {
-                    Task { await model.saveGateway() }
+                    if replacing || changedAddress { confirm = true } else { save() }
                 } label: {
                     if model.isSavingGateway { ProgressView().controlSize(.small) }
-                    else { Text(model.selectedProfile == nil || model.selectedProfile?.id == "free" ? "保存为默认网关" : "保存到当前 Key") }
+                    else { Text(replacing ? "更换 Key…" : "保存配置") }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(model.gatewayDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isSavingGateway || (!model.sharedModelCatalogDraft && model.modelCatalogURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                .disabled(invalid)
             }
+        }
+        .disabled(model.isSavingGateway)
+        .interactiveDismissDisabled(model.isSavingGateway)
+        .confirmationDialog(replacing ? "覆盖本机保存的 Key？" : "允许将原 Key 用于新地址？",
+                            isPresented: $confirm, titleVisibility: .visible) {
+            Button(replacing ? "确认更换 Key" : "信任地址并保存") { save() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(replacing ? "请自行保留原 Key。替换后不可从工作台找回。" :
+                    "调用地址：\(model.gatewayDraft)\n模型目录：\(model.sharedModelCatalogDraft ? "共用调用地址" : model.modelCatalogURLDraft)\n请确认以上地址均属于可信服务商。")
         }
         .padding(22)
         .frame(width: 520)

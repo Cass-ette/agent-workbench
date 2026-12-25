@@ -17,6 +17,9 @@ retain their own licenses and copyright notices.
 - The macOS, Windows and Android conversation views bundle markdown-it and
   KaTeX for offline rendering. Their MIT license notices accompany the shared
   assets in `Resources/ChatMarkdown/vendor/` and the distributed clients.
+- Android reads SSH pairing QR codes locally with JourneyApps ZXing Android
+  Embedded 4.3.0 and ZXing Core 3.5.3 (Apache License 2.0). Windows uses
+  `qrcode-generator` 2.0.4 (MIT, copyright Kazuhiko Arase) for SSH pairing.
 - The macOS harness selector uses LobeHub Icons brand artwork (MIT, see
   `Resources/Harness/LICENSE`). Product marks belong to their respective owners.
 - Antigravity CLI, Claude Code and Codex CLI are installed separately and retain their own

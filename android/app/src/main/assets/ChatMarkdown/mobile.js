@@ -33,8 +33,10 @@
         if (data.height && follow) window.followChat();
     }}}};
     window.patchChat = patch => {
-        if (patch.preview) follow = false;
+        const restore = !patch.preview && Number.isFinite(patch.restoreTop);
+        if (patch.preview || restore) follow = false;
         window.updateChat(patch);
+        if (restore) window.scrollTo(0, patch.restoreTop);
         if (follow) window.followChat();
         return true;
     };

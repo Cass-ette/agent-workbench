@@ -145,6 +145,7 @@ struct ChatTimeline: View {
     @Environment(\.workbenchPalette) private var palette
     @State private var atBottom = true
     @State private var pageHeight: CGFloat = 1
+    @State private var scrollToLatestToken = 0
     @State private var useNativeFallback = false
     @State private var requestedPath: String?
     @State private var document: ConversationFile?
@@ -165,60 +166,92 @@ struct ChatTimeline: View {
     }
 
     var body: some View {
-        ScrollViewReader { scroll in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) {
-                    if let page = ChatMarkdownView.pageURL, !useNativeFallback, !state.messages.isEmpty {
-                        ChatMarkdownView(messages: state.messages, client: client, palette: palette, page: page,
-                                         height: $pageHeight, failed: $useNativeFallback, onLink: openLink)
-                            .frame(maxWidth: .infinity).frame(height: pageHeight)
-                    } else {
-                        ForEach(state.messages.indices, id: \.self) { i in
-                            let message = state.messages[i]
-                            if message.role == .user {
-                                Text(verbatim: message.text).font(.system(size: 14)).lineSpacing(4)
-                                    .textSelection(.enabled)
-                                    .padding(.horizontal, 16).padding(.vertical, 12)
-                                    .background(palette.color("surface0").opacity(0.7),
-                                                in: UnevenRoundedRectangle(topLeadingRadius: 18, bottomLeadingRadius: 18,
-                                                                           bottomTrailingRadius: 5, topTrailingRadius: 18))
-                                    .padding(.leading, 56)
-                                    .frame(maxWidth: .infinity, alignment: .trailing)
-                            } else {
-                                VStack(alignment: .leading, spacing: 12) {
-                                    HStack(spacing: 7) {
-                                        HarnessIcon(client: client)
-                                        Text(client.title).font(.system(size: 13, weight: .semibold))
-                                        Spacer()
-                                        ChatCopyButton(text: message.text)
-                                    }
-                                    ChatMarkdown(text: message.text).equatable()
-                                        .environment(\.openURL, OpenURLAction { url in
-                                            guard let link = ChatLink(url.absoluteString) else { return .discarded }
-                                            openLink(link)
-                                            return .handled
-                                        })
+        Group {
+            if let page = ChatMarkdownView.pageURL, !useNativeFallback, !state.messages.isEmpty {
+                VStack(spacing: 0) {
+                    ChatMarkdownView(messages: state.messages, client: client, palette: palette, page: page,
+                                     height: $pageHeight, failed: $useNativeFallback, scrollable: true,
+                                     scrollToLatestToken: scrollToLatestToken,
+                                     onFollowingChange: { following in
+                                         if atBottom != following { atBottom = following }
+                                     },
+                                     onLink: openLink)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .overlay(alignment: .bottomTrailing) {
+                            if !atBottom {
+                                Button {
+                                    position.top = nil
+                                    atBottom = true
+                                    scrollToLatestToken += 1
+                                } label: {
+                                    Image(systemName: "arrow.down")
                                 }
+                                .buttonStyle(.bordered).controlSize(.small)
+                                .help("回到最新消息").padding(14)
                             }
                         }
-                    }
                     if !state.activities.isEmpty || !state.diff.isEmpty {
-                        ChatDetails(activities: state.activities, diff: state.diff)
-                            .id(state.last_input_id)
+                        ScrollView {
+                            ChatDetails(activities: state.activities, diff: state.diff)
+                                .id(state.last_input_id)
+                                .frame(maxWidth: 780)
+                                .padding(.horizontal, 28).padding(.vertical, 8)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .frame(maxHeight: 220)
                     }
-                    Color.clear.frame(height: 1).id("latest")
                 }
-                .frame(maxWidth: 780)
-                .padding(.horizontal, 28).padding(.top, 24)
-                .frame(maxWidth: .infinity)
-                .background(ChatScrollTracker(position: position, following: $atBottom))
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if !atBottom {
-                    Button { position.top = nil; atBottom = true; scroll.scrollTo("latest", anchor: .bottom) } label: {
-                        Image(systemName: "arrow.down")
+            } else {
+                ScrollViewReader { scroll in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 22) {
+                            ForEach(state.messages.indices, id: \.self) { i in
+                                let message = state.messages[i]
+                                if message.role == .user {
+                                    Text(verbatim: message.text).font(.system(size: 14)).lineSpacing(4)
+                                        .textSelection(.enabled)
+                                        .padding(.horizontal, 16).padding(.vertical, 12)
+                                        .background(palette.color("surface0").opacity(0.7),
+                                                    in: UnevenRoundedRectangle(topLeadingRadius: 18, bottomLeadingRadius: 18,
+                                                                               bottomTrailingRadius: 5, topTrailingRadius: 18))
+                                        .padding(.leading, 56)
+                                        .frame(maxWidth: .infinity, alignment: .trailing)
+                                } else {
+                                    VStack(alignment: .leading, spacing: 12) {
+                                        HStack(spacing: 7) {
+                                            HarnessIcon(client: client)
+                                            Text(client.title).font(.system(size: 13, weight: .semibold))
+                                            Spacer()
+                                            ChatCopyButton(text: message.text)
+                                        }
+                                        ChatMarkdown(text: message.text).equatable()
+                                            .environment(\.openURL, OpenURLAction { url in
+                                                guard let link = ChatLink(url.absoluteString) else { return .discarded }
+                                                openLink(link)
+                                                return .handled
+                                            })
+                                    }
+                                }
+                            }
+                            if !state.activities.isEmpty || !state.diff.isEmpty {
+                                ChatDetails(activities: state.activities, diff: state.diff)
+                                    .id(state.last_input_id)
+                            }
+                            Color.clear.frame(height: 1).id("latest")
+                        }
+                        .frame(maxWidth: 780)
+                        .padding(.horizontal, 28).padding(.top, 24)
+                        .frame(maxWidth: .infinity)
+                        .background(ChatScrollTracker(position: position, following: $atBottom))
                     }
-                    .help("回到最新消息").padding(12)
+                    .overlay(alignment: .bottomTrailing) {
+                        if !atBottom {
+                            Button { position.top = nil; atBottom = true; scroll.scrollTo("latest", anchor: .bottom) } label: {
+                                Image(systemName: "arrow.down")
+                            }
+                            .help("回到最新消息").padding(12)
+                        }
+                    }
                 }
             }
         }
@@ -271,15 +304,15 @@ private struct ChatFilePreview: View {
             if !linkError.isEmpty {
                 Text(verbatim: linkError).foregroundStyle(palette.color("red")).padding()
             }
-            ScrollView {
-                if content.isEmpty {
-                    Text("文件为空").padding()
-                } else if file.isMarkdown, !failed, let page = ChatMarkdownView.pageURL {
-                    ChatMarkdownView(messages: [.init(role: .assistant, text: content)], client: client,
-                                     palette: palette, page: page, height: $height, failed: $failed,
-                                     preview: true, onLink: openLink)
-                        .frame(maxWidth: .infinity).frame(height: height).padding(22)
-                } else {
+            if content.isEmpty {
+                Text("文件为空").padding()
+            } else if file.isMarkdown, !failed, let page = ChatMarkdownView.pageURL {
+                ChatMarkdownView(messages: [.init(role: .assistant, text: content)], client: client,
+                                 palette: palette, page: page, height: $height, failed: $failed,
+                                 preview: true, scrollable: true, onLink: openLink)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
                     Text(verbatim: content).textSelection(.enabled).lineSpacing(4)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(22)
                 }

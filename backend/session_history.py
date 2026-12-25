@@ -174,6 +174,30 @@ def _safe_file(path: Path) -> bool:
         return False
 
 
+def _fork_lineage(home: Path, manifest: dict) -> dict:
+    if not home.name.startswith("branch-"):
+        return {}
+    imported = manifest.get("imported_sessions")
+    fallback_id = imported[0] if isinstance(imported, list) and imported and isinstance(imported[0], str) else ""
+    source_ref = str(manifest.get("fork_source_ref") or "")
+    source_id = str(manifest.get("fork_source_id") or fallback_id)
+    source_title = _title(str(manifest.get("fork_source_title") or manifest.get("branch_title") or ""))
+    source_profile = str(manifest.get("fork_source_profile") or "")
+    source_model = str(manifest.get("fork_source_model") or "")
+    lineage = {}
+    if source_ref:
+        lineage["fork_source_ref"] = source_ref
+    if source_id:
+        lineage["fork_source_id"] = source_id
+    if source_title:
+        lineage["fork_source_title"] = source_title
+    if source_profile:
+        lineage["fork_source_profile"] = source_profile
+    if source_model:
+        lineage["fork_source_model"] = source_model
+    return lineage
+
+
 def _read_codex(path: Path, home: Path, profile_id: str, profile_name: str, *, title_only=False,
                 thread_names: dict[str, str] | None = None) -> dict | None:
     session_id = workspace = title = preview = model = ""
@@ -243,6 +267,7 @@ def _read_codex(path: Path, home: Path, profile_id: str, profile_name: str, *, t
         "profile_id": profile_id or str(manifest.get("profile_id") or ""),
         "profile_name": profile_name or str(manifest.get("profile_name") or ""),
         "gateway": gateway,
+        **_fork_lineage(home, manifest),
         "_key_fingerprint": str(manifest.get("key_fingerprint") or ""),
         "_configured_model": str(manifest.get("model") or model),
         "updated_at": int(stat.st_mtime),
@@ -317,6 +342,7 @@ def _read_claude(path: Path, home: Path, profile_id: str, profile_name: str, *, 
         "profile_id": profile_id or str(manifest.get("profile_id") or ""),
         "profile_name": profile_name or str(manifest.get("profile_name") or ""),
         "gateway": str(manifest.get("gateway") or ""),
+        **_fork_lineage(home, manifest),
         "_key_fingerprint": str(manifest.get("key_fingerprint") or ""),
         "_configured_model": str(manifest.get("model") or model),
         "updated_at": int(stat.st_mtime),
@@ -755,6 +781,11 @@ def stage_branch(row: dict, parent: Path, profile_id: str, profile_name: str, mo
         (home / "workbench-profile.json").write_text(json.dumps({
             "profile_id": profile_id, "profile_name": profile_name,
             "model": model, "gateway": gateway, "branch_title": row["title"],
+            "fork_source_ref": row.get("history_ref", ""),
+            "fork_source_id": row.get("id", ""),
+            "fork_source_title": row.get("title", ""),
+            "fork_source_profile": row.get("profile_name", "") or ("系统全局" if row.get("scope") == "global" else ""),
+            "fork_source_model": row.get("model", ""),
             "key_fingerprint": fingerprint,
             "imported_sessions": [session_id for session_id, _ in inputs],
             "inherited_through": _latest_claude_timestamp(seed) if row["client"] == "claude" else "",

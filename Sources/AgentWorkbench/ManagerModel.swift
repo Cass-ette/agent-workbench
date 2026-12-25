@@ -75,11 +75,21 @@ struct LocalHistoryEntry: Decodable, Identifiable, Equatable {
 
     var agy_protocol: String? = nil
     var agy_idle: Bool? = nil
+    var fork_source_ref: String? = nil
+    var fork_source_id: String? = nil
+    var fork_source_title: String? = nil
+    var fork_source_profile: String? = nil
+    var fork_source_model: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case agy_protocol, agy_idle
+        case fork_source_ref, fork_source_id, fork_source_title, fork_source_profile, fork_source_model
         case sessionID = "id"
         case history_ref, client, title, workspace, model, configured_model, profile_id, profile_name, gateway, updated_at, scope, preview, archived, project_id, project_path, custom_title
+    }
+
+    var isFork: Bool {
+        !(fork_source_ref ?? "").isEmpty || !(fork_source_id ?? "").isEmpty || !(fork_source_title ?? "").isEmpty
     }
 
     var id: String { history_ref }
@@ -374,6 +384,9 @@ final class TerminalSession: ObservableObject, Identifiable {
     var observedReference: String?
     var chatBinding: AnyCancellable?
     let forkSourceRef: String?
+    let forkSourceID: String?
+    let forkSourceTitle: String?
+    let forkSourceProfile: String?
     let openedAt = Date()
     private(set) var customTitle: String?
     @Published private(set) var autoTitle: String?
@@ -388,6 +401,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     init(client: ClientKind, profile: KeyProfile?, model: String, workspace: String,
          sessionMode: SessionMode, gateway: String, launchSpec: TerminalLaunchSpec,
          isGlobal: Bool = false, sourceHistoryRef: String? = nil, forkSourceRef: String? = nil,
+         forkSourceID: String? = nil, forkSourceTitle: String? = nil, forkSourceProfile: String? = nil,
          customTitle: String? = nil, autoTitle: String? = nil, permissions: String = "系统 CLI 权限",
          interactiveChat: Bool = false, sshHost: String? = nil, effortOptions: EffortOptions? = nil) {
         self.effortOptions = effortOptions ?? EffortOptions(client: client, gateway: gateway, model: model)
@@ -404,6 +418,9 @@ final class TerminalSession: ObservableObject, Identifiable {
         self.sourceHistoryRef = sourceHistoryRef
         self.namedHistoryRef = sourceHistoryRef
         self.forkSourceRef = forkSourceRef
+        self.forkSourceID = forkSourceID
+        self.forkSourceTitle = forkSourceTitle
+        self.forkSourceProfile = forkSourceProfile
         self.customTitle = customTitle
         self.autoTitle = autoTitle
         self.permissions = permissions
@@ -1361,8 +1378,12 @@ final class ManagerModel: ObservableObject {
         guard selectedTerminal === session, session.client == .codex, session.chat == nil else { return }
         interactiveTabs.remove(session.id)
         session.control.setSelected(!visible)
-        if visible { conversationTabs.insert(session.id) }
-        else { conversationTabs.remove(session.id) }
+        if visible {
+            conversationTabs.insert(session.id)
+            Task { await refreshActivities() }
+        } else {
+            conversationTabs.remove(session.id)
+        }
         markViewed(session.id)
         checkpointTabs()
     }
@@ -1973,6 +1994,39 @@ final class ManagerModel: ObservableObject {
     func openNavigatorEntry(_ entry: LocalHistoryEntry) {
         if let tab = tabLayout.tabs.first(where: { $0.matches(entry) }) { selectTab(tab.id) }
         else { restoreOriginal(entry) }
+    }
+
+    func openForkForHistory(_ entry: LocalHistoryEntry) {
+        guard !profiles.isEmpty else {
+            setError("请先在左侧添加调用配置，再换 API 注入上下文。")
+            return
+        }
+        forkTargetEntry = entry
+    }
+
+    func jumpToForkSource(ref: String?, sessionID: String?) {
+        if let live = terminalSessions.first(where: { tab in
+            (ref != nil && !ref!.isEmpty && (tab.sourceHistoryRef == ref || tab.observedReference == ref)) ||
+            (sessionID != nil && !sessionID!.isEmpty && tab.threadID == sessionID)
+        }) {
+            selectTab(live.id)
+            return
+        }
+        if let tab = tabLayout.tabs.first(where: { item in
+            (ref != nil && !ref!.isEmpty && item.reference == ref) ||
+            (sessionID != nil && !sessionID!.isEmpty && item.thread == sessionID)
+        }) {
+            selectTab(tab.id)
+            return
+        }
+        if let entry = navigatorRows.first(where: { row in
+            (ref != nil && !ref!.isEmpty && row.history_ref == ref) ||
+            (sessionID != nil && !sessionID!.isEmpty && row.sessionID == sessionID)
+        }) {
+            openNavigatorEntry(entry)
+            return
+        }
+        statusMessage = "未在当前历史列表中找到源对话，可能已归档或已删除。"
     }
 
     private func screenToolReady(for client: ClientKind) -> Bool {
@@ -2640,7 +2694,10 @@ final class ManagerModel: ObservableObject {
         let session = TerminalSession(client: client, profile: profile, model: model,
                                       workspace: directory, sessionMode: mode, gateway: targetGateway,
                                       launchSpec: launch, sourceHistoryRef: original ? history?.history_ref : nil,
-                                      forkSourceRef: original ? nil : history?.history_ref,
+                                      forkSourceRef: original ? history?.fork_source_ref : history?.history_ref,
+                                      forkSourceID: original ? history?.fork_source_id : history?.sessionID,
+                                      forkSourceTitle: original ? history?.fork_source_title : history?.title,
+                                      forkSourceProfile: original ? history?.fork_source_profile : history?.profile_name,
                                       customTitle: original && history?.custom_title == true ? history?.title : nil,
                                       autoTitle: original ? history?.title : nil,
                                       permissions: permissions.label(for: client), interactiveChat: chat, effortOptions: options)
@@ -2690,7 +2747,11 @@ final class ManagerModel: ObservableObject {
                                         environment: environment)
         let session = TerminalSession(client: .agy, profile: profile, model: model, workspace: directory,
                                       sessionMode: entry == nil && sourceEntry == nil ? .new : .resume, gateway: targetGateway, launchSpec: launch,
-                                      sourceHistoryRef: entry?.history_ref, forkSourceRef: sourceEntry?.history_ref,
+                                      sourceHistoryRef: entry?.history_ref,
+                                      forkSourceRef: sourceEntry?.history_ref ?? entry?.fork_source_ref,
+                                      forkSourceID: sourceEntry?.sessionID ?? entry?.fork_source_id,
+                                      forkSourceTitle: sourceEntry?.title ?? entry?.fork_source_title,
+                                      forkSourceProfile: sourceEntry?.profile_name ?? entry?.fork_source_profile,
                                       customTitle: entry?.custom_title == true ? entry?.title : nil,
                                       autoTitle: entry?.title, permissions: permissions.label(for: .agy),
                                       effortOptions: effortOptions(.agy, profile, targetGateway, model))

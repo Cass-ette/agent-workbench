@@ -153,10 +153,11 @@ export function ConversationPane({ sessionId, running, active, remoteControl, mo
   const owner = useRef("");
 
   useEffect(() => {
-    if (!active || !running) {
+    if (!running) {
       setData(undefined);
       return;
     }
+    if (!active) return;
     let cancelled = false;
     let timer: number | undefined;
     const refresh = async () => {
@@ -238,13 +239,12 @@ export function ConversationPane({ sessionId, running, active, remoteControl, mo
       setWriting(false);
     }
   }
-  if (!active) return null;
   const status = writing ? "正在提交…" : tooLong ? "消息超过 16 KiB" :
     remoteControl ? "移动端正在控制" : interrupted ? "已中断，请在终端交互中继续" :
     data?.phase === "awaiting_approval" ? "请在终端交互中核对并选择" :
     !known ? "请在终端确认当前状态" : pending ? "等待原会话接收" :
     data?.phase === "working" ? "处理中 · Enter 排队" : "Enter 发送 · Shift + Enter 换行";
-  return <section className="chat-pane" aria-label="终端图形对话">
+  return <section className="chat-pane" aria-label="终端图形对话" hidden={!active}>
     {data && running ? <>
       <div ref={scroll} className="chat-scroll" tabIndex={0} onScroll={onScroll}>
         {data.messages.length ? <div className="chat-log">

@@ -539,3 +539,26 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--ctp-accent); }
 .palette-copy strong { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .palette-copy small { font-size: 11px; color: var(--ctp-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .palette-group { font-size: 11px; color: var(--ctp-muted); flex-shrink: 0; white-space: nowrap; }
+
+.project-group { margin-bottom: 4px; }
+.project-chevron { flex-shrink: 0; color: var(--ctp-muted); }
+.thread-row { position: relative; display: flex; align-items: center; gap: 2px; }
+.thread-row.nested::before { content: ""; position: absolute; left: calc(var(--guide-x, 22px)); top: 0; bottom: 0; width: 1px; background: var(--ctp-surface2); opacity: .75; }
+.thread-row .thread-button { flex: 1; min-width: 0; padding: 5px 8px; gap: 7px; border-radius: 7px; }
+.thread-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.thread-title { font-size: 12px; color: var(--ctp-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-item .thread-title { color: var(--ctp-muted); }
+.history-item:hover .thread-title { color: var(--ctp-text); }
+.thread-fork-route { font-size: 10px; color: var(--ctp-accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-sub { font-size: 10px; color: var(--ctp-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-branch-icon { flex-shrink: 0; color: var(--ctp-accent); opacity: .88; }
+.thread-idle-dot { flex: 0 0 6px; width: 6px; height: 6px; border-radius: 50%; border: 1px solid var(--ctp-overlay0); opacity: .65; margin: 0 2px; }
+.thread-time { font-size: 10px; color: var(--ctp-muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+.thread-fork-action { opacity: 0; width: 22px; height: 22px; color: var(--ctp-muted); }
+.thread-row:hover .thread-fork-action, .thread-fork-action:focus-visible { opacity: 1; }
+.thread-more { display: block; width: 100%; padding: 4px 8px 4px 28px; border: 0; background: transparent; color: var(--ctp-muted); font-size: 11px; text-align: left; cursor: pointer; }
+.thread-more:hover { color: var(--ctp-accent); }
+.fork-origin-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 170px; height: 22px; padding: 0 7px; border: 0; border-radius: 6px; background: color-mix(in srgb, var(--ctp-accent) 12%, transparent); color: var(--ctp-accent); font-size: 11px; cursor: pointer; flex-shrink: 1; min-width: 0; }
+.fork-origin-chip:hover { background: color-mix(in srgb, var(--ctp-accent) 20%, transparent); }
+.fork-origin-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fork-origin-chip svg { flex-shrink: 0; }

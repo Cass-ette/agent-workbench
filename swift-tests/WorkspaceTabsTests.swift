@@ -240,4 +240,29 @@ final class WorkspaceTabsTests: XCTestCase {
         XCTAssertEqual(session.title, "手动自定义名称")
         XCTAssertEqual(session.bookmarkTitle, "手动自定义名称")
     }
+
+    @MainActor func testThreadTreeNestsForkedBranchesUnderParentWithoutRedundancy() {
+        let parent = row("/proj", ref: "ref-parent", thread: "id-parent")
+        var child = row("/proj", ref: "ref-child", thread: "id-child")
+        child.fork_source_ref = "ref-parent"
+        child.fork_source_id = "id-parent"
+        child.fork_source_title = parent.title
+        child.fork_source_profile = "GLM"
+        var grand = row("/proj", ref: "ref-grand", thread: "id-grand")
+        grand.fork_source_ref = "ref-child"
+        grand.fork_source_title = child.title
+        var orphan = row("/proj", ref: "ref-orphan", thread: "id-orphan")
+        orphan.fork_source_ref = "missing-ref"
+        orphan.fork_source_title = "Deleted"
+
+        let project = NavigatorProject(id: "/proj", tabs: [], history: [parent, orphan, child, grand])
+        let tree = project.threadTree(sessions: [], allHistory: [parent, orphan, child, grand])
+        XCTAssertEqual(tree.map(\.id), ["hist:ref-parent", "hist:ref-child", "hist:ref-grand", "hist:ref-orphan"])
+        XCTAssertEqual(tree.map(\.depth), [0, 1, 2, 0])
+        XCTAssertEqual(tree.map(\.nestedUnderParent), [false, true, true, false])
+        XCTAssertEqual(tree.map(\.isFork), [false, true, true, true])
+        XCTAssertEqual(RelativeTimeLabel.format(timestamp: 1000, now: Date(timeIntervalSince1970: 1030)), "刚刚")
+        XCTAssertEqual(RelativeTimeLabel.format(timestamp: 1000, now: Date(timeIntervalSince1970: 1300)), "5m")
+        XCTAssertEqual(RelativeTimeLabel.format(timestamp: 1000, now: Date(timeIntervalSince1970: 8200)), "2h")
+    }
 }

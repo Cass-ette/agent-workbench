@@ -1,8 +1,11 @@
 * { box-sizing: border-box }
 html, body { margin: 0; overflow: hidden; background: var(--base); color: var(--text); }
+html.scrollable, body.scrollable { height: 100%; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; }
 body { font: 15px/1.7 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
        overflow-wrap: anywhere; -webkit-font-smoothing: antialiased; }
 main { display: grid; gap: 22px; grid-template-columns: minmax(0, 1fr); }
+body.scrollable main { max-width: 780px; margin: 0 auto; padding: 24px 28px 20px; }
+body.scrollable .user, body.scrollable .assistant { content-visibility: auto; contain-intrinsic-size: auto 120px; }
 .user { white-space: pre-wrap; justify-self: end; max-width: calc(100% - 56px);
         background: color-mix(in srgb, var(--surface0) 70%, var(--base)); border-radius: 18px 18px 5px;
         padding: 10px 16px; font-size: 14px; line-height: 1.55; }

@@ -36,6 +36,16 @@ pub struct Conversation {
     pub agy_protocol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agy_idle: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_source_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_source_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_source_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_source_profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_source_model: Option<String>,
     #[serde(skip)]
     pub home: PathBuf,
     #[serde(skip)]
@@ -350,6 +360,20 @@ fn read(client: &str, home: PathBuf, path: &Path, updated: SystemTime,
     let mut claude_custom_title = String::new();
     let mut claude_ai_title = String::new();
     let mut claude_summary = String::new();
+    let is_branch_home = home.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("branch-"));
+    let fallback_parent_id = is_branch_home.then(|| {
+        manifest["imported_sessions"].as_array().and_then(|arr| arr.first()).and_then(Value::as_str).map(str::to_owned)
+    }).flatten();
+    let opt_str = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let fork_source_ref = is_branch_home.then(|| opt_str(&manifest["fork_source_ref"])).flatten();
+    let fork_source_id = is_branch_home.then(|| opt_str(&manifest["fork_source_id"]).or(fallback_parent_id)).flatten();
+    let fork_source_title = is_branch_home.then(|| {
+        let raw = manifest.get("fork_source_title").filter(|v| !v.is_null()).unwrap_or(&manifest["branch_title"]);
+        let t = preview(raw);
+        (!t.is_empty()).then_some(t)
+    }).flatten();
+    let fork_source_profile = is_branch_home.then(|| opt_str(&manifest["fork_source_profile"])).flatten();
+    let fork_source_model = is_branch_home.then(|| opt_str(&manifest["fork_source_model"])).flatten();
     let mut row = Conversation {
         id: String::new(), history_ref: format!("{:016x}", hash.finish()),
         client: client.into(), title: String::new(), preview: String::new(), workspace: String::new(),
@@ -361,6 +385,7 @@ fn read(client: &str, home: PathBuf, path: &Path, updated: SystemTime,
         source: path.to_owned(),
         scope: scope.into(), archived: false,
         project_id: None, project_path: None, custom_title: false, agy_protocol: None, agy_idle: None,
+        fork_source_ref, fork_source_id, fork_source_title, fork_source_profile, fork_source_model,
         key_fingerprint: text(&manifest["key_fingerprint"]).into(),
         configured_model: text(&manifest["model"]).into(),
     };
@@ -532,7 +557,13 @@ pub fn stage_branch(
         } else { String::new() };
         let manifest = serde_json::json!({
             "profile_id": profile_id, "profile_name": profile_name, "model": model,
-            "gateway": gateway, "branch_title": entry.title, "inherited_through": inherited_through,
+            "gateway": gateway, "branch_title": entry.title,
+            "fork_source_ref": entry.history_ref,
+            "fork_source_id": entry.id,
+            "fork_source_title": entry.title,
+            "fork_source_profile": entry.profile_name,
+            "fork_source_model": entry.model,
+            "inherited_through": inherited_through,
             "key_fingerprint": fingerprint,
             "imported_sessions": inputs.iter().map(|(id, _)| id).collect::<Vec<_>>(),
         });
@@ -880,6 +911,7 @@ mod tests {
             model: "model-a".into(), profile_id: "p-one".into(), profile_name: "One".into(),
             gateway: "https://gateway.test".into(), updated_at: 0, scope: "workbench".into(), archived: false,
             project_id: None, project_path: None, custom_title: false, agy_protocol: None, agy_idle: None,
+            fork_source_ref: None, fork_source_id: None, fork_source_title: None, fork_source_profile: None, fork_source_model: None,
             home: PathBuf::from("original/branch-home"), source: PathBuf::new(), key_fingerprint: "key-one".into(),
             configured_model: "model-a".into(),
         };
@@ -966,6 +998,78 @@ mod tests {
         assert!(!super::scan_project(&config, &workspace).remove(0).archived);
         assert_eq!(fs::read_to_string(&path).unwrap(), transcript);
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stage_branch_writes_and_reads_fork_lineage_with_legacy_fallback() {
+        let root = std::env::temp_dir().join(format!("history-fork-lineage-{}", Uuid::new_v4()));
+        let config = root.join("workbench");
+        let workspace = root.join("project");
+        fs::create_dir_all(&workspace).unwrap();
+
+        let parent_id = Uuid::new_v4().to_string();
+        let parent_home = config.join("codex/profile-a");
+        let parent_path = parent_home.join(format!("sessions/2026/12/25/rollout-parent-{parent_id}.jsonl"));
+        fs::create_dir_all(parent_path.parent().unwrap()).unwrap();
+        super::record_profile(&parent_home, "profile-a", "主力中转", "gpt-5.4", "https://a.test/v1", "fp-a").unwrap();
+        let transcript = [
+            json!({"type": "session_meta", "payload": {"id": parent_id, "cwd": workspace}}),
+            json!({"type": "response_item", "payload": {"role": "user", "content": "实现登录认证"}}),
+        ]
+        .iter()
+        .map(|row| row.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(&parent_path, &transcript).unwrap();
+
+        let parent = scan_workspace(&config, &workspace).remove(0);
+        let (branch_home, _seed) = super::stage_branch(
+            &parent,
+            &config,
+            "profile-b",
+            "备用 API",
+            "gpt-5.4-mini",
+            "https://b.test/v1",
+            "fp-b",
+        )
+        .unwrap();
+
+        // Simulate Codex writing the branched conversation inside the staged branch home.
+        let child_id = Uuid::new_v4().to_string();
+        let child_path = branch_home.join(format!("sessions/2026/12/25/rollout-child-{child_id}.jsonl"));
+        let child_transcript = [
+            json!({"type": "session_meta", "payload": {"id": child_id, "cwd": workspace}}),
+            json!({"type": "response_item", "payload": {"role": "user", "content": "继续实现刷新令牌"}}),
+        ]
+        .iter()
+        .map(|row| row.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(&child_path, &child_transcript).unwrap();
+
+        let rows = scan_workspace(&config, &workspace);
+        let forked = rows.iter().find(|r| r.id == child_id).expect("forked row");
+        assert_eq!(forked.fork_source_ref.as_deref(), Some(parent.history_ref.as_str()));
+        assert_eq!(forked.fork_source_id.as_deref(), Some(parent_id.as_str()));
+        assert_eq!(forked.fork_source_title.as_deref(), Some("实现登录认证"));
+        assert_eq!(forked.fork_source_profile.as_deref(), Some("主力中转"));
+        assert_eq!(forked.fork_source_model.as_deref(), Some("gpt-5.4"));
+
+        // Legacy branch manifest without explicit fork_source_* falls back to imported_sessions[0].
+        let legacy_manifest = json!({
+            "profile_id": "profile-b",
+            "profile_name": "备用 API",
+            "model": "gpt-5.4-mini",
+            "gateway": "https://b.test/v1",
+            "imported_sessions": [parent_id],
+        });
+        fs::write(branch_home.join("workbench-profile.json"), legacy_manifest.to_string()).unwrap();
+        let legacy_rows = scan_workspace(&config, &workspace);
+        let legacy_fork = legacy_rows.iter().find(|r| r.id == child_id).expect("legacy fork");
+        assert_eq!(legacy_fork.fork_source_id.as_deref(), Some(parent_id.as_str()));
+        assert!(legacy_fork.fork_source_ref.is_none());
+
         let _ = fs::remove_dir_all(root);
     }
 }

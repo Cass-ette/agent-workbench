@@ -11,7 +11,21 @@ struct ChatMarkdownView: NSViewRepresentable {
     @Binding var height: CGFloat
     @Binding var failed: Bool
     var preview = false
+    var scrollable = false
+    var scrollToLatestToken = 0
+    var onFollowingChange: (Bool) -> Void = { _ in }
     var onLink: (ChatLink) -> Void = { _ in }
+
+    @MainActor private static let sharedDataStore = WKWebsiteDataStore.nonPersistent()
+    @MainActor private static var iconBase64Cache: [ClientKind: String] = [:]
+
+    @MainActor private static func cachedIconBase64(for client: ClientKind) -> String? {
+        if let cached = iconBase64Cache[client] { return cached }
+        guard let png = harnessIconPNG(for: client) else { return nil }
+        let encoded = png.base64EncodedString()
+        iconBase64Cache[client] = encoded
+        return encoded
+    }
 
     // Render the vector artwork directly at 4× the 18 CSS px mark. NSImage's
     // default TIFF representation is only 18 pixels, even on Retina displays.
@@ -53,10 +67,11 @@ struct ChatMarkdownView: NSViewRepresentable {
 
     func makePage(_ coordinator: Coordinator) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
+        configuration.websiteDataStore = Self.sharedDataStore
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.userContentController.add(coordinator, name: "transcript")
         let view = TranscriptPage(frame: .zero, configuration: configuration)
+        view.ownScroll = scrollable
         view.navigationDelegate = coordinator
         view.underPageBackgroundColor = NSColor(hex: palette["base"])
         view.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
@@ -74,11 +89,12 @@ struct ChatMarkdownView: NSViewRepresentable {
         view.stopLoading()
     }
 
-    // Keep the original scroll view in charge of vertical positioning. Horizontal
-    // gestures still reach wide tables, equations and code blocks.
+    // In non-scrollable embedded tests, let the outer scroll view handle vertical gestures.
+    // In scrollable mode, let WebKit handle 120Hz viewport-bounded scrolling natively.
     private final class TranscriptPage: WKWebView {
+        var ownScroll = false
         override func scrollWheel(with event: NSEvent) {
-            if abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX), let scroll = enclosingScrollView {
+            if !ownScroll, abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX), let scroll = enclosingScrollView {
                 scroll.scrollWheel(with: event)
             } else {
                 super.scrollWheel(with: event)
@@ -90,26 +106,38 @@ struct ChatMarkdownView: NSViewRepresentable {
         private var current: ChatMarkdownView
         private var sent: [ChatSnapshot.Message] = []
         private var theme: String?
+        private var lastScrollable: Bool?
+        private var lastScrollToken = 0
         private var rendering = false
         var ready = false
 
-        init(_ parent: ChatMarkdownView) { current = parent }
+        init(_ parent: ChatMarkdownView) {
+            current = parent
+            lastScrollToken = parent.scrollToLatestToken
+        }
 
         func update(_ state: ChatMarkdownView, in view: WKWebView) {
             current = state
+            if let pageView = view as? TranscriptPage { pageView.ownScroll = state.scrollable }
+            view.underPageBackgroundColor = NSColor(hex: state.palette["base"])
+            if ready && state.scrollToLatestToken != lastScrollToken {
+                lastScrollToken = state.scrollToLatestToken
+                view.evaluateJavaScript("window.scrollToLatest && window.scrollToLatest()")
+            }
             guard ready, !rendering, !state.failed,
-                  state.messages != sent || theme != state.palette.name else { return }
-            let keep = zip(sent, state.messages).prefix { $0 == $1 }.count
+                  state.messages != sent || theme != state.palette.name || lastScrollable != state.scrollable else { return }
+            let keep = lastScrollable == state.scrollable ? zip(sent, state.messages).prefix { $0 == $1 }.count : 0
             let delta = state.messages.dropFirst(keep).map { ["role": $0.role.rawValue, "text": $0.text] }
             var colors = state.palette.colors
             colors["heading"] = state.palette == .light ? "#ae460c" : state.palette["peach"]
             var patch: [String: Any] = ["keep": keep, "messages": delta, "title": state.client.title,
-                                        "colors": colors, "preview": state.preview]
-            if theme == nil, !state.preview, let png = ChatMarkdownView.harnessIconPNG(for: state.client) {
-                patch["icon"] = png.base64EncodedString()
+                                        "colors": colors, "preview": state.preview, "scrollable": state.scrollable]
+            if theme == nil, !state.preview, let icon = ChatMarkdownView.cachedIconBase64(for: state.client) {
+                patch["icon"] = icon
             }
             sent = state.messages
             theme = state.palette.name
+            lastScrollable = state.scrollable
             rendering = true
             // JS source is constant. Pass user/model data through WebKit's
             // argument bridge, never through an interpolated script or HTML.
@@ -137,7 +165,9 @@ struct ChatMarkdownView: NSViewRepresentable {
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
             guard ready, message.frameInfo.isMainFrame, message.frameInfo.request.url == current.page,
                   let data = message.body as? [String: Any] else { return }
-            if let height = data["height"] as? NSNumber {
+            if let following = data["following"] as? Bool {
+                current.onFollowingChange(following)
+            } else if let height = data["height"] as? NSNumber {
                 apply(height)
             } else if let href = data["link"] as? String, let link = ChatLink(href) {
                 current.onLink(link)

@@ -277,6 +277,10 @@ class SessionHistoryTests(unittest.TestCase):
             self.assertEqual(session_history.scan_history([(branch, "", "")], []), [])
             rollout(branch, branch_id, "new-model")
             (entry,) = session_history.scan_history([(branch, "", "")], [])
+            self.assertEqual(entry["fork_source_ref"], source["history_ref"])
+            self.assertEqual(entry["fork_source_id"], source["id"])
+            self.assertEqual(entry["fork_source_title"], source["title"])
+            self.assertEqual(entry["fork_source_profile"], "Old profile")
             self.assertEqual((entry["id"], entry["profile_id"], entry["gateway"]),
                              (branch_id, "new", "https://new.example"))
             self.assertEqual({path: path.read_bytes() for path in original_files}, original_files)

@@ -291,6 +291,7 @@ struct TerminalPanel: View {
     @Binding var isDiffPresented: Bool
     let onRefreshGit: () -> Void
     @State private var renameTarget: TerminalSession?
+    @State private var mountedConversations: Set<UUID> = []
 
     private func dotColor(_ kind: SessionStatusDotKind) -> SwiftUI.Color {
         switch kind {
@@ -313,6 +314,25 @@ struct TerminalPanel: View {
                 Text(activeSession?.title ?? "终端工作区")
                     .lineLimit(1).truncationMode(.tail)
                     .font(.system(size: 13, weight: .semibold))
+                if let session = activeSession,
+                   let parentTitle = session.forkSourceTitle, !parentTitle.isEmpty {
+                    let route = (session.forkSourceProfile.map { !$0.isEmpty && $0 != session.profileName ? "\($0) → \(session.profileName)" : "" } ?? "")
+                    Button {
+                        model.jumpToForkSource(ref: session.forkSourceRef, sessionID: session.forkSourceID)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.turn.down.right").font(.system(size: 10, weight: .semibold))
+                            Text(parentTitle).lineLimit(1).truncationMode(.tail)
+                        }
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.color("accent"))
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(palette.color("accent").opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                    .frame(maxWidth: 168, alignment: .leading)
+                    .help("分支自「\(parentTitle)」" + (route.isEmpty ? "" : "（\(route)）") + "\n点击跳转到源对话")
+                }
                 if let session = activeSession, session.sshHost == nil {
                     Button { renameTarget = session } label: { Image(systemName: "pencil") }
                         .buttonStyle(.borderless)
@@ -506,16 +526,35 @@ struct TerminalPanel: View {
                                             })
                             .frame(height: interacting ? height : geometry.size.height)
                     }
-                    if let session = model.selectedTerminal, let chat = session.chat {
-                        ChatPane(chat: chat, client: session.client, model: session.model, workspace: session.workspace)
-                            .id(session.id)
-                    } else if let session = model.selectedTerminal, model.conversationTabs.contains(session.id) {
+                    ForEach(model.terminalSessions.filter { $0.chat != nil }) { session in
+                        if let chat = session.chat {
+                            let visible = model.selectedTerminalID == session.id
+                            ChatPane(chat: chat, client: session.client, model: session.model, workspace: session.workspace)
+                                .id(session.id)
+                                .opacity(visible ? 1 : 0)
+                                .allowsHitTesting(visible)
+                                .accessibilityHidden(!visible)
+                        }
+                    }
+                    ForEach(model.terminalSessions.filter {
+                        $0.chat == nil && (model.conversationTabs.contains($0.id) || mountedConversations.contains($0.id))
+                    }) { session in
+                        let visible = model.selectedTerminalID == session.id && model.conversationTabs.contains(session.id)
                         TerminalConversationPane(model: model, session: session, conversation: session.conversation)
                             .id(session.id)
                             .padding(.bottom, model.interactiveTabs.contains(session.id) ? height : 0)
+                            .opacity(visible ? 1 : 0)
+                            .allowsHitTesting(visible)
+                            .accessibilityHidden(!visible)
                     }
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height)
+            }
+            .onChange(of: model.conversationTabs, initial: true) { _, tabs in
+                mountedConversations.formUnion(tabs)
+            }
+            .onChange(of: model.terminalSessions.map(\.id)) { _, liveIDs in
+                mountedConversations.formIntersection(Set(liveIDs))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: NSColor(hex: style.effectiveSettings(for: palette).background)))

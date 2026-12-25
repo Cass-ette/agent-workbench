@@ -435,6 +435,11 @@ fn read_home(
             project_id: None,
             project_path: None,
             custom_title: false,
+            fork_source_ref: None,
+            fork_source_id: None,
+            fork_source_title: None,
+            fork_source_profile: None,
+            fork_source_model: None,
             home: home.into(),
             source,
         });

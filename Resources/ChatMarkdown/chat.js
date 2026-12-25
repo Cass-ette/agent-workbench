@@ -121,21 +121,137 @@
         return article;
     }
 
-    // The native scroll view and activity disclosures stay mounted. Keep
-    // previous replies (including selections) intact during streaming.
-    window.updateChat = ({keep, messages, title, colors, icon, preview}) => {
+    let isScrollable = false;
+    let following = true;
+    let lastFollowingPosted = null;
+    let pendingChunkTimer = 0;
+    let pendingPrefix = [];
+    let pendingTitle = "";
+    let scrollReportFrame = 0;
+
+    function scrollElement() {
+        return document.scrollingElement || document.documentElement;
+    }
+
+    function scrollBottom() {
+        const el = scrollElement();
+        el.scrollTop = el.scrollHeight;
+    }
+
+    function reportFollowing(force) {
+        if (!isScrollable) return;
+        const el = scrollElement();
+        const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+        following = gap <= 28;
+        if (force || following !== lastFollowingPosted) {
+            lastFollowingPosted = following;
+            window.webkit.messageHandlers.transcript.postMessage({following});
+        }
+    }
+
+    window.addEventListener("scroll", () => {
+        if (!isScrollable || scrollReportFrame) return;
+        scrollReportFrame = requestAnimationFrame(() => {
+            scrollReportFrame = 0;
+            reportFollowing(false);
+        });
+    }, {passive: true});
+
+    window.scrollToLatest = () => {
+        following = true;
+        scrollBottom();
+        reportFollowing(true);
+    };
+
+    function renderNode(row, title) {
+        return row.role === "user" ? question(row.text) : reply(row.text, title);
+    }
+
+    // Hydrate older messages via macrotask timers rather than rAF so background
+    // tabs and offscreen WebViews never stall halfway through a long history.
+    function schedulePrependBatch() {
+        if (pendingChunkTimer || !pendingPrefix.length) return;
+        pendingChunkTimer = setTimeout(() => {
+            pendingChunkTimer = 0;
+            if (!pendingPrefix.length) return;
+            const take = Math.min(12, pendingPrefix.length);
+            const batch = pendingPrefix.splice(pendingPrefix.length - take, take);
+            const el = scrollElement();
+            const beforeHeight = el.scrollHeight;
+            const beforeTop = el.scrollTop;
+            const frag = document.createDocumentFragment();
+            for (const row of batch) frag.append(renderNode(row, pendingTitle));
+            list.prepend(frag);
+            if (following) {
+                scrollBottom();
+            } else {
+                el.scrollTop = beforeTop + (el.scrollHeight - beforeHeight);
+            }
+            if (pendingPrefix.length) {
+                schedulePrependBatch();
+            } else {
+                const height = Math.ceil(list.getBoundingClientRect().height);
+                if (height) window.webkit.messageHandlers.transcript.postMessage({height});
+            }
+        }, 0);
+    }
+
+    // Keep previous replies (including selections) intact during streaming.
+    // For cold loads of long histories in scrollable mode, paint the latest turns
+    // first so switching views is instant, then hydrate older turns without jump.
+    window.updateChat = ({keep, messages, title, colors, icon, preview, scrollable}) => {
+        if (pendingChunkTimer) {
+            clearTimeout(pendingChunkTimer);
+            pendingChunkTimer = 0;
+        }
+        isScrollable = !!scrollable;
+        pendingTitle = title;
+        document.documentElement.classList.toggle("scrollable", isScrollable);
+        document.body.classList.toggle("scrollable", isScrollable);
         const style = document.documentElement.style;
         document.body.classList.toggle("preview", !!preview);
         for (const [key, value] of Object.entries(colors)) style.setProperty("--" + key, value);
         if (icon) style.setProperty("--icon", 'url("data:image/png;base64,' + icon + '")');
-        while (list.childElementCount > keep) list.lastElementChild.remove();
-        for (const row of messages) {
-            list.append(row.role === "user" ? question(row.text) : reply(row.text, title));
+
+        const wasFollowing = !isScrollable || following;
+        if (keep <= 0) {
+            pendingPrefix = [];
+            list.replaceChildren();
+        } else if (keep <= pendingPrefix.length) {
+            pendingPrefix = pendingPrefix.slice(0, keep);
+            list.replaceChildren();
+        } else {
+            const keepInDom = keep - pendingPrefix.length;
+            while (list.childElementCount > keepInDom) list.lastElementChild.remove();
+        }
+
+        if (isScrollable && keep === 0 && messages.length > 24) {
+            const tailStart = messages.length - 20;
+            const tailFrag = document.createDocumentFragment();
+            for (let i = tailStart; i < messages.length; i++) {
+                tailFrag.append(renderNode(messages[i], title));
+            }
+            list.append(tailFrag);
+            pendingPrefix = messages.slice(0, tailStart);
+            following = true;
+            scrollBottom();
+            reportFollowing(true);
+            schedulePrependBatch();
+        } else {
+            const frag = document.createDocumentFragment();
+            for (const row of messages) frag.append(renderNode(row, title));
+            list.append(frag);
+            if (isScrollable && wasFollowing) {
+                scrollBottom();
+                reportFollowing(false);
+            }
+            if (pendingPrefix.length) schedulePrependBatch();
         }
         return Math.ceil(list.getBoundingClientRect().height);
     };
     // A loaded math font or split-view resize can reflow text after a patch.
     new ResizeObserver(() => {
+        if (isScrollable && following) scrollBottom();
         const height = Math.ceil(list.getBoundingClientRect().height);
         if (height) window.webkit.messageHandlers.transcript.postMessage({height});
     }).observe(list);

@@ -188,17 +188,20 @@ describe("Codex 官方账号", () => {
     await openApp();
     if (mode === "sidebar") {
       fireEvent.click(screen.getByRole("button", { name: "恢复最近对话" }));
-      expect(await screen.findByText("网关对话")).toBeTruthy();
+      const dialog = within(await screen.findByRole("dialog", { name: "本地对话历史" }));
+      expect(await dialog.findByText("网关对话")).toBeTruthy();
+      fireEvent.click(await dialog.findByText("独立官方对话"));
     } else {
       fireEvent.click(screen.getByRole("button", { name: "Codex" }));
       fireEvent.click(screen.getByRole("button", { name: "官方账号" }));
       await screen.findByText("ChatGPT 已登录");
       fireEvent.click(screen.getByRole("button", { name: mode === "continue" ? "继续最近" : "选择历史" }));
-    }
-    if (mode !== "continue") {
-      const entry = await screen.findByText("独立官方对话");
-      if (mode === "resume") expect(screen.queryByText("网关对话")).toBeNull();
-      fireEvent.click(entry);
+      if (mode === "resume") {
+        const dialog = within(await screen.findByRole("dialog", { name: "本地对话历史" }));
+        const entry = await dialog.findByText("独立官方对话");
+        expect(dialog.queryByText("网关对话")).toBeNull();
+        fireEvent.click(entry);
+      }
     }
     await screen.findByRole("tab");
     expect(invoke.mock.calls.find(([cmd]) => cmd === "start_terminal")?.[1].request).toMatchObject({
@@ -264,10 +267,10 @@ describe("工作会话配置", () => {
     });
     await openApp();
     expect(invoke.mock.calls.some(([cmd]) => cmd === "start_terminal")).toBe(false);
-    fireEvent.click(screen.getByText(/恢复上次标签/));
+    fireEvent.click(screen.getByRole("button", { name: /恢复上次标签/ }));
     await screen.findByRole("tab", { selected: true });
     expect(invoke.mock.calls.find(([cmd]) => cmd === "start_terminal")?.[1].request).toMatchObject({ workspace, history_ref: "saved", history_action: "original" });
-    expect(screen.queryByText(/恢复上次标签/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /恢复上次标签/ })).toBeNull();
   });
 
   it("同目录多标签各自保留身份与自定义名，重开后可乱序按原槽位恢复且不重复启动", async () => {
@@ -457,10 +460,10 @@ describe("工作会话配置", () => {
     expect(invoke.mock.calls.some(([cmd]) => cmd === "start_terminal")).toBe(false);
 
     // Open right history row -> becomes live tab; category search "实验" still finds the open tab
-    fireEvent.click(nav.getByRole("button", { name: /历史 · 乙方前端/ }));
+    fireEvent.click(nav.getByRole("button", { name: /^乙方前端/ }));
     await screen.findByRole("tab");
     await waitFor(() => expect(nav.getByRole("button", { name: /待审批/ })).toBeTruthy());
-    expect(nav.queryByRole("button", { name: /历史 · 乙方前端/ })).toBeNull();
+    expect(nav.queryAllByRole("button", { name: /乙方前端/ })).toHaveLength(1);
 
     // Filter to "需处理" -> only the awaiting_approval tab remains visible
     fireEvent.click(nav.getByRole("button", { name: /需处理 1/ }));
@@ -476,7 +479,8 @@ describe("工作会话配置", () => {
     });
     await waitFor(() => expect(nav.getByText("已结束")).toBeTruthy());
     expect(JSON.parse(localStorage.getItem("workspace.tabs.v1") ?? "[]")).toEqual([]);
-    expect(nav.getByRole("button", { name: /历史 · 乙方前端/ })).toBeTruthy();
+    // Both the ended tab and the re-openable history entry for 乙方前端 are present
+    expect(nav.getAllByRole("button", { name: /乙方前端/ }).length).toBeGreaterThanOrEqual(2);
   });
 
   it("换 API 继续一键将当前会话上下文分支到另一套配置与模型，不改变侧栏默认配置", async () => {
@@ -974,8 +978,9 @@ describe("工作会话配置", () => {
     await screen.findByText(/已排队 · 等待/);
     fireEvent.change(editor, { target: { value: "下一条" } });
     fireEvent.click(screen.getByRole("button", { name: "终端", exact: true }));
-    expect(screen.queryByText("原线程回复")).toBeNull();
+    expect(screen.getByText("原线程回复").closest(".chat-pane")?.hasAttribute("hidden")).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "对话", exact: true }));
+    expect(screen.getByText("原线程回复").closest(".chat-pane")?.hasAttribute("hidden")).toBe(false);
     const again = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "对话输入框" });
     expect(again.value).toBe("下一条");
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "发送消息" }).disabled).toBe(true);
@@ -1256,19 +1261,21 @@ describe("工作会话配置", () => {
     });
     await openApp();
     fireEvent.click(screen.getByRole("button", { name: "恢复最近对话" }));
-    fireEvent.click(await screen.findByRole("button", { name: "归档对话：需要收起的对话" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "本地对话历史" }));
+    fireEvent.click(await dialog.findByRole("button", { name: "归档对话：需要收起的对话" }));
     await waitFor(() => expect(screen.queryByText(row.title)).toBeNull());
     expect(invoke).toHaveBeenCalledWith("set_history_archived", { historyRef: row.history_ref, historyId: row.id, client: row.client, archived: true });
-    fireEvent.click(screen.getByRole("button", { name: "已归档", exact: true }));
-    expect(await screen.findByText(row.title)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "关闭", exact: true }));
+    fireEvent.click(dialog.getByRole("button", { name: "已归档", exact: true }));
+    expect(await dialog.findByText(row.title)).toBeTruthy();
+    fireEvent.click(dialog.getByRole("button", { name: "关闭", exact: true }));
     fireEvent.click(screen.getByRole("button", { name: "恢复最近对话" }));
-    await screen.findByText("暂无可恢复的本地对话。");
-    fireEvent.click(screen.getByRole("button", { name: "已归档", exact: true }));
-    fireEvent.click(await screen.findByRole("button", { name: "取消归档对话：需要收起的对话" }));
-    await waitFor(() => expect(screen.queryByText(row.title)).toBeNull());
-    fireEvent.click(screen.getByRole("button", { name: "未归档", exact: true }));
-    expect(await screen.findByText(row.title)).toBeTruthy();
+    const dialog2 = within(await screen.findByRole("dialog", { name: "本地对话历史" }));
+    await dialog2.findByText("暂无可恢复的本地对话。");
+    fireEvent.click(dialog2.getByRole("button", { name: "已归档", exact: true }));
+    fireEvent.click(await dialog2.findByRole("button", { name: "取消归档对话：需要收起的对话" }));
+    await waitFor(() => expect(dialog2.queryByText(row.title)).toBeNull());
+    fireEvent.click(dialog2.getByRole("button", { name: "未归档", exact: true }));
+    expect(await dialog2.findByText(row.title)).toBeTruthy();
     expect(invoke.mock.calls.some(([command]) => command === "start_terminal")).toBe(false);
   });
 
@@ -1585,5 +1592,54 @@ describe("工作会话配置", () => {
     fireEvent.change(input2, { target: { value: "变更审阅" } });
     fireEvent.keyDown(palette2, { key: "Enter" });
     expect(await screen.findByLabelText("变更审阅")).toBeTruthy();
+  });
+
+  it("侧栏将分支对话收拢在源对话下显示路由，并在会话标题栏提供源对话跳转芯片", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const workspace = "C:\\test-project";
+    const parentRow = {
+      id: "parent-id", history_ref: "parent-ref", client: "codex", title: "重构权限模型",
+      workspace, model: "gpt-5.4", profile_id: "fixture-profile", profile_name: "主力中转",
+      scope: "workbench", updated_at: 1_700_000_000,
+    };
+    const childRow = {
+      id: "child-id", history_ref: "child-ref", client: "codex", title: "换备用 API 续写测试",
+      workspace, model: "gpt-5.4-mini", profile_id: "alt-profile", profile_name: "备用 API",
+      scope: "workbench", updated_at: 1_700_000_120,
+      fork_source_ref: "parent-ref", fork_source_id: "parent-id",
+      fork_source_title: "重构权限模型", fork_source_profile: "主力中转", fork_source_model: "gpt-5.4",
+    };
+    let seq = 0;
+    const normal = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (cmd: string, args: { request?: { history_ref?: string; history_id?: string } }) => {
+      if (cmd === "list_all_history") return [childRow, parentRow];
+      if (cmd === "start_terminal") {
+        const ref = args.request?.history_ref;
+        const id = args.request?.history_id;
+        return { id: `tab-${++seq}`, title: ref === "child-ref" ? childRow.title : parentRow.title, workspace, history_ref: ref, thread_id: id };
+      }
+      return normal(cmd, args);
+    });
+
+    await openApp();
+    const nav = within(screen.getByRole("navigation", { name: "项目导航" }));
+    expect(await nav.findByText("重构权限模型")).toBeTruthy();
+    expect(await nav.findByText("主力中转 → 备用 API")).toBeTruthy();
+
+    // Child branch is nested directly under parent in the sidebar tree
+    const titles = Array.from(document.querySelectorAll(".workspace-nav .thread-title")).map(el => el.textContent);
+    expect(titles.indexOf("重构权限模型")).toBeGreaterThanOrEqual(0);
+    expect(titles.indexOf("换备用 API 续写测试")).toBe(titles.indexOf("重构权限模型") + 1);
+
+    // Open the forked branch -> header displays clickable origin chip pointing to parent
+    fireEvent.click(nav.getByText("换备用 API 续写测试"));
+    const originChip = await screen.findByTitle(/点击跳转到源对话/);
+    expect(originChip.className).toContain("fork-origin-chip");
+    expect(originChip.textContent).toContain("重构权限模型");
+
+    // Clicking the origin chip jumps directly to the parent thread
+    fireEvent.click(originChip);
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(2));
+    expect(screen.getAllByRole("tab")[1].getAttribute("aria-selected")).toBe("true");
   });
 });

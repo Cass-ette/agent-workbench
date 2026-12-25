@@ -11,6 +11,7 @@ import {
   Check,
   ChevronDown,
   Copy,
+  CornerDownRight,
   CircleHelp,
   FileDiff,
   FolderOpen,
@@ -112,6 +113,11 @@ export interface LocalConversation {
   project_path?: string;
   custom_title?: boolean;
   gateway?: string;
+  fork_source_ref?: string;
+  fork_source_id?: string;
+  fork_source_title?: string;
+  fork_source_profile?: string;
+  fork_source_model?: string;
 }
 
 function officialHistory(row: LocalConversation) {
@@ -142,6 +148,10 @@ export interface Session extends TerminalInfo {
   mode: SessionMode;
   exitCode: number | null;
   originalHistoryRef?: string;
+  forkSourceRef?: string;
+  forkSourceId?: string;
+  forkSourceTitle?: string;
+  forkSourceProfile?: string;
   official?: boolean;
   permissions?: string;
   conversation?: boolean;
@@ -242,6 +252,7 @@ function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [forkSource, setForkSource] = useState<LocalConversation | null>(null);
   const [resolvingFork, setResolvingFork] = useState(false);
+  const [historyVersion, setHistoryVersion] = useState(0);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [usage, setUsage] = useState<UsageSnapshot | null>(null);
@@ -464,6 +475,10 @@ function App() {
         mode: "resume",
         exitCode: pendingExits.current.get(info.id) ?? null,
         originalHistoryRef: info.history_ref,
+        forkSourceRef: source.history_ref,
+        forkSourceId: source.id,
+        forkSourceTitle: source.title,
+        forkSourceProfile: source.profile_name || (source.scope === "global" ? "系统全局" : ""),
         tabScope: "workbench",
         profileId: target.profile.id,
         permissions: permissionLabel(source.client, agentPermissions[source.client]),
@@ -810,6 +825,10 @@ function App() {
         mode,
         exitCode: pendingExits.current.get(info.id) ?? null,
         originalHistoryRef: original?.history_ref ?? info.history_ref,
+        forkSourceRef: original ? original.fork_source_ref : source?.history_ref,
+        forkSourceId: original ? original.fork_source_id : source?.id,
+        forkSourceTitle: original ? original.fork_source_title : source?.title,
+        forkSourceProfile: original ? original.fork_source_profile : (source ? (source.profile_name || (source.scope === "global" ? "系统全局" : "")) : undefined),
         tabScope,
         profileId: useOfficial ? officialProfile : tabScope === "global" ? "global" : original?.profile_id ?? selectedProfile?.id,
         ...(original && { thread_id: original.id }),
@@ -1001,6 +1020,7 @@ function App() {
     try {
       await invoke("set_history_archived", { historyRef: entry.history_ref, historyId: entry.id, client: entry.client, archived: !entry.archived });
       setHistory((rows) => rows.map((row) => row.history_ref === entry.history_ref ? { ...row, archived: !entry.archived } : row));
+      setHistoryVersion((v) => v + 1);
       setNotice(entry.archived ? "已取消归档。" : "已归档；可在「已归档」中查找和取消归档。");
     } catch (cause) { setHistoryError(errorMessage(cause)); }
     finally { setHistoryArchiveBusy(""); }
@@ -1014,6 +1034,7 @@ function App() {
       setHistory((rows) => rows.map((row) => row.history_ref === entry.history_ref ? { ...row, title, custom_title: true } : row));
       setPendingTabs(tabs => tabs.map(tab => matchesTab(tab, entry) ? { ...tab, customTitle: title } : tab));
       setSessions(tabs => tabs.map(tab => matchesTab(bookmark(tab), entry) ? { ...tab, customTitle: title } : tab));
+      setHistoryVersion((v) => v + 1);
     } catch (cause) { setHistoryError(errorMessage(cause)); }
   }
 
@@ -1022,6 +1043,7 @@ function App() {
       await invoke("assign_history_project", { historyRef: entry.history_ref, projectId: projectId || null });
       const project = historyProjects.find((item) => item.id === projectId);
       setHistory((rows) => rows.map((row) => row.history_ref === entry.history_ref ? { ...row, project_id: projectId || undefined, project_path: project ? project.name : undefined } : row));
+      setHistoryVersion((v) => v + 1);
     } catch (cause) { setHistoryError(errorMessage(cause)); }
   }
 
@@ -1042,6 +1064,7 @@ function App() {
       if (action === "delete") {
         await invoke("delete_history_project", { projectId: project.id });
         setHistory((items) => items.map((row) => row.project_id === project.id ? { ...row, project_id: undefined, project_path: undefined } : row));
+        setHistoryVersion((v) => v + 1);
       } else {
         await invoke("set_history_project_archived", { projectId: project.id, archived: !project.archived });
       }
@@ -1118,6 +1141,22 @@ function App() {
     setClosingIds((ids) => ids.filter((id) => id !== session.id));
   }
 
+  function jumpToForkSource(ref?: string, id?: string) {
+    const live = sessionsRef.current.find(s =>
+      (ref && s.originalHistoryRef === ref) || (id && s.thread_id === id)
+    );
+    if (live) { selectSession(live.id); return; }
+    const pending = pendingTabs.find(t => (ref && t.ref === ref) || (id && t.thread === id));
+    if (pending) { void reopenTab(pending); return; }
+    invoke<LocalConversation[]>("list_all_history")
+      .then(rows => {
+        const match = (rows ?? []).find(r => (ref && r.history_ref === ref) || (id && r.id === id));
+        if (match) void startSession("resume", match);
+        else setNotice("未在本地历史中找到源对话，可能已归档或删除。");
+      })
+      .catch(cause => setError(errorMessage(cause)));
+  }
+
   async function removeProfile(profile: KeyProfile) {
     if (!window.confirm(`删除“${profile.name}”及其本机调用 Key？`)) return;
     setError("");
@@ -1157,6 +1196,7 @@ function App() {
         <aside className="sidebar">
           <ProjectNavigator workspace={config.workspace} sessions={sessions} selected={selectedSessionId} pending={pendingTabs}
             profiles={config.profiles} busy={isStarting} activity={activity.activity} unread={activity.unread}
+            historyVersion={historyVersion}
             choose={chooseWorkspace} select={selectSession} prepare={prepareWorkspace} reopen={reopenTab}
             onHistoryLoaded={(rows) => {
               setSessions(current => {
@@ -1171,6 +1211,7 @@ function App() {
                 return changed ? next : current;
               });
             }}
+            onForkHistory={(entry) => setForkSource(entry)}
             onOpenPalette={() => { leaveFullscreen(); setPaletteOpen(true); }} clear={() => { preserveCorruptTabs.current = false; setPendingTabs([]); }} />
           <div className="sidebar-heading">
             <div>
@@ -1355,6 +1396,17 @@ function App() {
               <div className="terminal-heading">
                 {activeDot ? <i className={`session-dot ${activeDot}`} aria-hidden="true" /> : (activeSession?.chat ? <MessageSquare size={15} /> : <TerminalSquare size={15} />)}
                 <strong>{activeSession ? (activeSession.customTitle ?? activeSession.autoTitle ?? (activeSession.chat ? "图形对话" : `${clientName[activeSession.client]} · ${pathBasename(activeSession.workspace)}`)) : "终端工作区"}</strong>
+                {activeSession?.forkSourceTitle && (
+                  <button
+                    type="button"
+                    className="fork-origin-chip"
+                    title={`分支自「${activeSession.forkSourceTitle}」${activeSession.forkSourceProfile && activeSession.forkSourceProfile !== activeSession.profileName ? `（${activeSession.forkSourceProfile} → ${activeSession.profileName}）` : ""}\n点击跳转到源对话`}
+                    onClick={() => jumpToForkSource(activeSession.forkSourceRef, activeSession.forkSourceId)}
+                  >
+                    <CornerDownRight size={11} />
+                    <span>{activeSession.forkSourceTitle}</span>
+                  </button>
+                )}
                 <button className="session-list-trigger" title="运行列表" aria-label="运行列表"
                   aria-haspopup="dialog" aria-expanded={showSessions} disabled={!sessions.length}
                   onClick={() => setShowSessions(true)}>

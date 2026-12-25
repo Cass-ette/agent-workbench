@@ -138,4 +138,34 @@ final class ChatMarkdownViewTests: XCTestCase {
         XCTAssertTrue(updated)
         XCTAssertGreaterThan(render.height, firstHeight)
     }
+
+    @MainActor
+    func testScrollableLongConversationRendersEveryMessageCompletely() async throws {
+        let page = try XCTUnwrap(ChatMarkdownView.pageURL)
+        let render = RenderState()
+        let rows: [ChatSnapshot.Message] = (0..<34).map { i in
+            ChatSnapshot.Message(role: i.isMultiple(of: 2) ? .user : .assistant, text: "第 \(i + 1) 条消息内容")
+        }
+        let view = ChatMarkdownView(messages: rows, client: .codex, palette: .dark, page: page,
+                                    height: Binding(get: { render.height }, set: { render.height = $0 }),
+                                    failed: Binding(get: { render.failed }, set: { render.failed = $0 }),
+                                    scrollable: true)
+        let coordinator = view.makeCoordinator()
+        let web = view.makePage(coordinator)
+        defer { ChatMarkdownView.dismantleNSView(web, coordinator: coordinator) }
+        web.frame = NSRect(x: 0, y: 0, width: 520, height: 480)
+        var renderedCount = 0
+        for _ in 0..<250 where renderedCount < 34 && !render.failed {
+            if let value = try? await web.evaluateJavaScript("document.querySelectorAll('#messages > article').length") as? Int {
+                renderedCount = value
+            }
+            if renderedCount < 34 { try await Task.sleep(for: .milliseconds(20)) }
+        }
+        XCTAssertFalse(render.failed)
+        XCTAssertEqual(renderedCount, 34)
+        let firstText = try await web.evaluateJavaScript("document.querySelector('#messages > article:first-child').textContent") as? String
+        let lastText = try await web.evaluateJavaScript("document.querySelector('#messages > article:last-child').textContent") as? String
+        XCTAssertTrue(firstText?.contains("第 1 条消息内容") == true)
+        XCTAssertTrue(lastText?.contains("第 34 条消息内容") == true)
+    }
 }

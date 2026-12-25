@@ -28,8 +28,9 @@
 .chat-user {
   max-width: 88%; align-self: flex-end; padding: 10px 16px; border-radius: 18px 18px 5px 18px; white-space: pre-wrap;
   background: color-mix(in srgb, var(--ctp-surface0) 66%, var(--ctp-base));
+  content-visibility: auto; contain-intrinsic-size: auto 72px;
 }
-.chat-reply { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; white-space: pre-wrap; }
+.chat-reply { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; white-space: pre-wrap; content-visibility: auto; contain-intrinsic-size: auto 140px; }
 .chat-reply header, .chat-code > div, .chat-approval strong { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
 .chat-copy, .chat-reclaim { display: flex; align-items: center; margin-left: auto; padding: 5px; background: none; border: 0; color: var(--ctp-muted); font-size: 12px; }
 .chat-copy:hover, .chat-reclaim:hover { color: var(--ctp-accent); }

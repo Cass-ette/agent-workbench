@@ -39,6 +39,7 @@ interface Props {
   prepare: (path: string) => void;
   reopen: (tab: SavedTab) => void;
   clear: () => void;
+  onHistoryLoaded?: (rows: LocalConversation[]) => void;
   onOpenPalette?: () => void;
 }
 
@@ -50,7 +51,7 @@ function attention(session: Session, state: TerminalActivity | undefined, unread
 }
 
 export function ProjectNavigator({ workspace, sessions, selected, pending, profiles, busy, activity, unread,
-  choose, select, prepare, reopen, clear, onOpenPalette }: Props) {
+  choose, select, prepare, reopen, clear, onHistoryLoaded, onOpenPalette }: Props) {
   const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [onlyAttention, setOnlyAttention] = useState(false);
@@ -77,7 +78,9 @@ export function ProjectNavigator({ workspace, sessions, selected, pending, profi
     setLoading(true);
     try {
       const rows = await invoke<LocalConversation[]>("list_all_history");
-      setHistory((rows ?? []).filter(row => !row.archived && row.workspace && row.history_ref && row.id));
+      const active = (rows ?? []).filter(row => !row.archived && row.workspace && row.history_ref && row.id);
+      setHistory(active);
+      onHistoryLoaded?.(active);
       setError("");
     } catch { setError("项目历史读取失败，请刷新"); }
     finally { setLoading(false); }
@@ -202,13 +205,13 @@ export function ProjectNavigator({ workspace, sessions, selected, pending, profi
             const dot = sessionDotKind(t.exitCode, activity.get(t.id), unread.has(t.id));
             return <button key={t.id} className="workspace-child" aria-current={selected === t.id} onClick={() => select(t.id)}>
               <i className={`session-dot ${dot}`} aria-hidden="true" />
-              <span>{t.customTitle ?? `${clientName[t.client]} · ${t.model}`}</span>
+              <span>{t.customTitle ?? liveEntries.get(t.id)?.title ?? t.autoTitle ?? `${clientName[t.client]} · ${t.model}`}</span>
               {(notices.get(t.id) || t.exitCode !== null) && <small className={`child-badge ${dot}`}>{notices.get(t.id) || "已结束"}</small>}</button>;
           })}
           {waiting.filter(t => sameWorkspacePath(t.workspace, path)).map(t => <button className="workspace-child" key={t.slot} disabled={busy}
             title={pendingEntries.get(t.slot)?.title}
             aria-current={!selected && !!t.selected} onClick={() => reopen(t)}>
-            <span>{t.ref || t.thread ? "恢复上次标签" : "查看项目历史"} · {t.customTitle ?? clientName[t.client]}</span>
+            <span>{t.ref || t.thread ? "恢复上次标签" : "查看项目历史"} · {t.customTitle ?? pendingEntries.get(t.slot)?.title ?? clientName[t.client]}</span>
             {t.selected && <small>上次选中</small>}</button>)}
           {byKey.get(key)?.map(row => <button className="workspace-child" key={row.history_ref} disabled={busy} title={`${row.title} · ${row.profile_name}`}
             onClick={() => reopen({slot: -1, workspace: row.workspace, client: row.client, scope: historyScope(row), ref: row.history_ref, thread: row.id, profileId: row.profile_id})}>

@@ -222,4 +222,22 @@ final class WorkspaceTabsTests: XCTestCase {
         XCTAssertEqual(SessionAlertEvent.detect(previous: idle, current: failed, running: true, isForeground: false), .failed)
         idle.unread = false
     }
+
+    @MainActor func testAutoTitleDisplaysAiNameWithoutSavingIntoBookmarksAndYieldsToManualRename() {
+        let spec = TerminalLaunchSpec(executable: "/bin/zsh", arguments: [], workspace: "/tmp/demo", environment: [])
+        let session = TerminalSession(client: .codex, profile: KeyProfile(id: "p1", name: "Main", gateway: "https://g.test"),
+                                      model: "gpt-5", workspace: "/tmp/demo", sessionMode: .new, gateway: "https://g.test",
+                                      launchSpec: spec)
+        XCTAssertEqual(session.title, "Codex · gpt-5")
+        XCTAssertNil(session.bookmarkTitle)
+
+        session.setAutoTitle("查找未拆封实验数据的存放位置")
+        XCTAssertEqual(session.title, "查找未拆封实验数据的存放位置")
+        XCTAssertNil(session.bookmarkTitle)
+
+        session.setTitle("手动自定义名称", reference: "ref1")
+        session.setAutoTitle("新的 AI 概括")
+        XCTAssertEqual(session.title, "手动自定义名称")
+        XCTAssertEqual(session.bookmarkTitle, "手动自定义名称")
+    }
 }

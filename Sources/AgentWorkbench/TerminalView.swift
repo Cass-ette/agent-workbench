@@ -434,8 +434,9 @@ struct TerminalPanel: View {
 
             ProjectSessionTabs(items: model.tabLayout.tabs.map { tab in
                 let session = model.terminalSessions.first { $0.id == tab.id }
+                let matched = session == nil ? tab.resolve(model.navigatorRows) : nil
                 let hint = session != nil ? "" : tab.sshHost != nil ? "重新连接 · " : model.restoringTabID == tab.id ? "核对中 · " : "待恢复 · "
-                return ProjectTabItem(id: tab.id, title: session?.title ?? tab.title ?? "\(tab.client.title) · \(tab.model)",
+                return ProjectTabItem(id: tab.id, title: session?.title ?? tab.title ?? matched?.title ?? "\(tab.client.title) · \(tab.model)",
                                       detail: "\(hint)\(tab.workspaceName) · \(model.profileName(for: tab))",
                                       running: session?.isRunning == true)
             }, selected: model.tabLayout.selected, palette: palette,

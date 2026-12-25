@@ -70,19 +70,66 @@ class SessionHistoryTests(unittest.TestCase):
                 session_history.set_archived(source, archive, "true")
 
     def test_instruction_prelude_is_not_a_history_title(self):
-        prelude = "# AGENTS.md instructions\n<INSTRUCTIONS>\nUse the installed tools\n</INSTRUCTIONS>\n<environment_context>local settings</environment_context>"
+        prelude = "# AGENTS.md instructions for /Users/tester/research\n<INSTRUCTIONS>\nUse the installed tools\n</INSTRUCTIONS>\n<environment_context>local settings</environment_context>"
         self.assertEqual(session_history._title(prelude), "")
         self.assertEqual(session_history._title(prelude + "\nFix the project directory field"), "Fix the project directory field")
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
-            path = home / "sessions/rollout-test-01a1ec86-bf14-70f2-8144-874b179beb72.jsonl"
+            sid = "01a1ec86-bf14-70f2-8144-874b179beb72"
+            path = home / f"sessions/rollout-test-{sid}.jsonl"
             path.parent.mkdir()
             path.write_text("\n".join(map(json.dumps, [
-                {"type": "session_meta", "payload": {"id": "01a1ec86-bf14-70f2-8144-874b179beb72", "cwd": "/work/project"}},
+                {"type": "session_meta", "payload": {"id": sid, "cwd": "/work/project"}},
                 {"type": "response_item", "payload": {"role": "user", "content": prelude}},
                 {"type": "response_item", "payload": {"role": "user", "content": "Organize this library"}},
             ])))
-            self.assertEqual(session_history.scan_history([(home, "global", "System")], [])[0]["title"], "Organize this library")
+            self.assertEqual(session_history.scan_history([(home, "global", "System")], [], title_only=True)[0]["title"], "Organize this library")
+
+            # Codex AI-generated thread_name in session_index.jsonl takes priority over raw first prompt,
+            # and newest entry wins.
+            (home / "session_index.jsonl").write_text("\n".join(map(json.dumps, [
+                {"id": sid, "thread_name": "旧概括", "updated_at": "2026-12-25T10:00:00Z"},
+                {"id": sid, "thread_name": "查找未拆封实验数据的存放位置", "updated_at": "2026-12-25T10:05:00Z"},
+            ])) + "\n", encoding="utf-8")
+            rows = session_history.scan_history([(home, "global", "System")], [], title_only=True)
+            self.assertEqual(rows[0]["title"], "查找未拆封实验数据的存放位置")
+
+            # Manual Workbench rename still overrides Codex's AI thread_name.
+            meta_root = home / "meta"
+            session_history.rename_session(rows[0]["history_ref"], "我的手动命名", meta_root)
+            merged = session_history.apply_metadata(rows, meta_root)
+            self.assertEqual(merged[0]["title"], "我的手动命名")
+            self.assertTrue(merged[0]["custom_title"])
+
+            # Fallback to state_5.sqlite threads.name (not threads.title raw prompt) when session_index.jsonl is absent.
+            (home / "session_index.jsonl").unlink()
+            import sqlite3
+            con = sqlite3.connect(home / "state_5.sqlite")
+            con.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT)")
+            con.execute("INSERT INTO threads VALUES (?, ?, ?)", (sid, "SQLite 概括标题", "很长的原始首条提示词"))
+            con.commit()
+            con.close()
+            self.assertEqual(session_history.scan_history([(home, "global", "System")], [], title_only=True)[0]["title"], "SQLite 概括标题")
+
+    def test_claude_prefers_custom_and_ai_titles_even_in_title_only_mode(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            sid = "22222222-2222-4222-8222-222222222222"
+            path = home / "projects/demo" / f"{sid}.jsonl"
+            path.parent.mkdir(parents=True)
+            path.write_text("\n".join(map(json.dumps, [
+                {"type": "user", "sessionId": sid, "cwd": "/work/demo", "message": {"role": "user", "content": "请帮我查一下目录"}},
+                {"type": "assistant", "sessionId": sid, "message": {"model": "claude-sonnet"}},
+                {"type": "summary", "summary": "目录排查"},
+                {"type": "ai-title", "sessionId": sid, "aiTitle": "排查未拆封实验数据目录"},
+            ])) + "\n", encoding="utf-8")
+            rows = session_history.scan_history([], [(home, "p1", "Main")], title_only=True)
+            self.assertEqual(rows[0]["title"], "排查未拆封实验数据目录")
+
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({"type": "custom-title", "sessionId": sid, "customTitle": "手动重命名 Claude"}) + "\n")
+            rows = session_history.scan_history([], [(home, "p1", "Main")], title_only=True)
+            self.assertEqual(rows[0]["title"], "手动重命名 Claude")
     def test_indexes_codex_and_claude_metadata_and_resolves_source_home(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

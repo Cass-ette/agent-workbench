@@ -132,6 +132,7 @@ export interface Session extends TerminalInfo {
   profileId?: string;
   restoredSlot?: number;
   customTitle?: string;
+  autoTitle?: string;
   effortOptions?: EffortOptions;
   sshHost?: string;
   sshProject?: string;
@@ -814,6 +815,7 @@ function App() {
         ...(original && { thread_id: original.id }),
         restoredSlot: previous?.slot,
         customTitle: previous?.customTitle ?? (original?.custom_title ? original.title : undefined),
+        autoTitle: original && !original.custom_title ? original.title : undefined,
         permissions: original?.scope === "global" ? "系统 CLI 权限" : permissionLabel(client, agentPermissions![client]),
       };
       setSessions(current => insertRestored(current, session));
@@ -1156,6 +1158,19 @@ function App() {
           <ProjectNavigator workspace={config.workspace} sessions={sessions} selected={selectedSessionId} pending={pendingTabs}
             profiles={config.profiles} busy={isStarting} activity={activity.activity} unread={activity.unread}
             choose={chooseWorkspace} select={selectSession} prepare={prepareWorkspace} reopen={reopenTab}
+            onHistoryLoaded={(rows) => {
+              setSessions(current => {
+                let changed = false;
+                const next = current.map(tab => {
+                  if (tab.customTitle || tab.sshHost) return tab;
+                  const match = resolveTab(bookmark(tab), rows);
+                  if (!match?.title || match.title === tab.autoTitle) return tab;
+                  changed = true;
+                  return { ...tab, autoTitle: match.title };
+                });
+                return changed ? next : current;
+              });
+            }}
             onOpenPalette={() => { leaveFullscreen(); setPaletteOpen(true); }} clear={() => { preserveCorruptTabs.current = false; setPendingTabs([]); }} />
           <div className="sidebar-heading">
             <div>
@@ -1339,7 +1354,7 @@ function App() {
             <div className="terminal-toolbar">
               <div className="terminal-heading">
                 {activeDot ? <i className={`session-dot ${activeDot}`} aria-hidden="true" /> : (activeSession?.chat ? <MessageSquare size={15} /> : <TerminalSquare size={15} />)}
-                <strong>{activeSession ? (activeSession.customTitle ?? (activeSession.chat ? "图形对话" : `${clientName[activeSession.client]} · ${pathBasename(activeSession.workspace)}`)) : "终端工作区"}</strong>
+                <strong>{activeSession ? (activeSession.customTitle ?? activeSession.autoTitle ?? (activeSession.chat ? "图形对话" : `${clientName[activeSession.client]} · ${pathBasename(activeSession.workspace)}`)) : "终端工作区"}</strong>
                 <button className="session-list-trigger" title="运行列表" aria-label="运行列表"
                   aria-haspopup="dialog" aria-expanded={showSessions} disabled={!sessions.length}
                   onClick={() => setShowSessions(true)}>
@@ -1464,8 +1479,8 @@ function App() {
                       selectSession(session.id);
                     }}>
                       <span className={`tab-state ${sessionDotKind(session.exitCode, activity.activity.get(session.id), activity.unread.has(session.id))}`} />
-                      <span className="tab-label" title={`${session.title}\n${session.workspace}\n配置：${session.profileName}`}>
-                        {clientName[session.client]} · {session.customTitle ?? (session.sshHost ? `SSH · ${session.sshHost}` : session.chat ? "图形对话" : modeLabel(session.mode))}
+                      <span className="tab-label" title={`${session.customTitle ?? session.autoTitle ?? session.title}\n${session.workspace}\n配置：${session.profileName}`}>
+                        {clientName[session.client]} · {session.customTitle ?? session.autoTitle ?? (session.sshHost ? `SSH · ${session.sshHost}` : session.chat ? "图形对话" : modeLabel(session.mode))}
                         {activity.unread.has(session.id) && <b className="unread-label">新回复</b>}
                         <small>{pathBasename(session.workspace)} · {session.model}</small>
                       </span>

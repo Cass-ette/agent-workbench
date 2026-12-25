@@ -170,13 +170,14 @@ export function CommandPalette({
     }
 
     for (const s of sessions) {
+      const label = s.customTitle ?? s.autoTitle ?? `${clientName[s.client]} · ${pathBasename(s.workspace)}`;
       list.push({
         id: `session:${s.id}`,
         group: "已打开会话",
-        title: s.customTitle ?? `${clientName[s.client]} · ${pathBasename(s.workspace)}`,
+        title: label,
         subtitle: `${s.profileName} · ${s.model} · ${s.workspace}` + (s.id === selectedSessionId ? " · 当前" : ""),
         icon: "session",
-        keywords: `${s.customTitle ?? ""} ${s.workspace} ${clientName[s.client]} ${s.model} ${s.profileName} ${s.sshHost ?? ""}`,
+        keywords: `${label} ${s.workspace} ${clientName[s.client]} ${s.model} ${s.profileName} ${s.sshHost ?? ""}`,
         run: () => { onClose(); onSelectSession(s.id); },
       });
     }

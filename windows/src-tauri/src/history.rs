@@ -1,3 +1,4 @@
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -221,9 +222,22 @@ fn content_text(value: &Value) -> String {
     }
 }
 
+const WRAPPER_TAGS: [&str; 10] = [
+    "environment_context",
+    "system-reminder",
+    "local-command-caveat",
+    "INSTRUCTIONS",
+    "skills_instructions",
+    "permissions instructions",
+    "subagent_notification",
+    "turn_aborted",
+    "user_instructions",
+    "collaboration_mode",
+];
+
 fn preview(content: &Value) -> String {
     let mut raw = content_text(content);
-    for tag in ["environment_context", "system-reminder", "local-command-caveat", "INSTRUCTIONS", "skills_instructions"] {
+    for tag in WRAPPER_TAGS {
         let open = format!("<{tag}>");
         let close = format!("</{tag}>");
         while let Some(start) = raw.find(&open) {
@@ -231,15 +245,76 @@ fn preview(content: &Value) -> String {
             raw.replace_range(start..end, " ");
         }
     }
-    raw = raw.lines().filter(|line| !line.trim().trim_start_matches('#').trim().starts_with("AGENTS.md instructions"))
-        .collect::<Vec<_>>().join("\n");
+    raw = raw.lines().filter(|line| {
+        let trimmed = line.trim().trim_start_matches('#').trim();
+        !trimmed.to_ascii_lowercase().starts_with("agents.md instructions")
+    }).collect::<Vec<_>>().join("\n");
     let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let lowercase = cleaned.to_ascii_lowercase();
+    if WRAPPER_TAGS.iter().any(|tag| lowercase.starts_with(&format!("<{}>", tag.to_ascii_lowercase()))) {
+        return String::new();
+    }
     let normalized = lowercase.trim_matches(|character: char| " .:;()[]".contains(character));
     if ["none", "null", "undefined", "n/a", "untitled"].contains(&normalized) {
         return String::new();
     }
     cleaned.chars().take(180).collect()
+}
+
+fn codex_thread_names(home: &Path) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    if home.is_symlink() { return names; }
+    let index_path = home.join("session_index.jsonl");
+    if let Ok(meta) = fs::symlink_metadata(&index_path)
+        && meta.is_file()
+        && !meta.file_type().is_symlink()
+        && meta.len() <= 16 * 1024 * 1024
+        && let Ok(file) = fs::File::open(&index_path)
+    {
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            let Ok(data) = serde_json::from_str::<Value>(&line) else { continue };
+            let Some(id) = data["id"].as_str() else { continue };
+            if Uuid::parse_str(id).map(|u| u.to_string()).as_deref() != Ok(id) { continue; }
+            let label = preview(&data["thread_name"]);
+            if !label.is_empty() {
+                names.insert(id.to_owned(), label);
+            }
+        }
+    }
+    // Fallback to highest state_<n>.sqlite threads.name (not threads.title, which holds raw first prompt).
+    let mut state_dbs: Vec<(u64, PathBuf)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(home) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else { continue };
+            if let Some(num) = s.strip_prefix("state_").and_then(|rest| rest.strip_suffix(".sqlite"))
+                && let Ok(ver) = num.parse::<u64>()
+                && entry.file_type().is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
+            {
+                state_dbs.push((ver, entry.path()));
+            }
+        }
+    }
+    if let Some((_, db_path)) = state_dbs.into_iter().max_by_key(|(v, _)| *v)
+        && let Ok(con) = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    {
+        let _ = con.busy_timeout(std::time::Duration::from_millis(250));
+        if let Ok(mut stmt) = con.prepare("SELECT id, name FROM threads WHERE name IS NOT NULL AND trim(name) != ''")
+            && let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        {
+            for (id, raw_name) in rows.flatten() {
+                if !names.contains_key(&id)
+                    && Uuid::parse_str(&id).map(|u| u.to_string()).as_deref() == Ok(id.as_str())
+                {
+                    let label = preview(&Value::String(raw_name));
+                    if !label.is_empty() {
+                        names.insert(id, label);
+                    }
+                }
+            }
+        }
+    }
+    names
 }
 
 fn candidates(directory: &Path, depth: u8, files: &mut Vec<(SystemTime, PathBuf)>) {
@@ -263,7 +338,7 @@ fn candidates(directory: &Path, depth: u8, files: &mut Vec<(SystemTime, PathBuf)
 }
 
 fn read(client: &str, home: PathBuf, path: &Path, updated: SystemTime,
-        profile_id: &str, scope: &str) -> Option<Conversation> {
+        profile_id: &str, scope: &str, thread_names: Option<&HashMap<String, String>>) -> Option<Conversation> {
     let file = fs::File::open(path).ok()?;
     let manifest = profile_manifest(&home);
     let stem = path.file_stem()?.to_str()?;
@@ -272,6 +347,9 @@ fn read(client: &str, home: PathBuf, path: &Path, updated: SystemTime,
     }
     let mut hash = DefaultHasher::new();
     (client, path).hash(&mut hash);
+    let mut claude_custom_title = String::new();
+    let mut claude_ai_title = String::new();
+    let mut claude_summary = String::new();
     let mut row = Conversation {
         id: String::new(), history_ref: format!("{:016x}", hash.finish()),
         client: client.into(), title: String::new(), preview: String::new(), workspace: String::new(),
@@ -319,6 +397,24 @@ fn read(client: &str, home: PathBuf, path: &Path, updated: SystemTime,
                 }
                 _ => {}
             }
+        } else if matches!(kind, "custom-title" | "ai-title" | "summary")
+            && data["sessionId"].as_str().is_none_or(|sid| sid == stem)
+        {
+            match kind {
+                "custom-title" => {
+                    let candidate = preview(data.get("customTitle").or_else(|| data.get("title")).unwrap_or(&Value::Null));
+                    if !candidate.is_empty() { claude_custom_title = candidate; }
+                }
+                "ai-title" => {
+                    let candidate = preview(data.get("aiTitle").or_else(|| data.get("title")).unwrap_or(&Value::Null));
+                    if !candidate.is_empty() { claude_ai_title = candidate; }
+                }
+                "summary" => {
+                    let candidate = preview(data.get("summary").or_else(|| data.get("title")).unwrap_or(&Value::Null));
+                    if !candidate.is_empty() { claude_summary = candidate; }
+                }
+                _ => {}
+            }
         } else if data["sessionId"] == stem && data["isSidechain"] != true {
             row.id = stem.into();
             if row.workspace.is_empty() {
@@ -335,8 +431,18 @@ fn read(client: &str, home: PathBuf, path: &Path, updated: SystemTime,
             }
         }
     }
-    if row.title.is_empty() && client == "codex" {
-        row.title = preview(&manifest["branch_title"]);
+    if client == "codex" {
+        if let Some(indexed) = thread_names.and_then(|map| map.get(&row.id)) {
+            row.title = indexed.clone();
+        } else if row.title.is_empty() {
+            row.title = preview(&manifest["branch_title"]);
+        }
+    } else if !claude_custom_title.is_empty() {
+        row.title = claude_custom_title;
+    } else if !claude_ai_title.is_empty() {
+        row.title = claude_ai_title;
+    } else if !claude_summary.is_empty() {
+        row.title = claude_summary;
     }
     let uuid = Uuid::parse_str(&row.id).ok()?;
     if uuid.to_string() != row.id || row.title.is_empty()
@@ -464,10 +570,11 @@ pub(super) fn resume_candidates(root: &Path, id: &str) -> Vec<Conversation> {
         let mut files = Vec::new();
         if !crate::agy::safe_path(home.parent().unwrap_or(&home), &home.join("sessions")) { continue; }
         candidates(&home.join("sessions"), 3, &mut files);
+        let names = codex_thread_names(&home);
         for (updated, path) in files {
             if !path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with(id))
                 || !crate::agy::safe_path(&home, &path) { continue; }
-            let Some(mut row) = read("codex", home.clone(), &path, updated, "", scope) else { continue };
+            let Some(mut row) = read("codex", home.clone(), &path, updated, "", scope, Some(&names)) else { continue };
             if row.id != id { continue; }
             if scope == "official" { row.profile_id = crate::official::PROFILE.into(); }
             rows.push(row);
@@ -497,9 +604,11 @@ fn scan_matching(root: &Path, workspace: Option<&Path>) -> Vec<Conversation> {
         }
     }
     found.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.3.cmp(&b.3)));
+    let mut codex_names: HashMap<PathBuf, HashMap<String, String>> = HashMap::new();
     let mut rows: Vec<_> = found.into_iter().filter_map(|(updated, client, home, path, profile)| {
         let official = client == "codex" && profile == crate::official::PROFILE;
-        let mut row = read(client, home, &path, updated, &profile.to_string_lossy(), "workbench")?;
+        let names = (client == "codex").then(|| codex_names.entry(home.clone()).or_insert_with(|| codex_thread_names(&home)) as &HashMap<String, String>);
+        let mut row = read(client, home, &path, updated, &profile.to_string_lossy(), "workbench", names)?;
         if official {
             row.scope = "official".into();
             row.profile_id = crate::official::PROFILE.into();
@@ -533,11 +642,12 @@ fn scan_global_matching(workspace: Option<&Path>) -> Vec<Conversation> {
         if client_home.is_symlink() { continue; }
         let mut files = Vec::new();
         candidates(&client_home.join(folder), depth, &mut files);
+        let names = (client == "codex").then(|| codex_thread_names(&client_home));
         for (updated, path) in files {
             if client == "claude" && path.parent().and_then(Path::parent) != Some(client_home.join(folder).as_path()) {
                 continue;
             }
-            if let Some(row) = read(client, client_home.clone(), &path, updated, "global", "global") {
+            if let Some(row) = read(client, client_home.clone(), &path, updated, "global", "global", names.as_ref()) {
                 found.push(row);
             }
         }
@@ -689,9 +799,67 @@ mod tests {
 
     #[test]
     fn instructions_are_not_a_conversation_title() {
-        let prelude = "# AGENTS.md instructions\n<INSTRUCTIONS>Local tool rules</INSTRUCTIONS>\n<environment_context>Settings</environment_context>";
+        let prelude = "# AGENTS.md instructions for /Users/tester/research\n<INSTRUCTIONS>Local tool rules</INSTRUCTIONS>\n<environment_context>Settings</environment_context>";
         assert_eq!(preview(&json!(prelude)), "");
         assert_eq!(preview(&json!(format!("{prelude}\nOrganize this library"))), "Organize this library");
+    }
+
+    #[test]
+    fn codex_and_claude_ai_titles_take_precedence_until_manual_rename() {
+        let root = std::env::temp_dir().join(format!("workbench-titles-{}", Uuid::new_v4()));
+        let codex_home = root.join("codex/p1");
+        let sid = "01a1ec86-bf14-70f2-8144-874b179beb72";
+        let rollout = codex_home.join(format!("sessions/2026/12/25/rollout-test-{sid}.jsonl"));
+        fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+        let workspace = root.join("proj");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(&rollout, format!(
+            "{}\n{}\n",
+            json!({"type": "session_meta", "payload": {"id": sid, "cwd": workspace.to_string_lossy()}}),
+            json!({"type": "response_item", "payload": {"role": "user", "content": "# AGENTS.md instructions for /work\n<INSTRUCTIONS>rules</INSTRUCTIONS>\n原始第一条长问题"}}),
+        )).unwrap();
+        fs::write(codex_home.join("session_index.jsonl"), format!(
+            "{}\n{}\n",
+            json!({"id": sid, "thread_name": "旧标题"}),
+            json!({"id": sid, "thread_name": "查找未拆封实验数据的存放位置"}),
+        )).unwrap();
+
+        let claude_home = root.join("claude/p1");
+        let csid = "22222222-2222-4222-8222-222222222222";
+        let claude_log = claude_home.join(format!("projects/demo/{csid}.jsonl"));
+        fs::create_dir_all(claude_log.parent().unwrap()).unwrap();
+        fs::write(&claude_log, format!(
+            "{}\n{}\n{}\n",
+            json!({"type": "user", "sessionId": csid, "cwd": workspace.to_string_lossy(), "message": {"role": "user", "content": "原始提示词"}}),
+            json!({"type": "summary", "summary": "旧摘要"}),
+            json!({"type": "ai-title", "sessionId": csid, "aiTitle": "Claude AI 标题"}),
+        )).unwrap();
+
+        let rows = scan_workspace(&root, &workspace);
+        let codex_row = rows.iter().find(|r| r.client == "codex").unwrap();
+        let claude_row = rows.iter().find(|r| r.client == "claude").unwrap();
+        assert_eq!(codex_row.title, "查找未拆封实验数据的存放位置");
+        assert_eq!(claude_row.title, "Claude AI 标题");
+
+        // Fallback to state_5.sqlite threads.name when session_index.jsonl is removed.
+        fs::remove_file(codex_home.join("session_index.jsonl")).unwrap();
+        let con = super::Connection::open(codex_home.join("state_5.sqlite")).unwrap();
+        con.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT)", []).unwrap();
+        con.execute("INSERT INTO threads VALUES (?1, ?2, ?3)", [sid, "SQLite 概括", "原始长问题"]).unwrap();
+        drop(con);
+        let rows = scan_workspace(&root, &workspace);
+        let codex_row = rows.iter().find(|r| r.client == "codex").unwrap();
+        assert_eq!(codex_row.title, "SQLite 概括");
+
+        // Manual workbench rename overrides AI title.
+        super::rename_session(&root, &codex_row.history_ref, "手动改名优先").unwrap();
+        let mut rows = scan_workspace(&root, &workspace);
+        super::apply_metadata(&root, &mut rows);
+        let codex_row = rows.iter().find(|r| r.client == "codex").unwrap();
+        assert_eq!(codex_row.title, "手动改名优先");
+        assert!(codex_row.custom_title);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

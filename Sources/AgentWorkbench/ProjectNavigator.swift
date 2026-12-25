@@ -187,6 +187,7 @@ struct ProjectNavigator: View {
 
     private func tabRow(_ tab: WorkspaceTab) -> some View {
         let session = model.terminalSessions.first { $0.id == tab.id }
+        let matchedEntry = session == nil ? tab.resolve(model.navigatorRows) : nil
         let activity = session.map(model.activity)
         let dot = activity?.dotKind(running: session?.isRunning == true)
         let profile = model.profileName(for: tab)
@@ -196,7 +197,7 @@ struct ProjectNavigator: View {
             HStack(spacing: 7) {
                 HarnessIcon(client: tab.client).accessibilityLabel(tab.client.title)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(session?.title ?? tab.title ?? "\(tab.client.title) · \(tab.model)").font(.callout)
+                    Text(session?.title ?? tab.title ?? matchedEntry?.title ?? "\(tab.client.title) · \(tab.model)").font(.callout)
                     Text("\(status) · \(profile)" + (activity?.remote == true ? " · 移动端控制" : ""))
                         .font(.caption).foregroundStyle(palette.color(activity?.needsAttention == true ? "accent" : "muted"))
                 }.lineLimit(1)

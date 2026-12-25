@@ -95,12 +95,14 @@ struct CommandPaletteSheet: View {
         }
         for tab in model.tabLayout.tabs {
             let live = model.terminalSessions.first { $0.id == tab.id }
+            let matched = live == nil ? tab.resolve(model.navigatorRows) : nil
+            let label = live?.title ?? tab.title ?? matched?.title ?? "\(tab.client.title) · \(tab.workspaceName)"
             list.append(CommandPaletteItem(
                 id: "tab:\(tab.id.uuidString)", group: live == nil ? "待恢复标签" : "已打开会话",
-                title: live?.title ?? tab.title ?? "\(tab.client.title) · \(tab.workspaceName)",
+                title: label,
                 subtitle: "\(model.profileName(for: tab)) · \(tab.workspace)",
                 icon: live == nil ? "clock.arrow.circlepath" : "folder", shortcut: "",
-                keywords: "\(live?.title ?? "") \(tab.title ?? "") \(tab.workspace) \(tab.client.title) \(tab.model)",
+                keywords: "\(label) \(tab.workspace) \(tab.client.title) \(tab.model)",
                 action: { isPresented = false; model.selectTab(tab.id) }
             ))
         }

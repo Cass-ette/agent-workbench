@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import tempfile
 import time
 from urllib.parse import urlsplit
@@ -25,6 +26,7 @@ def gateway_from_api_base(base):
 
 
 MAX_SESSION_FILE_BYTES = 64 * 1024 * 1024
+MAX_INDEX_FILE_BYTES = 16 * 1024 * 1024
 MAX_SESSION_ROWS = 2000
 MAX_TITLE_CHARS = 180
 MAX_PROJECT_NAME_CHARS = 120
@@ -44,14 +46,91 @@ def _text(value: object) -> str:
     return ""
 
 
+_WRAPPER_TAGS = (
+    "environment_context",
+    "system-reminder",
+    "local-command-caveat",
+    "INSTRUCTIONS",
+    "skills_instructions",
+    "permissions instructions",
+    "subagent_notification",
+    "turn_aborted",
+    "user_instructions",
+    "collaboration_mode",
+)
+_WRAPPER_PREFIXES = tuple(f"<{tag}>" for tag in _WRAPPER_TAGS)
+
+
 def _title(value: str) -> str:
-    for tag in ("environment_context", "system-reminder", "local-command-caveat", "INSTRUCTIONS", "skills_instructions"):
-        value = re.sub(rf"<{tag}>.*?</{tag}>", " ", value, flags=re.DOTALL)
-    value = re.sub(r"(?im)^\s*#+\s*AGENTS\.md instructions\s*", "", value)
+    for tag in _WRAPPER_TAGS:
+        escaped = re.escape(tag)
+        value = re.sub(rf"<{escaped}>.*?</{escaped}>", " ", value, flags=re.DOTALL | re.IGNORECASE)
+    value = re.sub(r"(?im)^\s*#*\s*AGENTS\.md instructions[^\n]*(?:\n|$)", " ", value)
     cleaned = " ".join(value.replace("\x00", " ").split())
-    if cleaned.casefold().strip(" .:;()[]") in {"none", "null", "undefined", "n/a", "untitled"}:
+    lowered = cleaned.casefold()
+    if any(lowered.startswith(prefix.casefold()) for prefix in _WRAPPER_PREFIXES):
+        return ""
+    if lowered.strip(" .:;()[]") in {"none", "null", "undefined", "n/a", "untitled"}:
         return ""
     return cleaned[:MAX_TITLE_CHARS]
+
+
+def _codex_thread_names(home: Path) -> dict[str, str]:
+    """Read Codex CLI's own AI-generated or /rename thread titles without modifying state."""
+    names: dict[str, str] = {}
+    if home.is_symlink():
+        return names
+    index_path = home / "session_index.jsonl"
+    try:
+        if not index_path.is_symlink() and index_path.is_file() and index_path.stat().st_size <= MAX_INDEX_FILE_BYTES:
+            with index_path.open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    sid = str(row.get("id") or "")
+                    if not _valid_id(sid):
+                        continue
+                    label = _title(str(row.get("thread_name") or ""))
+                    if label:
+                        names[sid] = label
+    except OSError:
+        pass
+
+    # Fallback to Codex's local SQLite `threads.name` column (never `threads.title`,
+    # which is often the unclipped raw first prompt) when session_index.jsonl lacks an entry.
+    state_dbs = []
+    try:
+        for candidate in home.iterdir():
+            match = re.fullmatch(r"state_(\d+)\.sqlite", candidate.name)
+            if match and not candidate.is_symlink() and candidate.is_file():
+                state_dbs.append((int(match.group(1)), candidate))
+    except OSError:
+        state_dbs = []
+    if state_dbs:
+        db_path = max(state_dbs, key=lambda item: item[0])[1]
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+            for sid, raw_name in con.execute(
+                "SELECT id, name FROM threads WHERE name IS NOT NULL AND trim(name) != ''"
+            ):
+                if isinstance(sid, str) and sid not in names and _valid_id(sid):
+                    label = _title(str(raw_name))
+                    if label:
+                        names[sid] = label
+        except (OSError, sqlite3.Error):
+            pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+    return names
 
 
 def _profile_manifest(home: Path) -> dict:
@@ -95,8 +174,10 @@ def _safe_file(path: Path) -> bool:
         return False
 
 
-def _read_codex(path: Path, home: Path, profile_id: str, profile_name: str, *, title_only=False) -> dict | None:
+def _read_codex(path: Path, home: Path, profile_id: str, profile_name: str, *, title_only=False,
+                thread_names: dict[str, str] | None = None) -> dict | None:
     session_id = workspace = title = preview = model = ""
+    indexed_title = ""
     manifest = _profile_manifest(home)
     try:
         with path.open(encoding="utf-8", errors="replace") as stream:
@@ -112,6 +193,8 @@ def _read_codex(path: Path, home: Path, profile_id: str, profile_name: str, *, t
                 if kind == "session_meta":
                     session_id = str(payload.get("session_id") or payload.get("id") or "")
                     workspace = str(payload.get("cwd") or "")
+                    if session_id and thread_names is not None:
+                        indexed_title = thread_names.get(session_id, "")
                 elif kind == "turn_context":
                     model = str(payload.get("model") or model)
                     candidate = _title(str(payload.get("summary") or ""))
@@ -125,11 +208,13 @@ def _read_codex(path: Path, home: Path, profile_id: str, profile_name: str, *, t
                             if candidate:
                                 preview = candidate
                                 title = title or candidate
-                if title_only and session_id and workspace and title and (manifest.get("model") or model):
+                if title_only and session_id and workspace and (indexed_title or title) and (manifest.get("model") or model):
                     break
     except (OSError, RecursionError):
         return None
-    title = title or _title(str(manifest.get("branch_title") or ""))
+    if session_id and not indexed_title and thread_names is None:
+        indexed_title = _codex_thread_names(home).get(session_id, "")
+    title = indexed_title or title or _title(str(manifest.get("branch_title") or ""))
     gateway = str(manifest.get("gateway") or "")
     if not gateway and tomllib is not None:
         try:
@@ -168,6 +253,7 @@ def _read_codex(path: Path, home: Path, profile_id: str, profile_name: str, *, t
 
 def _read_claude(path: Path, home: Path, profile_id: str, profile_name: str, *, title_only=False) -> dict | None:
     session_id = workspace = title = preview = model = ""
+    explicit_title = ai_title = summary_title = ""
     manifest = _profile_manifest(home)
     if _is_imported(manifest, path.stem):
         return None
@@ -181,7 +267,24 @@ def _read_claude(path: Path, home: Path, profile_id: str, profile_name: str, *, 
                 if not isinstance(row, dict):
                     continue
                 kind = row.get("type")
-                if row.get("isSidechain") or row.get("sessionId") != path.stem:
+                row_session_id = row.get("sessionId")
+                if kind in {"custom-title", "ai-title", "summary"}:
+                    if row_session_id not in (None, path.stem):
+                        continue
+                    if kind == "custom-title":
+                        candidate = _title(_text(row.get("customTitle") or row.get("title")))
+                        if candidate:
+                            explicit_title = candidate
+                    elif kind == "ai-title":
+                        candidate = _title(_text(row.get("aiTitle") or row.get("title")))
+                        if candidate:
+                            ai_title = candidate
+                    elif kind == "summary":
+                        candidate = _title(_text(row.get("summary") or row.get("title")))
+                        if candidate:
+                            summary_title = candidate
+                    continue
+                if row.get("isSidechain") or row_session_id != path.stem:
                     continue
                 session_id = path.stem
                 workspace = str(row.get("cwd") or workspace)
@@ -197,13 +300,11 @@ def _read_claude(path: Path, home: Path, profile_id: str, profile_name: str, *, 
                         title = candidate
                 if kind == "assistant":
                     model = str(message.get("model") or model)
-                if title_only and workspace and title and (manifest.get("model") or model):
-                    break
     except OSError:
         return None
     if not _valid_id(session_id):
         return None
-    title = title or preview or "未命名 Claude 会话"
+    title = explicit_title or ai_title or summary_title or title or preview or "未命名 Claude 会话"
     stat = path.stat()
     return {
         "id": session_id,
@@ -238,6 +339,7 @@ def scan_history(
     except the short local title preview needed by the history browser.
     """
     rows = []
+    codex_names: dict[Path, dict[str, str]] = {}
     for _, kind, path, home, profile_id, profile_name in _candidates(codex_roots, claude_roots):
         if client is not None and kind != client:
             continue
@@ -245,7 +347,13 @@ def scan_history(
             continue
         if history_ref and _session_ref(kind, path) != history_ref:
             continue
-        row = _read(kind, path, home, profile_id, profile_name, title_only=title_only)
+        names = None
+        if kind == "codex":
+            names = codex_names.get(home)
+            if names is None:
+                names = _codex_thread_names(home)
+                codex_names[home] = names
+        row = _read(kind, path, home, profile_id, profile_name, title_only=title_only, thread_names=names)
         if row and (workspace is None or _same_workspace(row["workspace"], workspace)):
             rows.append(row)
         if len(rows) >= min(limit, MAX_SESSION_ROWS):
@@ -309,10 +417,11 @@ def _candidates(codex_roots, claude_roots):
     return sorted(result, reverse=True)
 
 
-def _read(client, path, home, profile_id, profile_name, *, title_only=False):
+def _read(client, path, home, profile_id, profile_name, *, title_only=False, thread_names=None):
     try:
-        reader = _read_codex if client == "codex" else _read_claude
-        return reader(path, home, profile_id, profile_name, title_only=title_only)
+        if client == "codex":
+            return _read_codex(path, home, profile_id, profile_name, title_only=title_only, thread_names=thread_names)
+        return _read_claude(path, home, profile_id, profile_name, title_only=title_only)
     except (OSError, RecursionError):
         return None
 

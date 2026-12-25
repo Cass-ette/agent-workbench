@@ -1192,7 +1192,8 @@ describe("工作会话配置", () => {
     await openApp();
     const restore = async () => {
       fireEvent.click(screen.getByRole("button", { name: "恢复最近对话" }));
-      fireEvent.click(await screen.findByRole("button", { name: /^测试 Codex 历史/ }));
+      const dialog = await screen.findByRole("dialog", { name: "本地对话历史" });
+      fireEvent.click(await within(dialog).findByRole("button", { name: /^测试 Codex 历史/ }));
     };
 
     await restore();

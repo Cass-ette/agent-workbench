@@ -376,6 +376,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     let forkSourceRef: String?
     let openedAt = Date()
     private(set) var customTitle: String?
+    @Published private(set) var autoTitle: String?
     let permissions: String
     let launchSpec: TerminalLaunchSpec
     let control = EmbeddedTerminalControl()
@@ -386,7 +387,8 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     init(client: ClientKind, profile: KeyProfile?, model: String, workspace: String,
          sessionMode: SessionMode, gateway: String, launchSpec: TerminalLaunchSpec,
-         isGlobal: Bool = false, sourceHistoryRef: String? = nil, forkSourceRef: String? = nil, customTitle: String? = nil, permissions: String = "系统 CLI 权限",
+         isGlobal: Bool = false, sourceHistoryRef: String? = nil, forkSourceRef: String? = nil,
+         customTitle: String? = nil, autoTitle: String? = nil, permissions: String = "系统 CLI 权限",
          interactiveChat: Bool = false, sshHost: String? = nil, effortOptions: EffortOptions? = nil) {
         self.effortOptions = effortOptions ?? EffortOptions(client: client, gateway: gateway, model: model)
         id = launchSpec.id
@@ -403,6 +405,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         self.namedHistoryRef = sourceHistoryRef
         self.forkSourceRef = forkSourceRef
         self.customTitle = customTitle
+        self.autoTitle = autoTitle
         self.permissions = permissions
         self.launchSpec = launchSpec
         chat = interactiveChat ? ChatSession(lease: control.replay) : nil
@@ -414,7 +417,12 @@ final class TerminalSession: ObservableObject, Identifiable {
         if let reference { namedHistoryRef = reference }
     }
 
-    var title: String { customTitle ?? "\(client.title) · \(sshHost ?? (isGlobal ? "系统全局" : model))" + (chat == nil ? "" : " · 对话") }
+    func setAutoTitle(_ title: String?) {
+        guard customTitle == nil, let clean = title?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else { return }
+        if autoTitle != clean { autoTitle = clean }
+    }
+
+    var title: String { customTitle ?? autoTitle ?? "\(client.title) · \(sshHost ?? (isGlobal ? "系统全局" : model))" + (chat == nil ? "" : " · 对话") }
     var workspaceName: String { URL(fileURLWithPath: workspace).lastPathComponent }
 
     func owns(_ entry: LocalHistoryEntry) -> Bool {
@@ -461,7 +469,9 @@ final class TerminalSession: ObservableObject, Identifiable {
         let profile = KeyProfile(id: profileID, name: profileName, gateway: gateway)
         return TerminalSession(client: .codex, profile: profile, model: model, workspace: workspace,
                                sessionMode: .resume, gateway: gateway, launchSpec: spec,
-                               sourceHistoryRef: history.history_ref, customTitle: customTitle ?? history.title,
+                               sourceHistoryRef: history.history_ref,
+                               customTitle: customTitle ?? (history.custom_title == true ? history.title : nil),
+                               autoTitle: history.title,
                                permissions: permissions, effortOptions: effortOptions)
     }
 }
@@ -1460,18 +1470,28 @@ final class ManagerModel: ObservableObject {
             next[session.id] = item
         }
         let appActive = NSApp?.isActive == true
+        var shouldRefreshTitles = false
         for session in terminalSessions {
             let previous = activities[session.id] ?? SessionActivity()
             let current = next[session.id] ?? previous
+            let prevReply = previous.transcript?.snapshot.messages.last(where: { $0.role == .assistant })?.id
+            let currReply = current.transcript?.snapshot.messages.last(where: { $0.role == .assistant })?.id
+            if session.customTitle == nil,
+               (prevReply != currReply || (previous.phase == .working && current.phase != .working)) {
+                shouldRefreshTitles = true
+            }
             let isForeground = selectedTerminalID == session.id && appActive
             if let event = SessionAlertEvent.detect(previous: previous, current: current,
                                                     running: session.isRunning, isForeground: isForeground) {
-                let label = session.customTitle ?? (session.workspace as NSString).lastPathComponent
+                let label = session.customTitle ?? session.autoTitle ?? (session.workspace as NSString).lastPathComponent
                 notifier.post(sessionID: session.id, label: label, event: event)
             }
         }
         if next != activities { activities = next }
         checkpointTabs()
+        if shouldRefreshTitles {
+            Task { await refreshNavigator() }
+        }
         if Date().timeIntervalSince(lastReferenceScan) >= 6 {
             lastReferenceScan = Date()
             await bindUnidentifiedTerminals()
@@ -1938,6 +1958,11 @@ final class ManagerModel: ObservableObject {
             let data = try await backend.run(["project-navigator-stdin"], stdin: agyHistoryCatalog())
             let response = try JSONDecoder().decode(HistoryListResponse.self, from: data)
             guard request == navigatorRequest else { return }
+            for session in terminalSessions where session.customTitle == nil {
+                if let entry = liveBookmark(session).resolve(response.sessions) ?? response.sessions.first(where: session.owns) {
+                    session.setAutoTitle(entry.title)
+                }
+            }
             navigatorRows = response.sessions
             navigatorNotice = response.warnings?.joined(separator: " ") ?? ""
         } catch {
@@ -2046,7 +2071,8 @@ final class ManagerModel: ObservableObject {
         let session = TerminalSession(client: .codex, profile: OfficialCodex.profile, model: "ChatGPT",
                                      workspace: directory, sessionMode: history == nil ? .new : .resume,
                                      gateway: "", launchSpec: launch, sourceHistoryRef: history?.history_ref,
-                                     customTitle: history?.title, permissions: permissions.label(for: .codex),
+                                     customTitle: history?.custom_title == true ? history?.title : nil,
+                                     autoTitle: history?.title, permissions: permissions.label(for: .codex),
                                      interactiveChat: chat)
         if chat && !startChat(session) { return }
         addTerminal(session, original: history)
@@ -2614,7 +2640,9 @@ final class ManagerModel: ObservableObject {
         let session = TerminalSession(client: client, profile: profile, model: model,
                                       workspace: directory, sessionMode: mode, gateway: targetGateway,
                                       launchSpec: launch, sourceHistoryRef: original ? history?.history_ref : nil,
-                                      forkSourceRef: original ? nil : history?.history_ref, customTitle: original ? history?.title : nil,
+                                      forkSourceRef: original ? nil : history?.history_ref,
+                                      customTitle: original && history?.custom_title == true ? history?.title : nil,
+                                      autoTitle: original ? history?.title : nil,
                                       permissions: permissions.label(for: client), interactiveChat: chat, effortOptions: options)
         if chat && !startChat(session) { return }
         session.threadID = thread
@@ -2663,7 +2691,8 @@ final class ManagerModel: ObservableObject {
         let session = TerminalSession(client: .agy, profile: profile, model: model, workspace: directory,
                                       sessionMode: entry == nil && sourceEntry == nil ? .new : .resume, gateway: targetGateway, launchSpec: launch,
                                       sourceHistoryRef: entry?.history_ref, forkSourceRef: sourceEntry?.history_ref,
-                                      customTitle: entry?.title, permissions: permissions.label(for: .agy),
+                                      customTitle: entry?.custom_title == true ? entry?.title : nil,
+                                      autoTitle: entry?.title, permissions: permissions.label(for: .agy),
                                       effortOptions: effortOptions(.agy, profile, targetGateway, model))
         addTerminal(session, original: entry)
         statusMessage = "正在使用「\(profile.name)」启动 Antigravity。"
@@ -2735,7 +2764,10 @@ final class ManagerModel: ObservableObject {
         )
         let session = TerminalSession(client: client, profile: nil, model: "系统配置",
                                       workspace: directory, sessionMode: history == nil ? .new : .resume,
-                                      gateway: "系统环境", launchSpec: launch, isGlobal: true, sourceHistoryRef: history?.history_ref, customTitle: history?.title)
+                                      gateway: "系统环境", launchSpec: launch, isGlobal: true,
+                                      sourceHistoryRef: history?.history_ref,
+                                      customTitle: history?.custom_title == true ? history?.title : nil,
+                                      autoTitle: history?.title)
         session.threadID = thread
         addTerminal(session, original: history)
         statusMessage = history.map { "正在用系统 CLI 恢复「\($0.title)」。" } ?? "已用系统配置启动 \(client.title)。"

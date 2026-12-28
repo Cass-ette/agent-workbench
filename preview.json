@@ -1,50 +1,50 @@
 {
   "schema": 1,
-  "notes": "1.2.0-beta.53 测试版（Pre-release）\n\n## 工作台 2.0 测试版（Pre-release）· 极速换 API 注入上下文、终端↔图形秒切与通用 Git 审阅\n\n- 本测试版（Pre-release）可下载安装，供三端实测验证；未授权前不作为正式版发布。\n- **积木式本地 API 路由编排与自动回退（#54）**：在左侧「调用配置 → 编排」打开 Scratch 风格卡扣积木画布，可拖入多个真实 API 配置，设定「仅用部分模型白名单」「模型别名改写」「按模型分流」「优先级与首字节前自动回退（402/429/5xx/超时 + 分级冷却，400/422 与吐字后绝不重放）」，画布内置实时故障演练条；仅监听 `127.0.0.1` 随机端口与一次性令牌，真实 Key 留在系统钥匙串 / 凭据管理器，运行中顶部栏支持零重启一键热切换上游。\n- **左侧项目隐藏、拖动排序与对话拖动归属**：双端左侧项目支持一键隐藏（不删历史，底部「已隐藏 N 个项目」随时恢复）、拖动项目自由排序，以及默认按目录分组并支持将任意对话拖入目标项目归属（恢复仍使用安全原始目录）。\n- **一键换 API 继续（上下文注入 / 分支）**：macOS 与 Windows 支持在运行中会话单行头或历史列表一键选择另一套 API 配置 / 模型，确认目标网关与模型后分支继续，原对话完整保留，且不改变侧栏当前默认配置。\n- **终端 ↔ 图形对话秒切**：单行任务头提供「终端 | 对话」分段切换与快捷键（macOS `⌘⇧M` / Windows `Ctrl+Shift+M`），所有会话支持折叠/展开新任务配置栏；后台进入「待审批 / 失败 / 新回复」时发送系统原生通知。\n- **通用右侧 Git Diff 抽屉与 Worktree 隔离**：任务头显示分支与未提交改动计数（`⌘⇧D` / `Ctrl+Shift+D`），跨 Claude / Codex / Antigravity 审阅 Diff、单文件撤销确认、创建与安全移除并行 Worktree。\n- **全局命令面板与图形对话增强**：支持 `⌘K` / `Ctrl+K` 全局命令面板；图形对话支持结构化本轮操作时间线与 `@文件` 路径补全。\n- **现代 Harness 侧栏与 Fork 分支谱系**：双端左侧对齐「项目 → 对话」单列紧凑列表（默认展示最近 5 条对话与相对时间，去掉冗余前缀）；从任意会话分出的 Fork 自动挂在源对话下方（细分支引导线 + 跨 API 路径标签如 `GLM → Claude`），单行任务头提供可点击的 `↳ 源对话` 跳转胶囊。\n- **图形对话丝滑秒切与长对话完整渲染**：macOS 图形对话改为 WebKit 原生视口滚动 + 共享常驻进程 + 切换视图保活 + 长历史尾段优先分片渲染，消除长对话渲染截断与切换卡顿；Windows 同步保留图形对话状态实现瞬时切换。\n- **AI 自动会话标题优先与修复**：修复 macOS / Android 侧栏把 `# AGENTS.md instructions for ...` 截成 `for /Users/...` 作为标题的问题；三端优先读取 Codex（`session_index.jsonl` / `state_*.sqlite`）与 Claude（`custom-title` / `ai-title` / `summary`）原生 AI 概括标题，并同步到运行中与待恢复标签；用户手动重命名始终最高优先。\n- **项目导航、多标签恢复、SSH 路径与 Android 体验**：常驻项目树、置顶与需处理筛选、安全标签恢复、无公网域名双路径 SSH 与手机审批验证、Android 窄屏/平板键盘避让与首屏精简。\n\n升级保留配置、Key、历史和运行环境。建议等任务结束后覆盖升级。Mac 未经 Apple 公证，Windows 未做商业代码签名。\n\n\n源码提交：cfd4c83640f996890a84b0faa27d1a9c3207b06f",
+  "notes": "1.2.0-beta.55 测试版（Pre-release）\n\n## 工作台 2.0 测试版（Pre-release）· 多端端到端加密配置同步、积木式路由编排与极速换 API\n\n- 本测试版（Pre-release）可下载安装，供三端实测验证；未授权前不作为正式版发布。\n- **端到端加密多端配置保险库同步（#55，macOS / Windows / Android 三端互通）**：在侧栏底部（桌面端）或「调用配置 → 多端同步」（Android）登录后，可像账号登录一样跨三端同步所有 API 调用配置（含真实 API Key）与积木式路由编排（`routes.json`），绝不同步对话记录与本地目录路径。\n  - **零中心服务器 · 本地端到端加密（`awb-vault-v1`）**：使用 `PBKDF2-HMAC-SHA256`（600,000 次迭代）+ `AES-256-GCM` 在本机加密后上传，同步口令仅留在本机安全存储（macOS `0600` 私密文件 / Windows 凭据管理器 / AndroidKeyStore），远端仅保存密文。\n  - **GitHub 私有 Gist + WebDAV + 扫码秒连 + 离线加密备份**：支持一键打开 GitHub 生成仅含 `gist` 权限的 Token 或桌面端一键从本机 `gh` 读取并校验 `@username`（自动创建并强制校验 `public: false` 私有 Secret Gist）；支持自建 WebDAV/HTTPS 单文件；支持桌面端生成 `awb-sync://v1/...` 跨设备二维码由手机直接扫码接入；支持导出/导入 `.awbvault` 离线加密文件。\n  - **非破坏性智能合并**：默认按更新时间与删除墓碑双向合并、自动去重同名同网关配置并保持路由节点引用一致，另提供手动推送覆盖与拉取覆盖选项。\n- **积木式本地 API 路由编排与自动回退（#54）**：在左侧「调用配置 → 编排」打开 Scratch 风格卡扣积木画布，可拖入多个真实 API 配置，设定「仅用部分模型白名单」「模型别名改写」「按模型分流」「优先级与首字节前自动回退（402/429/5xx/超时 + 分级冷却，400/422 与吐字后绝不重放）」，画布内置实时故障演练条；仅监听 `127.0.0.1` 随机端口与一次性令牌，真实 Key 留在系统钥匙串 / 凭据管理器，运行中顶部栏支持零重启一键热切换上游。\n- **左侧项目隐藏、拖动排序与对话拖动归属**：双端左侧项目支持一键隐藏（不删历史，底部「已隐藏 N 个项目」随时恢复）、拖动项目自由排序，以及默认按目录分组并支持将任意对话拖入目标项目归属（恢复仍使用安全原始目录）。\n- **一键换 API 继续（上下文注入 / 分支）**：macOS 与 Windows 支持在运行中会话单行头或历史列表一键选择另一套 API 配置 / 模型，确认目标网关与模型后分支继续，原对话完整保留，且不改变侧栏当前默认配置。\n- **终端 ↔ 图形对话秒切**：单行任务头提供「终端 | 对话」分段切换与快捷键（macOS `⌘⇧M` / Windows `Ctrl+Shift+M`），所有会话支持折叠/展开新任务配置栏；后台进入「待审批 / 失败 / 新回复」时发送系统原生通知。\n- **通用右侧 Git Diff 抽屉与 Worktree 隔离**：任务头显示分支与未提交改动计数（`⌘⇧D` / `Ctrl+Shift+D`），跨 Claude / Codex / Antigravity 审阅 Diff、单文件撤销确认、创建与安全移除并行 Worktree。\n- **全局命令面板与图形对话增强**：支持 `⌘K` / `Ctrl+K` 全局命令面板；图形对话支持结构化本轮操作时间线与 `@文件` 路径补全。\n- **现代 Harness 侧栏与 Fork 分支谱系**：双端左侧对齐「项目 → 对话」单列紧凑列表（默认展示最近 5 条对话与相对时间，去掉冗余前缀）；从任意会话分出的 Fork 自动挂在源对话下方（细分支引导线 + 跨 API 路径标签如 `GLM → Claude`），单行任务头提供可点击的 `↳ 源对话` 跳转胶囊。\n- **图形对话丝滑秒切与长对话完整渲染**：macOS 图形对话改为 WebKit 原生视口滚动 + 共享常驻进程 + 切换视图保活 + 长历史尾段优先分片渲染，消除长对话渲染截断与切换卡顿；Windows 同步保留图形对话状态实现瞬时切换。\n- **AI 自动会话标题优先与修复**：修复 macOS / Android 侧栏把 `# AGENTS.md instructions for ...` 截成 `for /Users/...` 作为标题的问题；三端优先读取 Codex（`session_index.jsonl` / `state_*.sqlite`）与 Claude（`custom-title` / `ai-title` / `summary`）原生 AI 概括标题，并同步到运行中与待恢复标签；用户手动重命名始终最高优先。\n- **项目导航、多标签恢复、SSH 路径与 Android 体验**：常驻项目树、置顶与需处理筛选、安全标签恢复、无公网域名双路径 SSH 与手机审批验证、Android 窄屏/平板键盘避让与首屏精简。\n\n升级保留配置、Key、历史和运行环境。建议等任务结束后覆盖升级。Mac 未经 Apple 公证，Windows 未做商业代码签名。\n\n\n源码提交：e5ae9f96b9b5d2acfc28964c16a0a30884c1647f",
   "packages": [
     {
       "platform": "macos",
       "arch": "universal",
       "channel": "preview",
       "version": "1.2.0",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51818112886-1/Agent-Workbench-macos-universal-1.2.0-beta.53.zip",
-      "size": 136478300,
-      "sha256": "c2063854611344f563ff7dfb0693cb14e991e5c674cc6ecd5b481e40d6989619",
-      "release_version": "1.2.0-beta.53"
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-52264686601-4/Agent-Workbench-macos-universal-1.2.0-beta.55.zip",
+      "size": 136887525,
+      "sha256": "37bdcb0456425b23611d8f6bafa455b2ce5d23ca914eca3c57b592dbf64d5c04",
+      "release_version": "1.2.0-beta.55"
     },
     {
       "platform": "windows",
       "arch": "x64",
       "channel": "preview",
-      "version": "0.1.114",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51818112886-1/Agent-Workbench-windows-x64-1.2.0-beta.53-setup.exe",
-      "size": 28262392,
-      "sha256": "a8c702363bdab4f2524cb14e2c86829874d25479b87493c8a422b1ece0c58412",
-      "release_version": "1.2.0-beta.53"
+      "version": "0.1.116",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-52264686601-4/Agent-Workbench-windows-x64-1.2.0-beta.55-setup.exe",
+      "size": 28358869,
+      "sha256": "a4eaf415e87b25e13b0a4d80f1129aac4a3fec14f4ea9e35fd0e1709088693fb",
+      "release_version": "1.2.0-beta.55"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.161",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51818112886-1/Agent-Workbench-android-universal-1.2.0-beta.53.apk",
-      "size": 10552703,
-      "sha256": "689ba38f794d523118d418f2cba83e221d58eaae6a28789bf8f2e15f8c0313ba",
-      "build": 163,
+      "version": "0.1.163",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-52264686601-4/Agent-Workbench-android-universal-1.2.0-beta.55.apk",
+      "size": 10629531,
+      "sha256": "39c7f4a848d1f0ddd8e9bb6d46204f252bcdca053ff529834e22dafba0533661",
+      "build": 165,
       "signing": "development",
-      "release_version": "1.2.0-beta.53"
+      "release_version": "1.2.0-beta.55"
     },
     {
       "platform": "android",
       "arch": "universal",
       "channel": "preview",
-      "version": "0.1.161",
-      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-51818112886-1/Agent-Workbench-android-universal-1.2.0-beta.53.apk",
-      "size": 10552703,
-      "sha256": "689ba38f794d523118d418f2cba83e221d58eaae6a28789bf8f2e15f8c0313ba",
-      "build": 163,
+      "version": "0.1.163",
+      "url": "https://github.com/Cass-ette/agent-workbench/releases/download/workbench-preview-52264686601-4/Agent-Workbench-android-universal-1.2.0-beta.55.apk",
+      "size": 10629531,
+      "sha256": "39c7f4a848d1f0ddd8e9bb6d46204f252bcdca053ff529834e22dafba0533661",
+      "build": 165,
       "signing": "release",
-      "release_version": "1.2.0-beta.53"
+      "release_version": "1.2.0-beta.55"
     }
   ]
 }

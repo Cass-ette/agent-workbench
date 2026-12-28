@@ -1167,7 +1167,12 @@ describe("工作会话配置", () => {
     fireEvent.click(add);
     await screen.findByRole("tab", { selected: true });
     fireEvent.click(add);
-    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(2));
+    await waitFor(() => {
+      const tabs = screen.getAllByRole("tab");
+      expect(tabs).toHaveLength(2);
+      expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+    });
+    await act(async () => {});
     const clipboardData = { items: [{ kind: "file", type: "image/png", getAsFile: () => ({
       type: "image/png", size: 4, arrayBuffer: async () => new Uint8Array([137, 80, 78, 71]).buffer,
     }) }] };

@@ -102,6 +102,9 @@ struct ManagerView: View {
         .sheet(isPresented: $model.isRouteComposerPresented) {
             RouteComposerSheet(model: model)
         }
+        .sheet(isPresented: $model.isVaultSyncPresented) {
+            VaultSyncSheet(model: model)
+        }
         .confirmationDialog("从历史创建分支？", isPresented: $model.isRestoreConfirmationPresented,
                             titleVisibility: .visible) {
             Button("创建分支并启动") { model.launchConfirmed() }
@@ -159,6 +162,21 @@ struct ManagerView: View {
                           systemImage: updates.nextVersion == nil ? "arrow.triangle.2.circlepath" : "arrow.down.circle")
                 }.help("当前版本 \(updates.current) · 查看更新说明、安装或更新客户端")
                 Spacer(minLength: 0)
+                Button { model.isVaultSyncPresented = true } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: model.vaultSyncStatus.connected ? "checkmark.icloud" : "icloud")
+                            .foregroundStyle(model.vaultSyncStatus.connected ? palette.color("green") : palette.color("muted"))
+                        if model.vaultSyncStatus.connected {
+                            Text(model.vaultSyncStatus.provider == "github_gist" ? "@\(model.vaultSyncStatus.githubLogin)" : "已同步")
+                                .font(.system(size: 11))
+                                .lineLimit(1)
+                                .foregroundStyle(palette.color("green"))
+                        }
+                    }
+                }.help(model.vaultSyncStatus.connected
+                    ? "多端加密同步已登录 · 点击同步或生成跨设备二维码"
+                    : "多端加密同步 · 跨 Mac / Windows / Android 同步 API Key 与路由编排")
+                .accessibilityLabel("多端加密同步")
                 Button { showSSHConnection = true } label: {
                     Image(systemName: "iphone")
                 }.help("手机连接").accessibilityLabel("手机连接")

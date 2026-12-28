@@ -815,15 +815,38 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
 
 @Composable private fun ProfilesScreen(model: WorkbenchModel) {
     var adding by remember { mutableStateOf(false) }
+    var syncOpen by remember { mutableStateOf(false) }
     var rotating by remember { mutableStateOf<KeyProfile?>(null) }
     var editingConnection by remember { mutableStateOf<KeyProfile?>(null) }
     var removing by remember { mutableStateOf<KeyProfile?>(null) }
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
-        Row(Modifier.fillMaxWidth().padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("手机本地调用配置", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+            OutlinedButton(onClick = { syncOpen = true }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)) {
+                Text(if (model.vaultSyncStatus.connected) (if (model.vaultSyncStatus.provider == "github_gist") "@${model.vaultSyncStatus.githubLogin}" else "已同步") else "多端同步", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             FilledTonalButton(onClick = { adding = true }) { Icon(Icons.Outlined.Add, null); Text("添加") }
         }
         Text("每把 Key 记住自己的网关和模型。密钥由 Android Keystore 加密保存在这部手机。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (model.vaultSyncStatus.connected) {
+            Spacer(Modifier.height(10.dp))
+            OutlinedCard(onClick = { syncOpen = true }, modifier = Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(12.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            if (model.vaultSyncStatus.provider == "github_gist") "已登录 GitHub 同步 · @${model.vaultSyncStatus.githubLogin}" else "已连接 WebDAV 多端同步",
+                            style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                        if (model.vaultSyncStatus.lastSyncSummary.isNotBlank()) {
+                            Text(model.vaultSyncStatus.lastSyncSummary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    FilledTonalButton(enabled = !model.vaultSyncBusy, onClick = { model.runVaultSync(VaultSyncDirection.MERGE) {} }) {
+                        Text(if (model.vaultSyncBusy) "同步中…" else "同步")
+                    }
+                }
+            }
+        }
         Spacer(Modifier.height(14.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (model.profiles.isEmpty()) item { OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(20.dp)) { Text("还没有调用配置", fontWeight = FontWeight.Medium); Text("也可以先在工作区打开本地 Shell。", style = MaterialTheme.typography.bodySmall) } } }
@@ -864,9 +887,305 @@ fun WorkbenchApp(model: WorkbenchModel, updates: WorkbenchUpdates, requestTermux
         }) { Text("确认更换") } }, dismissButton = { TextButton(enabled = !model.busy, onClick = { rotating = null }) { Text("取消") } })
     }
     if (adding) AddProfileDialog(model) { adding = false }
+    if (syncOpen) VaultSyncDialog(model) { syncOpen = false }
     editingConnection?.let { profile -> AddProfileDialog(model, profile) { editingConnection = null } }
     removing?.let { profile -> AlertDialog(onDismissRequest = { removing = null }, title = { Text("删除调用配置？") }, text = { Text("将删除本机保存的“${profile.name}”及加密 Key。已启动的终端继续使用启动时的配置。") },
         confirmButton = { TextButton(onClick = { model.removeProfile(profile.id); removing = null }) { Text("删除") } }, dismissButton = { TextButton(onClick = { removing = null }) { Text("取消") } }) }
+}
+
+@Composable private fun VaultSyncDialog(model: WorkbenchModel, dismiss: () -> Unit) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var tab by rememberSaveable { mutableIntStateOf(0) } // 0: pairing/QR, 1: GitHub, 2: WebDAV
+    var pairingCode by rememberSaveable { mutableStateOf("") }
+    var pairingPass by remember { mutableStateOf("") }
+    var ghToken by remember { mutableStateOf("") }
+    var passphrase by remember { mutableStateOf("") }
+    var davUrl by rememberSaveable { mutableStateOf("") }
+    var davUser by rememberSaveable { mutableStateOf("") }
+    var davPass by remember { mutableStateOf("") }
+    var allowLan by rememberSaveable { mutableStateOf(false) }
+    var includePassInExport by rememberSaveable { mutableStateOf(true) }
+    var exportedCode by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf("") }
+    var feedbackMsg by remember { mutableStateOf("") }
+    var confirmOverwrite by remember { mutableStateOf<VaultSyncDirection?>(null) }
+
+    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val raw = result.contents?.trim().orEmpty()
+        if (raw.isEmpty()) return@rememberLauncherForActivityResult
+        if (raw.startsWith(VAULT_PAIRING_PREFIX)) {
+            pairingCode = raw
+            errorMsg = ""
+            feedbackMsg = "已扫描到多端同步码，点击下方「接入并同步」即可完成。"
+        } else {
+            errorMsg = "扫描结果不是有效的多端同步码（应以 awb-sync://v1/ 开头）。"
+        }
+    }
+
+    val status = model.vaultSyncStatus
+    val busy = model.vaultSyncBusy
+
+    EditorDialog(
+        onDismissRequest = { if (!busy) dismiss() },
+        title = "多端加密同步",
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "跨 Mac / Windows / Android 同步 API 配置、Key 与路由编排。本地 AES-256-GCM 加密，远端仅存密文。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                if (status.connected) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                if (status.provider == "github_gist") "@${status.githubLogin} · GitHub 私有 Gist"
+                                else "WebDAV · ${status.webdavUrl}",
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                "本机 ${model.profiles.size} 个配置 · 保留 ${status.syncedRouteCount} 个路由方案",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (status.lastSyncSummary.isNotBlank()) {
+                                Text(status.lastSyncSummary, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+
+                    Button(
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            errorMsg = ""; feedbackMsg = ""
+                            model.runVaultSync(VaultSyncDirection.MERGE) { res ->
+                                res.onSuccess { feedbackMsg = it }.onFailure { errorMsg = it.message.orEmpty() }
+                            }
+                        },
+                    ) { Text(if (busy) "正在同步…" else "立即同步（智能合并）") }
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f),
+                            onClick = { confirmOverwrite = VaultSyncDirection.PUSH },
+                        ) { Text("推送覆盖") }
+                        OutlinedButton(
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f),
+                            onClick = { confirmOverwrite = VaultSyncDirection.PULL },
+                        ) { Text("拉取覆盖") }
+                    }
+
+                    HorizontalDivider()
+                    Text("同步到其他设备", style = MaterialTheme.typography.labelLarge)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(includePassInExport, { includePassInExport = it; exportedCode = "" })
+                        Text("同步码包含口令（免手动输入，请勿外泄）", style = MaterialTheme.typography.bodySmall)
+                    }
+                    OutlinedButton(
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            errorMsg = ""
+                            model.makeVaultPairingCode(includePassInExport)
+                                .onSuccess { code ->
+                                    exportedCode = code
+                                    clipboard.setText(AnnotatedString(code))
+                                    feedbackMsg = "已生成并复制同步码，可在 Mac / Windows 粘贴接入。"
+                                }
+                                .onFailure { errorMsg = it.message.orEmpty() }
+                        },
+                    ) { Text("生成并复制同步码") }
+                    if (exportedCode.isNotEmpty()) {
+                        Text(
+                            exportedCode,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TextButton(
+                        enabled = !busy,
+                        onClick = {
+                            model.disconnectVaultSync()
+                            exportedCode = ""
+                            errorMsg = ""
+                            feedbackMsg = "已退出多端同步，本机配置与 Key 完整保留。"
+                        },
+                    ) { Text("退出多端同步", color = MaterialTheme.colorScheme.error) }
+                } else {
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(selected = tab == 0, onClick = { tab = 0; errorMsg = "" }, label = { Text("扫码 / 同步码") })
+                        FilterChip(selected = tab == 1, onClick = { tab = 1; errorMsg = "" }, label = { Text("GitHub 登录") })
+                        FilterChip(selected = tab == 2, onClick = { tab = 2; errorMsg = "" }, label = { Text("WebDAV") })
+                    }
+
+                    when (tab) {
+                        0 -> {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilledTonalButton(
+                                    enabled = !busy,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        val opts = ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                            .setPrompt("扫描 Mac 或 Windows 多端同步二维码")
+                                            .setBeepEnabled(false).setBarcodeImageEnabled(false)
+                                        runCatching { scanner.launch(opts) }.onFailure { errorMsg = "无法打开相机，请粘贴同步码。" }
+                                    },
+                                ) { Text("扫描电脑二维码") }
+                                OutlinedButton(
+                                    enabled = !busy,
+                                    onClick = {
+                                        val pasted = clipboard.getText()?.text?.trim().orEmpty()
+                                        if (pasted.startsWith(VAULT_PAIRING_PREFIX)) {
+                                            pairingCode = pasted; errorMsg = ""
+                                        } else {
+                                            errorMsg = "剪贴板中没有有效的 awb-sync://v1/ 同步码。"
+                                        }
+                                    },
+                                ) { Text("粘贴") }
+                            }
+                            OutlinedTextField(
+                                pairingCode,
+                                { pairingCode = it; errorMsg = "" },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text("同步码（awb-sync://v1/...）") },
+                                maxLines = 3,
+                            )
+                            OutlinedTextField(
+                                pairingPass,
+                                { pairingPass = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text("同步口令（若同步码已包含可留空）") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                            )
+                        }
+                        1 -> {
+                            OutlinedButton(
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    val url = "https://github.com/settings/tokens/new?description=Agent%20Workbench%20Sync&scopes=gist"
+                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                                        .onFailure { errorMsg = "无法打开浏览器，请手动访问 GitHub 创建 gist Token。" }
+                                },
+                            ) { Text("去 GitHub 创建 gist 专用 Token") }
+                            OutlinedTextField(
+                                ghToken,
+                                { ghToken = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text("GitHub Token（仅需 gist 权限）") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                            )
+                            OutlinedTextField(
+                                passphrase,
+                                { passphrase = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text("端到端同步口令（至少 6 位）") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                            )
+                        }
+                        else -> {
+                            OutlinedTextField(
+                                davUrl,
+                                { davUrl = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text("WebDAV / HTTPS 文件地址") },
+                                placeholder = { Text("https://.../agent-workbench-vault.json") },
+                                singleLine = true,
+                            )
+                            OutlinedTextField(
+                                davUser,
+                                { davUser = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text("用户名（可选，留空用 Bearer）") },
+                                singleLine = true,
+                            )
+                            OutlinedTextField(
+                                davPass,
+                                { davPass = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text("密码 / Bearer Token（可选）") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(allowLan, { allowLan = it })
+                                Text("允许可信局域网 HTTP（数据仍端到端加密）", style = MaterialTheme.typography.bodySmall)
+                            }
+                            OutlinedTextField(
+                                passphrase,
+                                { passphrase = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text("端到端同步口令（至少 6 位）") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                            )
+                        }
+                    }
+                }
+
+                if (errorMsg.isNotEmpty()) Text(errorMsg, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                if (feedbackMsg.isNotEmpty()) Text(feedbackMsg, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            if (!status.connected) {
+                val canSubmit = !busy && when (tab) {
+                    0 -> pairingCode.trim().isNotEmpty()
+                    1 -> ghToken.trim().isNotEmpty() && passphrase.trim().length >= 6
+                    else -> davUrl.trim().isNotEmpty() && passphrase.trim().length >= 6
+                }
+                TextButton(enabled = canSubmit, onClick = {
+                    errorMsg = ""; feedbackMsg = ""
+                    val handle: (Result<String>) -> Unit = { res ->
+                        res.onSuccess { msg ->
+                            feedbackMsg = msg
+                            ghToken = ""; davPass = ""; passphrase = ""; pairingPass = ""; pairingCode = ""
+                        }.onFailure { errorMsg = it.message.orEmpty() }
+                    }
+                    when (tab) {
+                        0 -> model.applyVaultPairingCode(pairingCode, pairingPass, handle)
+                        1 -> model.connectVaultSyncGitHub(ghToken, passphrase, "", handle)
+                        else -> model.connectVaultSyncWebDav(davUrl, davUser, davPass, passphrase, allowLan, handle)
+                    }
+                }) { Text(if (busy) "正在同步…" else if (tab == 0) "接入并同步" else "登录并同步") }
+            }
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = dismiss) { Text(if (status.connected) "完成" else "取消") } },
+    )
+
+    confirmOverwrite?.let { dir ->
+        AlertDialog(
+            onDismissRequest = { confirmOverwrite = null },
+            title = { Text(if (dir == VaultSyncDirection.PULL) "确认拉取覆盖本机？" else "确认推送覆盖远端？") },
+            text = {
+                Text(
+                    if (dir == VaultSyncDirection.PULL) "远端保险库将替换这部手机的调用配置与同步路由。"
+                    else "这部手机的配置将直接覆盖远端加密保险库。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmOverwrite = null; errorMsg = ""; feedbackMsg = ""
+                    model.runVaultSync(dir) { res ->
+                        res.onSuccess { feedbackMsg = it }.onFailure { errorMsg = it.message.orEmpty() }
+                    }
+                }) { Text("确认", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmOverwrite = null }) { Text("取消") } },
+        )
+    }
 }
 
 // Size the dialog against its own window's IME insets. Only the form scrolls.

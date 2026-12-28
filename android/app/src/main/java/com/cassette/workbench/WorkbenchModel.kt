@@ -1150,6 +1150,8 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
     private var bridgeIssue = ""
     private val terminalBridgeRetryAt = mutableMapOf<Int, Long>()
     var profiles by mutableStateOf(store.profiles()); private set
+    var vaultSyncStatus by mutableStateOf(buildVaultSyncStatus()); private set
+    var vaultSyncBusy by mutableStateOf(false); private set
     var sshTargets by mutableStateOf(store.sshTargets()); private set
     var options by mutableStateOf(store.options()); private set
     var showAgentPermissions by mutableStateOf(false)
@@ -1694,6 +1696,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                     try {
                         val next = profiles + created
                         store.saveProfiles(next); profiles = next
+                        runCatching { store.noteProfileSyncChanged(created.id) }
                         updateOptions(options.copy(profileId = created.id, model = models.firstOrNull().orEmpty()))
                         notice = "配置已保存；" + (catalogNotice.ifBlank { if (models.isEmpty()) "模型列表为空，请手动填写模型 ID" else "读取到 ${models.size} 个模型" })
                         done()
@@ -1722,6 +1725,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                 if (saved) {
                     profiles = profiles.map { if (it.id == profile.id) it.copy(effortLevels = emptyMap()) else it }
                     runCatching { store.saveProfiles(profiles) }.onFailure { error = "请刷新模型列表以更新推理档位" }
+                    runCatching { store.noteProfileSyncChanged(profile.id) }
                     notice = "调用 Key 已更换，已运行终端不受影响。"; done()
                 }
                 else error = "无法保存加密密钥"
@@ -1748,6 +1752,7 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
                         val updated = current.copy(name = name.trim(), gateway = gateway, modelCatalogUrl = catalogUrl, models = catalog.models, allowInsecureLan = allowInsecureLan, effortLevels = catalog.efforts)
                         val next = profiles.map { if(it.id == id) updated else it }
                         store.saveProfiles(next); profiles = next
+                        runCatching { store.noteProfileSyncChanged(id) }
                         notice = "连接设置已保存；已运行终端保留原配置。" + catalogNotice
                         done()
                     } catch(cause: Exception) { error = safeError(cause) }
@@ -1761,7 +1766,336 @@ class WorkbenchModel(application: Application) : AndroidViewModel(application) {
         val next = profiles.filterNot { it.id == id }
         runCatching { store.saveProfiles(next) }.onFailure { error = "无法删除调用配置"; return }
         profiles = next; store.removeSecret(id)
+        runCatching { store.noteProfileSyncDeleted(id) }
         if (options.profileId == id) updateOptions(options.copy(profileId = next.firstOrNull()?.id.orEmpty(), model = ""))
+    }
+
+    private fun buildVaultSyncStatus(): VaultSyncStatus {
+        val s = store.vaultSyncSettings()
+        val connected = when (s.provider) {
+            "github_gist" -> s.githubLogin.isNotBlank() && store.hasSecret(VAULT_SECRET_GITHUB_TOKEN)
+            "webdav" -> s.webdavUrl.isNotBlank()
+            else -> false
+        }
+        return VaultSyncStatus(
+            connected = connected,
+            provider = s.provider,
+            githubLogin = s.githubLogin,
+            gistId = s.gistId,
+            webdavUrl = s.webdavUrl,
+            webdavUser = s.webdavUser,
+            allowInsecureLan = s.allowInsecureLan,
+            hasPassphrase = store.hasSecret(VAULT_SECRET_PASSPHRASE),
+            lastSyncedAt = s.lastSyncedAt,
+            lastSyncSummary = s.lastSyncSummary,
+            syncedRouteCount = store.syncedRoutes().size,
+        )
+    }
+
+    private fun collectLocalVaultPayload(settings: VaultSyncSettings): VaultPayload {
+        val now = System.currentTimeMillis() / 1000L
+        val localProfiles = store.profiles().map { p ->
+            SyncedProfile(
+                id = p.id,
+                name = p.name,
+                gateway = p.gateway,
+                modelCatalogUrl = p.modelCatalogUrl,
+                apiKey = store.optionalSecret(p.id).orEmpty(),
+                updatedAt = settings.profileTimestamps[p.id] ?: now,
+            )
+        }
+        val localRoutes = store.syncedRoutes().map { r ->
+            val copy = JSONObject(r.toString())
+            val id = copy.optString("id")
+            if (copy.optLong("updated_at", 0L) == 0L && id.isNotEmpty()) {
+                copy.put("updated_at", settings.routeTimestamps[id] ?: now)
+            }
+            copy
+        }
+        return VaultPayload(
+            schema = 1,
+            updatedAt = now,
+            profiles = localProfiles,
+            routes = localRoutes,
+            deletedProfiles = settings.deletedProfiles,
+            deletedRoutes = settings.deletedRoutes,
+        )
+    }
+
+    private fun applyMergedVaultPayload(merged: VaultPayload, settings: VaultSyncSettings): Pair<List<KeyProfile>, VaultSyncSettings> {
+        val now = System.currentTimeMillis() / 1000L
+        val existingById = store.profiles().associateBy { it.id }
+        val nextProfiles = mutableListOf<KeyProfile>()
+        val nextProfileTs = linkedMapOf<String, Long>()
+        val keptIds = mutableSetOf<String>()
+
+        for (sp in merged.profiles) {
+            val cleanId = sp.id.trim()
+            val cleanName = sp.name.trim()
+            if (cleanId.isEmpty() || cleanName.isEmpty()) continue
+            val allowLan = existingById[cleanId]?.allowInsecureLan ?: sp.gateway.startsWith("http://")
+            val gateway = runCatching { GatewayPolicy.normalize(sp.gateway, allowLan) }.getOrNull() ?: continue
+            val catalogUrl = runCatching { GatewayPolicy.normalizeCatalogUrl(sp.modelCatalogUrl, allowLan) }.getOrDefault("")
+            if (sp.apiKey.trim().isNotEmpty()) {
+                store.saveSecret(cleanId, sp.apiKey.trim())
+            } else if (!store.hasSecret(cleanId)) {
+                continue
+            }
+            val prev = existingById[cleanId]
+            val kept = KeyProfile(
+                id = cleanId,
+                name = cleanName.take(80),
+                gateway = gateway,
+                models = if (prev != null && prev.gateway == gateway) prev.models else emptyList(),
+                favorites = prev?.favorites ?: emptySet(),
+                allowInsecureLan = allowLan,
+                modelCatalogUrl = catalogUrl,
+                effortLevels = if (prev != null && prev.gateway == gateway) prev.effortLevels else emptyMap(),
+            )
+            nextProfiles += kept
+            nextProfileTs[cleanId] = if (sp.updatedAt > 0L) sp.updatedAt else now
+            keptIds += cleanId
+        }
+
+        store.saveProfiles(nextProfiles)
+        existingById.keys.filter { it !in keptIds }.forEach { store.removeSecret(it) }
+
+        val nextRouteTs = linkedMapOf<String, Long>()
+        merged.routes.forEach { r ->
+            val id = r.optString("id").trim()
+            if (id.isNotEmpty()) nextRouteTs[id] = r.optLong("updated_at", now).takeIf { it > 0L } ?: now
+        }
+        store.saveSyncedRoutes(merged.routes)
+
+        val updatedSettings = settings.copy(
+            profileTimestamps = nextProfileTs,
+            routeTimestamps = nextRouteTs,
+            deletedProfiles = merged.deletedProfiles,
+            deletedRoutes = merged.deletedRoutes,
+        )
+        return nextProfiles to updatedSettings
+    }
+
+    private fun executeVaultSyncWorker(direction: VaultSyncDirection, passphraseOverride: String?): Pair<List<KeyProfile>, String> {
+        var settings = store.vaultSyncSettings()
+        val pass = passphraseOverride?.trim()?.takeIf(String::isNotEmpty)
+            ?: store.optionalSecret(VAULT_SECRET_PASSPHRASE)
+            ?: error("请先输入端到端同步口令")
+
+        val local = collectLocalVaultPayload(settings)
+        val remoteEnvelope = when (settings.provider) {
+            "github_gist" -> {
+                val token = store.optionalSecret(VAULT_SECRET_GITHUB_TOKEN)
+                    ?: error("未找到 GitHub 登录凭据，请重新登录")
+                val (discoveredId, env) = VaultTransport.githubPull(token, settings.gistId.takeIf(String::isNotBlank))
+                if (!discoveredId.isNullOrBlank()) settings = settings.copy(gistId = discoveredId)
+                env
+            }
+            "webdav" -> {
+                val pwd = store.optionalSecret(VAULT_SECRET_WEBDAV_PASSWORD).orEmpty()
+                VaultTransport.webdavPull(settings.webdavUrl, settings.webdavUser, pwd, settings.allowInsecureLan)
+            }
+            else -> error("尚未配置多端同步，请先扫码、登录 GitHub 或配置 WebDAV")
+        }
+
+        val remotePayload = when {
+            remoteEnvelope != null -> VaultCrypto.decryptPayload(remoteEnvelope, pass)
+            direction == VaultSyncDirection.PULL -> error("远端保险库为空，尚未推送过配置")
+            else -> VaultPayload()
+        }
+
+        val (merged, summary) = VaultMerger.merge(local, remotePayload, direction)
+        val (nextProfiles, nextSettings0) = applyMergedVaultPayload(merged, settings)
+        var nextSettings = nextSettings0
+
+        if (direction != VaultSyncDirection.PULL) {
+            val deviceLabel = android.os.Build.MODEL?.takeIf(String::isNotBlank) ?: "Android"
+            val encrypted = VaultCrypto.encryptPayload(merged, pass, deviceLabel)
+            when (nextSettings.provider) {
+                "github_gist" -> {
+                    val token = store.optionalSecret(VAULT_SECRET_GITHUB_TOKEN) ?: error("未找到 GitHub 登录凭据")
+                    val gistId = VaultTransport.githubPush(token, nextSettings.gistId.takeIf(String::isNotBlank), encrypted)
+                    nextSettings = nextSettings.copy(gistId = gistId)
+                }
+                "webdav" -> {
+                    val pwd = store.optionalSecret(VAULT_SECRET_WEBDAV_PASSWORD).orEmpty()
+                    VaultTransport.webdavPush(nextSettings.webdavUrl, nextSettings.webdavUser, pwd, nextSettings.allowInsecureLan, encrypted)
+                }
+            }
+        }
+
+        val msg = summary.formatZh(direction)
+        nextSettings = nextSettings.copy(
+            lastSyncedAt = System.currentTimeMillis() / 1000L,
+            lastSyncSummary = msg,
+        )
+        store.saveVaultSyncSettings(nextSettings)
+        return nextProfiles to msg
+    }
+
+    fun connectVaultSyncGitHub(token: String, passphrase: String, gistId: String = "", onDone: (Result<String>) -> Unit) {
+        if (vaultSyncBusy) return
+        val cleanToken = token.trim()
+        val cleanPass = passphrase.trim()
+        if (cleanPass.length < 6) {
+            onDone(Result.failure(IllegalArgumentException("端到端同步口令至少需要 6 位字符，用于本地加密 API Key")))
+            return
+        }
+        vaultSyncBusy = true
+        worker.execute {
+            try {
+                val login = VaultTransport.verifyGitHubToken(cleanToken)
+                val nextSettings = store.vaultSyncSettings().copy(
+                    provider = "github_gist",
+                    githubLogin = login,
+                    gistId = gistId.trim(),
+                )
+                store.saveSecret(VAULT_SECRET_GITHUB_TOKEN, cleanToken)
+                store.saveSecret(VAULT_SECRET_PASSPHRASE, cleanPass)
+                store.saveVaultSyncSettings(nextSettings)
+                val (nextProfiles, msg) = executeVaultSyncWorker(VaultSyncDirection.MERGE, cleanPass)
+                main.post {
+                    profiles = nextProfiles
+                    if (options.profileId.isBlank() || profiles.none { it.id == options.profileId }) {
+                        updateOptions(options.copy(profileId = profiles.firstOrNull()?.id.orEmpty()))
+                    }
+                    vaultSyncStatus = buildVaultSyncStatus()
+                    vaultSyncBusy = false
+                    notice = msg
+                    onDone(Result.success(msg))
+                }
+            } catch (cause: Exception) {
+                main.post {
+                    vaultSyncStatus = buildVaultSyncStatus()
+                    vaultSyncBusy = false
+                    onDone(Result.failure(IllegalStateException(safeError(cause))))
+                }
+            }
+        }
+    }
+
+    fun connectVaultSyncWebDav(url: String, username: String, password: String, passphrase: String, allowInsecureLan: Boolean, onDone: (Result<String>) -> Unit) {
+        if (vaultSyncBusy) return
+        val cleanPass = passphrase.trim()
+        if (cleanPass.length < 6) {
+            onDone(Result.failure(IllegalArgumentException("端到端同步口令至少需要 6 位字符，用于本地加密 API Key")))
+            return
+        }
+        vaultSyncBusy = true
+        worker.execute {
+            try {
+                val validUrl = VaultTransport.validateWebDavUrl(url, allowInsecureLan)
+                val nextSettings = store.vaultSyncSettings().copy(
+                    provider = "webdav",
+                    webdavUrl = validUrl,
+                    webdavUser = username.trim(),
+                    allowInsecureLan = allowInsecureLan,
+                )
+                if (password.trim().isNotEmpty()) store.saveSecret(VAULT_SECRET_WEBDAV_PASSWORD, password.trim())
+                else store.removeSecret(VAULT_SECRET_WEBDAV_PASSWORD)
+                store.saveSecret(VAULT_SECRET_PASSPHRASE, cleanPass)
+                store.saveVaultSyncSettings(nextSettings)
+                val (nextProfiles, msg) = executeVaultSyncWorker(VaultSyncDirection.MERGE, cleanPass)
+                main.post {
+                    profiles = nextProfiles
+                    if (options.profileId.isBlank() || profiles.none { it.id == options.profileId }) {
+                        updateOptions(options.copy(profileId = profiles.firstOrNull()?.id.orEmpty()))
+                    }
+                    vaultSyncStatus = buildVaultSyncStatus()
+                    vaultSyncBusy = false
+                    notice = msg
+                    onDone(Result.success(msg))
+                }
+            } catch (cause: Exception) {
+                main.post {
+                    vaultSyncStatus = buildVaultSyncStatus()
+                    vaultSyncBusy = false
+                    onDone(Result.failure(IllegalStateException(safeError(cause))))
+                }
+            }
+        }
+    }
+
+    fun applyVaultPairingCode(code: String, passphrase: String, onDone: (Result<String>) -> Unit) {
+        val bundle = runCatching { VaultCrypto.decodePairingCode(code) }.getOrElse {
+            onDone(Result.failure(IllegalArgumentException((it as? Exception)?.let(::safeError) ?: "同步码无效")))
+            return
+        }
+        val effectivePass = passphrase.trim().ifEmpty { bundle.passphrase.trim() }
+        if (effectivePass.length < 6) {
+            onDone(Result.failure(IllegalArgumentException("该同步码未包含口令，请同时输入你的端到端同步口令")))
+            return
+        }
+        when (bundle.provider) {
+            "github_gist" -> connectVaultSyncGitHub(bundle.githubToken, effectivePass, bundle.gistId, onDone)
+            "webdav" -> connectVaultSyncWebDav(bundle.webdavUrl, bundle.webdavUser, bundle.webdavPassword, effectivePass, bundle.allowInsecureLan, onDone)
+            else -> onDone(Result.failure(IllegalArgumentException("不支持的同步后端")))
+        }
+    }
+
+    fun runVaultSync(direction: VaultSyncDirection, onDone: (Result<String>) -> Unit) {
+        if (vaultSyncBusy) return
+        vaultSyncBusy = true
+        worker.execute {
+            try {
+                val (nextProfiles, msg) = executeVaultSyncWorker(direction, null)
+                main.post {
+                    profiles = nextProfiles
+                    if (options.profileId.isBlank() || profiles.none { it.id == options.profileId }) {
+                        updateOptions(options.copy(profileId = profiles.firstOrNull()?.id.orEmpty()))
+                    }
+                    vaultSyncStatus = buildVaultSyncStatus()
+                    vaultSyncBusy = false
+                    notice = msg
+                    onDone(Result.success(msg))
+                }
+            } catch (cause: Exception) {
+                main.post {
+                    vaultSyncBusy = false
+                    onDone(Result.failure(IllegalStateException(safeError(cause))))
+                }
+            }
+        }
+    }
+
+    fun disconnectVaultSync() {
+        val next = store.vaultSyncSettings().copy(
+            provider = "",
+            githubLogin = "",
+            gistId = "",
+            webdavUrl = "",
+            webdavUser = "",
+            allowInsecureLan = false,
+            lastSyncSummary = "已退出多端同步（本机配置与 Key 完整保留）",
+        )
+        store.removeSecret(VAULT_SECRET_GITHUB_TOKEN)
+        store.removeSecret(VAULT_SECRET_WEBDAV_PASSWORD)
+        store.removeSecret(VAULT_SECRET_PASSPHRASE)
+        runCatching { store.saveVaultSyncSettings(next) }
+        vaultSyncStatus = buildVaultSyncStatus()
+        notice = next.lastSyncSummary
+    }
+
+    fun makeVaultPairingCode(includePassphrase: Boolean): Result<String> = runCatching {
+        val s = store.vaultSyncSettings()
+        val pass = if (includePassphrase) store.optionalSecret(VAULT_SECRET_PASSPHRASE).orEmpty() else ""
+        val bundle = when (s.provider) {
+            "github_gist" -> {
+                val token = store.optionalSecret(VAULT_SECRET_GITHUB_TOKEN) ?: error("尚未登录 GitHub 同步")
+                VaultPairingBundle(v = 1, provider = "github_gist", githubToken = token, gistId = s.gistId, passphrase = pass)
+            }
+            "webdav" -> VaultPairingBundle(
+                v = 1,
+                provider = "webdav",
+                webdavUrl = s.webdavUrl,
+                webdavUser = s.webdavUser,
+                webdavPassword = store.optionalSecret(VAULT_SECRET_WEBDAV_PASSWORD).orEmpty(),
+                allowInsecureLan = s.allowInsecureLan,
+                passphrase = pass,
+            )
+            else -> error("尚未启用多端同步")
+        }
+        VaultCrypto.encodePairingCode(bundle)
     }
 
     fun favorite(model: String) {

@@ -141,6 +141,43 @@ class ProfileStore(context: Context) {
     }
 
     fun removeSecret(id: String) { secrets.edit().remove(id).apply() }
+    fun hasSecret(id: String): Boolean = !secrets.getString(id, null).isNullOrBlank()
+    fun optionalSecret(id: String): String? = if (!hasSecret(id)) null else runCatching { secret(id) }.getOrNull()
+
+    fun vaultSyncSettings(): VaultSyncSettings = runCatching {
+        VaultSyncSettings.fromJson(JSONObject(prefs.getString("vault_sync_settings", "{}") ?: "{}"))
+    }.getOrDefault(VaultSyncSettings())
+
+    fun saveVaultSyncSettings(settings: VaultSyncSettings) {
+        check(prefs.edit().putString("vault_sync_settings", settings.toJson().toString()).commit()) { "无法保存同步设置" }
+    }
+
+    fun syncedRoutes(): List<JSONObject> = runCatching {
+        val arr = JSONArray(prefs.getString("vault_synced_routes", "[]") ?: "[]")
+        (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let { obj -> JSONObject(obj.toString()) } }
+    }.getOrDefault(emptyList())
+
+    fun saveSyncedRoutes(routes: List<JSONObject>) {
+        check(prefs.edit().putString("vault_synced_routes", JSONArray(routes).toString()).commit()) { "无法保存路由同步缓存" }
+    }
+
+    fun noteProfileSyncChanged(id: String) {
+        val current = vaultSyncSettings()
+        val now = System.currentTimeMillis() / 1000L
+        saveVaultSyncSettings(current.copy(
+            profileTimestamps = current.profileTimestamps + (id to now),
+            deletedProfiles = current.deletedProfiles - id,
+        ))
+    }
+
+    fun noteProfileSyncDeleted(id: String) {
+        val current = vaultSyncSettings()
+        val now = System.currentTimeMillis() / 1000L
+        saveVaultSyncSettings(current.copy(
+            profileTimestamps = current.profileTimestamps - id,
+            deletedProfiles = current.deletedProfiles + (id to now),
+        ))
+    }
     fun runtimeEnvironment() = prefs.getString("runtime_environment", "debian").orEmpty().takeIf { it in listOf("debian", "vm") } ?: "debian"
     fun saveRuntimeEnvironment(value: String) { prefs.edit().putString("runtime_environment", value).apply() }
     fun agyProtocol(profile: String) = prefs.getString("agy.protocol.$profile", "openai") ?: "openai"

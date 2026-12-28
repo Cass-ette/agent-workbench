@@ -793,6 +793,9 @@ final class ManagerModel: ObservableObject {
     @Published var routes: [RouteConfig] = []
     @Published var isRouteComposerPresented = false
     @Published var editingRouteID: String? = nil
+    @Published var isVaultSyncPresented = false
+    @Published private(set) var vaultSyncStatus = VaultSyncStatusSnapshot()
+    private let vaultSyncStore = VaultSyncStore()
     @Published var routeRuntimeStatus = RouteRuntimeStatus()
     private let routeProxy = RouteProxyController()
     private var routeStatusTask: Task<Void, Never>?
@@ -1269,6 +1272,7 @@ final class ManagerModel: ObservableObject {
         }
         try? await ensureRouteProxyRunning()
         await routeProxy.reload()
+        vaultSyncStore.noteRouteChanged(saved.id)
         statusMessage = "已保存路由方案「\(saved.name)」。"
         isStatusError = false
         return saved
@@ -1280,6 +1284,7 @@ final class ManagerModel: ObservableObject {
             _ = try await backend.run(["route-delete", "--profile-id", routeID])
             routes.removeAll { $0.id == routeID }
             await routeProxy.reload()
+            vaultSyncStore.noteRouteDeleted(routeID)
             if selectedProfileID == routeID {
                 if let first = profiles.first {
                     await selectProfile(first)
@@ -1750,6 +1755,9 @@ final class ManagerModel: ObservableObject {
             if let profileID, let index = profiles.firstIndex(where: { $0.id == profileID }) {
                 profiles[index] = KeyProfile(id: profileID, name: saved.name ?? profiles[index].name,
                                              gateway: value, model_catalog_url: saved.model_catalog_url)
+                if profileID != "free" {
+                    vaultSyncStore.noteProfileChanged(profileID)
+                }
             }
             let catalog = saved.model_catalog_url ?? ""
             let cached = modelCatalog.entry(profile: profileID ?? "", gateway: value, catalogURL: catalog)
@@ -1795,6 +1803,7 @@ final class ManagerModel: ObservableObject {
             gateway = state.gateway
             profiles = state.profiles
             routes = state.routes ?? []
+            vaultSyncStatus = vaultSyncStore.status()
             if !routes.isEmpty {
                 Task { try? await ensureRouteProxyRunning() }
             }
@@ -1979,6 +1988,7 @@ final class ManagerModel: ObservableObject {
             let payload = try JSONSerialization.data(withJSONObject: ["name": name, "key": key, "gateway": profileGateway, "read_models": readModels, "model_catalog_url": modelCatalogURL])
             let data = try await backend.run(["add-profile-stdin"], stdin: payload)
             let added = try JSONDecoder().decode(AddedProfile.self, from: data)
+            vaultSyncStore.noteProfileChanged(added.id)
             try await refreshProfiles()
             selectedProfileID = added.id
             gateway = added.gateway
@@ -2012,6 +2022,7 @@ final class ManagerModel: ObservableObject {
             guard result.removed, result.id == profile.id else {
                 throw BackendError(message: "本机没有确认删除这把 Key。")
             }
+            vaultSyncStore.noteProfileDeleted(profile.id)
             try await refreshProfiles()
             let prefixes = ClientKind.allCases.map { "\($0.rawValue)|\(profile.id)|" }
             favoriteKeys = favoriteKeys.filter { key in !prefixes.contains(where: key.hasPrefix) }
@@ -2043,6 +2054,283 @@ final class ManagerModel: ObservableObject {
         profiles = state.profiles
         routes = state.routes ?? routes
         workspaces = state.workspaces
+    }
+
+    // MARK: - Multi-Device E2EE Vault Sync
+
+    private struct LocalVaultSnapshot: Codable {
+        var profiles: [SyncedProfile]
+        var routes: [SyncedRoute]
+    }
+
+    private func exportLocalVaultPayload(settings: VaultSyncSettings) async throws -> VaultPayload {
+        guard let backend else { throw VaultSyncError(message: "本机后端尚未就绪。") }
+        let data = try await backend.run(["vault-snapshot-export"])
+        let raw = try JSONDecoder().decode(LocalVaultSnapshot.self, from: data)
+        let now = Int(Date().timeIntervalSince1970)
+        let profiles = raw.profiles.map { item -> SyncedProfile in
+            var copy = item
+            copy.updated_at = settings.profile_timestamps[item.id] ?? now
+            return copy
+        }
+        let routes = raw.routes.map { item -> SyncedRoute in
+            var copy = item
+            copy.updated_at = settings.route_timestamps[item.id] ?? now
+            return copy
+        }
+        return VaultPayload(
+            schema: 1,
+            updated_at: now,
+            profiles: profiles,
+            routes: routes,
+            deleted_profiles: settings.deleted_profiles,
+            deleted_routes: settings.deleted_routes
+        )
+    }
+
+    private func applyMergedVaultPayload(_ merged: VaultPayload, settings: inout VaultSyncSettings) async throws {
+        guard let backend else { throw VaultSyncError(message: "本机后端尚未就绪。") }
+        let snapshot = LocalVaultSnapshot(profiles: merged.profiles, routes: merged.routes)
+        let input = try JSONEncoder().encode(snapshot)
+        _ = try await backend.run(["vault-snapshot-apply-stdin"], stdin: input)
+
+        let now = Int(Date().timeIntervalSince1970)
+        settings.profile_timestamps = Dictionary(uniqueKeysWithValues: merged.profiles.map {
+            ($0.id, $0.updated_at > 0 ? $0.updated_at : now)
+        })
+        settings.route_timestamps = Dictionary(uniqueKeysWithValues: merged.routes.map {
+            ($0.id, $0.updated_at > 0 ? $0.updated_at : now)
+        })
+        settings.deleted_profiles = merged.deleted_profiles
+        settings.deleted_routes = merged.deleted_routes
+
+        try await refreshProfiles()
+        if !routes.isEmpty {
+            try? await ensureRouteProxyRunning()
+            await routeProxy.reload()
+        }
+        if !selectedProfileID.isEmpty && profileOrRoute(id: selectedProfileID) == nil {
+            selectedProfileID = profiles.first?.id ?? ""
+        } else if selectedProfileID.isEmpty, let first = profiles.first {
+            selectedProfileID = first.id
+        }
+    }
+
+    func connectVaultSyncGitHub(token: String, passphrase: String, gistId: String = "") async throws -> String {
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPass = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanPass.count >= 6 else {
+            throw VaultSyncError(message: "端到端同步口令至少需要 6 位字符，用于本地加密 API Key")
+        }
+        let login = try await VaultTransport.verifyGitHubToken(token: cleanToken)
+        var settings = vaultSyncStore.loadSettings()
+        settings.provider = "github_gist"
+        settings.github_login = login
+        settings.gist_id = gistId.trimmingCharacters(in: .whitespacesAndNewlines)
+        try vaultSyncStore.writeSecret("github_token", value: cleanToken)
+        try vaultSyncStore.writeSecret("passphrase", value: cleanPass)
+        try vaultSyncStore.saveSettings(settings)
+        vaultSyncStatus = vaultSyncStore.status()
+        return try await runVaultSync(direction: .merge, passphraseOverride: cleanPass)
+    }
+
+    func connectVaultSyncWebDav(url: String, username: String, password: String, passphrase: String, allowInsecureLan: Bool) async throws -> String {
+        let cleanPass = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanPass.count >= 6 else {
+            throw VaultSyncError(message: "端到端同步口令至少需要 6 位字符，用于本地加密 API Key")
+        }
+        let validUrl = try VaultTransport.validateWebDavURL(url, allowInsecureLan: allowInsecureLan)
+        var settings = vaultSyncStore.loadSettings()
+        settings.provider = "webdav"
+        settings.webdav_url = validUrl.absoluteString
+        settings.webdav_user = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        settings.allow_insecure_lan = allowInsecureLan
+        try vaultSyncStore.writeSecret("webdav_password", value: password)
+        try vaultSyncStore.writeSecret("passphrase", value: cleanPass)
+        try vaultSyncStore.saveSettings(settings)
+        vaultSyncStatus = vaultSyncStore.status()
+        return try await runVaultSync(direction: .merge, passphraseOverride: cleanPass)
+    }
+
+    func runVaultSync(direction: VaultSyncDirection, passphraseOverride: String? = nil) async throws -> String {
+        var settings = vaultSyncStore.loadSettings()
+        let pass = passphraseOverride?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? vaultSyncStore.readSecret("passphrase")
+        guard let pass else {
+            throw VaultSyncError(message: "请先输入端到端同步口令")
+        }
+        let local = try await exportLocalVaultPayload(settings: settings)
+        let remoteEnvelope: VaultEnvelope?
+        switch settings.provider {
+        case "github_gist":
+            guard let token = vaultSyncStore.readSecret("github_token") else {
+                throw VaultSyncError(message: "未找到 GitHub 登录凭据，请重新登录")
+            }
+            let (discoveredId, env) = try await VaultTransport.githubPull(token: token, gistId: settings.gist_id)
+            if let discoveredId { settings.gist_id = discoveredId }
+            remoteEnvelope = env
+        case "webdav":
+            let password = vaultSyncStore.readSecret("webdav_password") ?? ""
+            remoteEnvelope = try await VaultTransport.webdavPull(
+                url: settings.webdav_url,
+                user: settings.webdav_user,
+                password: password,
+                allowInsecureLan: settings.allow_insecure_lan
+            )
+        default:
+            throw VaultSyncError(message: "尚未配置多端同步，请先登录 GitHub 或配置 WebDAV")
+        }
+
+        let remotePayload: VaultPayload
+        if let env = remoteEnvelope {
+            remotePayload = try VaultCrypto.decryptPayload(env, passphrase: pass)
+        } else if direction == .pull {
+            throw VaultSyncError(message: "远端保险库为空，尚未推送过配置")
+        } else {
+            remotePayload = VaultPayload()
+        }
+
+        let (merged, summary) = VaultMerger.merge(local: local, remote: remotePayload, direction: direction)
+        try await applyMergedVaultPayload(merged, settings: &settings)
+
+        if direction != .pull {
+            let encrypted = try VaultCrypto.encryptPayload(merged, passphrase: pass)
+            switch settings.provider {
+            case "github_gist":
+                guard let token = vaultSyncStore.readSecret("github_token") else {
+                    throw VaultSyncError(message: "未找到 GitHub 登录凭据")
+                }
+                settings.gist_id = try await VaultTransport.githubPush(
+                    token: token,
+                    gistId: settings.gist_id.nilIfEmpty,
+                    envelope: encrypted
+                )
+            case "webdav":
+                let password = vaultSyncStore.readSecret("webdav_password") ?? ""
+                try await VaultTransport.webdavPush(
+                    url: settings.webdav_url,
+                    user: settings.webdav_user,
+                    password: password,
+                    allowInsecureLan: settings.allow_insecure_lan,
+                    envelope: encrypted
+                )
+            default:
+                break
+            }
+        }
+
+        let message = summary.formattedZh(direction: direction)
+        settings.last_synced_at = Int(Date().timeIntervalSince1970)
+        settings.last_sync_summary = message
+        try vaultSyncStore.saveSettings(settings)
+        vaultSyncStatus = vaultSyncStore.status()
+        statusMessage = message
+        isStatusError = false
+        return message
+    }
+
+    func disconnectVaultSync() {
+        var settings = vaultSyncStore.loadSettings()
+        settings.provider = ""
+        settings.github_login = ""
+        settings.gist_id = ""
+        settings.webdav_url = ""
+        settings.webdav_user = ""
+        settings.allow_insecure_lan = false
+        settings.last_sync_summary = "已退出多端同步（本机配置与 Key 完整保留）"
+        vaultSyncStore.clearSecret("github_token")
+        vaultSyncStore.clearSecret("webdav_password")
+        vaultSyncStore.clearSecret("passphrase")
+        try? vaultSyncStore.saveSettings(settings)
+        vaultSyncStatus = vaultSyncStore.status()
+        statusMessage = settings.last_sync_summary
+        isStatusError = false
+    }
+
+    func makeVaultPairingCode(includePassphrase: Bool) throws -> String {
+        let settings = vaultSyncStore.loadSettings()
+        let pass = includePassphrase ? (vaultSyncStore.readSecret("passphrase") ?? "") : ""
+        let bundle: VaultPairingBundle
+        switch settings.provider {
+        case "github_gist":
+            guard let token = vaultSyncStore.readSecret("github_token") else {
+                throw VaultSyncError(message: "请先登录 GitHub 同步，再生成跨设备同步码")
+            }
+            bundle = VaultPairingBundle(
+                v: 1,
+                provider: "github_gist",
+                github_token: token,
+                gist_id: settings.gist_id,
+                passphrase: pass
+            )
+        case "webdav":
+            let password = vaultSyncStore.readSecret("webdav_password") ?? ""
+            bundle = VaultPairingBundle(
+                v: 1,
+                provider: "webdav",
+                webdav_url: settings.webdav_url,
+                webdav_user: settings.webdav_user,
+                webdav_password: password,
+                allow_insecure_lan: settings.allow_insecure_lan,
+                passphrase: pass
+            )
+        default:
+            throw VaultSyncError(message: "尚未启用多端同步")
+        }
+        return try VaultCrypto.encodePairingCode(bundle)
+    }
+
+    func applyVaultPairingCode(_ code: String, passphrase: String?) async throws -> String {
+        let bundle = try VaultCrypto.decodePairingCode(code)
+        let effectivePass = passphrase?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? bundle.passphrase.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        guard let effectivePass else {
+            throw VaultSyncError(message: "该同步码未包含口令，请同时输入你的端到端同步口令")
+        }
+        switch bundle.provider {
+        case "github_gist":
+            return try await connectVaultSyncGitHub(token: bundle.github_token, passphrase: effectivePass, gistId: bundle.gist_id)
+        case "webdav":
+            return try await connectVaultSyncWebDav(
+                url: bundle.webdav_url,
+                username: bundle.webdav_user,
+                password: bundle.webdav_password,
+                passphrase: effectivePass,
+                allowInsecureLan: bundle.allow_insecure_lan
+            )
+        default:
+            throw VaultSyncError(message: "不支持的同步后端")
+        }
+    }
+
+    func exportEncryptedVault(passphrase: String) async throws -> String {
+        let cleanPass = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanPass.count >= 6 else {
+            throw VaultSyncError(message: "导出备份口令至少需要 6 位字符")
+        }
+        let settings = vaultSyncStore.loadSettings()
+        let payload = try await exportLocalVaultPayload(settings: settings)
+        let env = try VaultCrypto.encryptPayload(payload, passphrase: cleanPass)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return String(data: try encoder.encode(env), encoding: .utf8) ?? "{}"
+    }
+
+    func importEncryptedVault(envelopeJSON: String, passphrase: String, direction: VaultSyncDirection) async throws -> String {
+        let cleanPass = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let env = try JSONDecoder().decode(VaultEnvelope.self, from: Data(envelopeJSON.trimmingCharacters(in: .whitespacesAndNewlines).utf8))
+        let remote = try VaultCrypto.decryptPayload(env, passphrase: cleanPass)
+        var settings = vaultSyncStore.loadSettings()
+        let local = try await exportLocalVaultPayload(settings: settings)
+        let (merged, summary) = VaultMerger.merge(local: local, remote: remote, direction: direction)
+        try await applyMergedVaultPayload(merged, settings: &settings)
+        let message = summary.formattedZh(direction: direction)
+        settings.last_sync_summary = message
+        try? vaultSyncStore.saveSettings(settings)
+        vaultSyncStatus = vaultSyncStore.status()
+        statusMessage = message
+        isStatusError = false
+        return message
     }
 
     func chooseWorkspace() {

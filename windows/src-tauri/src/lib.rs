@@ -13,6 +13,7 @@ mod relay;
 mod ssh;
 mod git_workspace;
 mod router;
+mod vault_sync;
 mod discovery;
 mod attachments;
 mod chat_attachments;
@@ -593,6 +594,9 @@ async fn add_profile(
         *config = original;
         return Err(error);
     }
+    if let Some(root) = state.config_path.parent() {
+        vault_sync::note_profile_changed(root, &profile.id);
+    }
     Ok(AddProfileResponse { profile, catalog })
 }
 
@@ -613,6 +617,7 @@ fn save_route(
     let root = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let saved = router::upsert_route(&root, route)?;
     state.router.sync_routes(router::load_routes(&root));
+    vault_sync::note_route_changed(&root, &saved.id);
     Ok(saved)
 }
 
@@ -625,6 +630,9 @@ fn delete_route(
     let root = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let deleted = router::delete_route(&root, &route_id)?;
     state.router.sync_routes(router::load_routes(&root));
+    if deleted {
+        vault_sync::note_route_deleted(&root, &route_id);
+    }
     Ok(deleted)
 }
 
@@ -725,6 +733,9 @@ async fn update_profile_connection(request: UpdateProfileConnectionRequest, stat
     let original = config.clone();
     config.profiles[index] = profile.clone();
     if let Err(error) = write_config(&state.config_path, &config) { *config = original; return Err(error); }
+    if let Some(root) = state.config_path.parent() {
+        vault_sync::note_profile_changed(root, &profile.id);
+    }
     Ok(AddProfileResponse { profile, catalog })
 }
 
@@ -738,7 +749,11 @@ fn replace_profile_key(profile_id: String, gateway: String, key: String, state: 
     if !config.profiles.iter().any(|p| p.id == profile_id && p.gateway == gateway) {
         return Err("配置已更改，请重新打开后保存".into());
     }
-    key_entry(&profile_id)?.set_password(key).map_err(|_| "保存到 Windows 凭据管理器失败".into())
+    key_entry(&profile_id)?.set_password(key).map_err(|_| "保存到 Windows 凭据管理器失败".to_string())?;
+    if let Some(root) = state.config_path.parent() {
+        vault_sync::note_profile_changed(root, &profile_id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -815,6 +830,9 @@ fn remove_profile(profile_id: String, state: State<'_, AppState>) -> Result<(), 
     }
     if let Ok(entry) = key_entry(&profile_id) {
         let _ = entry.delete_credential();
+    }
+    if let Some(root) = state.config_path.parent() {
+        vault_sync::note_profile_deleted(root, &profile_id);
     }
     Ok(())
 }
@@ -1645,6 +1663,16 @@ pub fn run() {
             route_runtime_status,
             pin_route_upstream,
             reset_route_cooldowns,
+            vault_sync::vault_sync_status,
+            vault_sync::vault_sync_read_gh_token,
+            vault_sync::vault_sync_connect_github,
+            vault_sync::vault_sync_connect_webdav,
+            vault_sync::vault_sync_disconnect,
+            vault_sync::vault_sync_now,
+            vault_sync::vault_sync_pairing_code,
+            vault_sync::vault_sync_apply_pairing_code,
+            vault_sync::vault_sync_export_encrypted,
+            vault_sync::vault_sync_import_encrypted,
             update_profile_connection,
             replace_profile_key,
             models_for_profile,

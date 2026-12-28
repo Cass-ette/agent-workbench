@@ -5145,6 +5145,7 @@ dependencies = [
  "mdns-sd",
  "portable-pty",
  "reqwest 0.12.28",
+ "ring",
  "rusqlite",
  "semver",
  "serde",

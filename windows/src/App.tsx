@@ -10,6 +10,7 @@ import {
   Activity,
   Check,
   ChevronDown,
+  Cloud,
   Copy,
   CornerDownRight,
   CircleHelp,
@@ -50,6 +51,7 @@ import { reorderSessions, tabDropTarget } from "./SessionOrder";
 import { ConversationPane, phaseLabel, sessionDotKind, useSessionActivity } from "./SessionActivity";
 import { SwitchApiForkDialog, type ForkTarget } from "./SwitchApiForkDialog";
 import { RouteComposer } from "./RouteComposer";
+import { VaultSyncDialog, type VaultSyncStatus } from "./VaultSyncDialog";
 import { formatDuration as formatRouteDuration, type RouteConfig, type RouteRuntimeStatus } from "./RouteModel";
 import { DiffDrawer, useGitStatus } from "./DiffDrawer";
 import { CommandPalette } from "./CommandPalette";
@@ -259,6 +261,8 @@ function App() {
   const [routes, setRoutes] = useState<RouteConfig[]>([]);
   const [routeComposerOpen, setRouteComposerOpen] = useState(false);
   const [editingRouteId, setEditingRouteId] = useState<string | undefined>(undefined);
+  const [vaultSyncOpen, setVaultSyncOpen] = useState(false);
+  const [vaultSyncStatus, setVaultSyncStatus] = useState<VaultSyncStatus | null>(null);
   const [routeStatus, setRouteStatus] = useState<RouteRuntimeStatus>({ active: {}, pins: {}, cooldowns: {}, events: [] });
   const [routePopoverOpen, setRoutePopoverOpen] = useState(false);
   const [historyVersion, setHistoryVersion] = useState(0);
@@ -546,6 +550,9 @@ function App() {
       });
     invoke<RouteConfig[]>("list_routes")
       .then((items) => { if (!cancelled && Array.isArray(items)) setRoutes(items); })
+      .catch(() => undefined);
+    invoke<VaultSyncStatus>("vault_sync_status")
+      .then((status) => { if (!cancelled && status) setVaultSyncStatus(status); })
       .catch(() => undefined);
     return () => {
       cancelled = true;
@@ -1302,6 +1309,14 @@ function App() {
           </div>
 
           <div className="sidebar-bottom">
+            <button className="sidebar-link sidebar-sync-btn" onClick={() => setVaultSyncOpen(true)}>
+              <span><Cloud size={13} />多端加密同步</span>
+              {vaultSyncStatus?.connected && (
+                <span className="sync-pill">
+                  {vaultSyncStatus.provider === "github_gist" ? `@${vaultSyncStatus.github_login}` : "WebDAV"}
+                </span>
+              )}
+            </button>
             <button className="sidebar-link" onClick={() => setShowPermissions(true)}>权限设置</button>
             <button className="sidebar-link" onClick={() => setShowTools(true)}>工具与插件</button>
             <button className="sidebar-link" onClick={() => void openHistory("global")}>恢复最近对话</button>
@@ -1900,6 +1915,21 @@ function App() {
         />
       )}
       {showSSHConnection && <SSHConnection close={() => setShowSSHConnection(false)} />}
+      {vaultSyncOpen && (
+        <VaultSyncDialog
+          onClose={() => setVaultSyncOpen(false)}
+          onSynced={(nextStatus, message) => {
+            setVaultSyncStatus(nextStatus);
+            setNotice(message);
+            void invoke<AppStateResponse>("load_app_state")
+              .then((res) => setConfig((cur) => ({ ...cur, ...res.config })))
+              .catch(() => undefined);
+            void invoke<RouteConfig[]>("list_routes")
+              .then((items) => { if (Array.isArray(items)) setRoutes(items); })
+              .catch(() => undefined);
+          }}
+        />
+      )}
       {sshLaunch && <div className="dialog-backdrop" onKeyDown={e => {
         if (e.key === "Escape" && !isStarting) setSSHLaunch(undefined);
       }}>

@@ -295,6 +295,18 @@ def read_key():
     return value
 
 
+def is_valid_profile_id(profile_id):
+    return (
+        isinstance(profile_id, str)
+        and 2 <= len(profile_id) <= 80
+        and profile_id not in {"free", "global", OFFICIAL_CODEX}
+        and not profile_id.startswith("route-")
+        and Path(profile_id).name == profile_id
+        and ".." not in profile_id
+        and all(c.isalnum() or c in "-_" for c in profile_id)
+    )
+
+
 def load_profiles():
     profiles = []
     if KEY_FILE.is_file():
@@ -306,7 +318,7 @@ def load_profiles():
             raise RuntimeError("本机 Key 配置索引损坏，已停止且未修改。")
         valid_profiles = []
         for profile_id, value in data.items():
-            if not isinstance(profile_id, str) or not profile_id.startswith("p-"):
+            if not is_valid_profile_id(profile_id):
                 continue
             if isinstance(value, str):
                 label, profile_gateway = value, gateway_url()
@@ -404,9 +416,9 @@ def add_profile_from_stdin():
 
 
 def remove_profile_key(profile_id):
-    if profile_id == "free" or not isinstance(profile_id, str) or not profile_id.startswith("p-"):
+    if profile_id == "free":
         raise RuntimeError("默认免费配置不能删除。")
-    if Path(profile_id).name != profile_id or ".." in profile_id:
+    if not is_valid_profile_id(profile_id):
         raise RuntimeError("调用配置标识无效。")
     if PROFILE_INDEX.is_symlink() or not PROFILE_INDEX.is_file():
         raise RuntimeError("找不到本机调用配置索引，未删除任何文件。")
@@ -437,6 +449,101 @@ def route_module():
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import route_proxy
     return route_proxy
+
+
+def vault_snapshot_export():
+    profiles = []
+    for item in load_profiles():
+        if not is_valid_profile_id(item["id"]):
+            continue
+        try:
+            api_key = read_profile_key(item)
+        except RuntimeError:
+            api_key = ""
+        profiles.append({
+            "id": item["id"],
+            "name": item["name"],
+            "gateway": item["gateway"],
+            "model_catalog_url": item.get("model_catalog_url", ""),
+            "api_key": api_key,
+        })
+    routes = route_module().load_routes(TEST_ROOT)
+    print(json.dumps({"profiles": profiles, "routes": routes}, ensure_ascii=False))
+
+
+def vault_snapshot_apply_stdin():
+    payload = json.load(sys.stdin)
+    if not isinstance(payload, dict):
+        raise RuntimeError("同步快照格式无效。")
+    raw_profiles = payload.get("profiles", [])
+    raw_routes = payload.get("routes", [])
+    if not isinstance(raw_profiles, list) or not isinstance(raw_routes, list):
+        raise RuntimeError("同步快照缺少 profiles 或 routes 列表。")
+
+    prepare_isolated_config()
+    if KEY_DIR.is_symlink() or PROFILE_INDEX.is_symlink():
+        raise RuntimeError("密钥目录或索引是符号链接，已拒绝写入同步数据。")
+    KEY_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(KEY_DIR, 0o700)
+
+    existing_index = {}
+    if PROFILE_INDEX.is_file():
+        loaded = json.loads(PROFILE_INDEX.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            existing_index = loaded
+
+    next_index = {}
+    kept_ids = set()
+    for row in raw_profiles:
+        if not isinstance(row, dict):
+            continue
+        pid = row.get("id")
+        name = row.get("name")
+        gateway = row.get("gateway")
+        if not is_valid_profile_id(pid) or not isinstance(name, str) or not name.strip() or not isinstance(gateway, str):
+            continue
+        clean_name = name.strip()[:80]
+        try:
+            clean_gateway = normalize_gateway(gateway)
+            clean_catalog = normalize_model_catalog_url(row.get("model_catalog_url") or "")
+        except RuntimeError:
+            continue
+        api_key = row.get("api_key", "")
+        key_path = KEY_DIR / (pid + ".key")
+        if key_path.is_symlink():
+            raise RuntimeError("检测到密钥文件为符号链接，已中止同步写入。")
+        if isinstance(api_key, str) and api_key.strip():
+            clean_key = validated_profile_key(api_key)
+            private_write(key_path, clean_key + "\n")
+        elif not key_path.is_file():
+            continue
+
+        prev_entry = existing_index.get(pid)
+        entry = dict(prev_entry) if isinstance(prev_entry, dict) else {}
+        entry["name"] = clean_name
+        entry["gateway"] = clean_gateway
+        entry["model_catalog_url"] = clean_catalog
+        next_index[pid] = entry
+        kept_ids.add(pid)
+
+    # Remove keys for profiles deleted by sync (never touch unrelated or symlink files).
+    for old_id in list(existing_index.keys()):
+        if old_id not in kept_ids and is_valid_profile_id(old_id):
+            old_key = KEY_DIR / (old_id + ".key")
+            if old_key.is_file() and not old_key.is_symlink():
+                old_key.unlink()
+
+    private_write(PROFILE_INDEX, json.dumps(next_index, ensure_ascii=False, indent=2) + "\n")
+
+    rm = route_module()
+    valid_routes = []
+    for raw_route in raw_routes:
+        try:
+            valid_routes.append(rm.normalize_route(raw_route))
+        except ValueError:
+            continue
+    rm.save_routes(TEST_ROOT, valid_routes)
+    print(json.dumps({"profile_count": len(next_index), "route_count": len(valid_routes)}, ensure_ascii=False))
 
 
 def resolve_profile_or_route(profile_id, gateway_value=None):
@@ -2184,6 +2291,7 @@ def main():
         "profile-models", "add-profile-stdin", "remove-profile", "set-gateway-stdin",
         "set-profile-gateway-stdin", "replace-profile-key-stdin", "project-navigator-stdin", "terminal-tab-refs-stdin",
         "routes-list", "route-save-stdin", "route-delete", "route-proxy-serve",
+        "vault-snapshot-export", "vault-snapshot-apply-stdin",
         "launch", "codex-launch", "agy-launch", "agy-history",
         "tools-get", "tools-save", "tools-import",
         "screen-probe", "codex-open", "codex-transcripts-stdin", "codex-queue-stdin", "codex-queue-start-stdin", "codex-official-status",
@@ -2340,6 +2448,10 @@ def main():
         print(json.dumps({"deleted": route_module().delete_route(TEST_ROOT, arguments.profile_id)})); return 0
     if arguments.action == "route-proxy-serve":
         return serve_route_proxy()
+    if arguments.action == "vault-snapshot-export":
+        vault_snapshot_export(); return 0
+    if arguments.action == "vault-snapshot-apply-stdin":
+        vault_snapshot_apply_stdin(); return 0
     if arguments.action == "profile-models":
         if not arguments.profile_id: raise RuntimeError("缺少 profile-id。")
         profile_models(arguments.profile_id, arguments.gateway_url); return 0
